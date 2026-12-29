@@ -442,6 +442,7 @@ const RESULT_CENSUS = {
   columnTypes: { where: "column", member: "type" },
   vectorColumns: { where: "column", member: "vector" },
   resultSets: { where: "execute-answer", member: "results", note: "one result source per result set, in order" },
+  stats: { where: "execute-answer", member: "stats", note: "the engine's own statement counters, where it reports any" },
 } as const satisfies { readonly [K in keyof Required<QueryResult>]: ConsolePlacement };
 
 const RESULT_SET_CENSUS = {

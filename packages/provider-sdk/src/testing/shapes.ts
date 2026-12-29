@@ -95,6 +95,7 @@ import type {
   PerformanceMetrics,
   PoolSettings,
   PoolStats,
+  QueryStat,
   ReadBudget,
   ReadOnlyExecute,
   ReadOnlyMode,
@@ -1454,6 +1455,17 @@ const executeAnswer = record<ExecuteAnswerFrame>({
   pageApplied: required(boolean),
   boundApplied: optional(exactlyTrue),
   sessionState: optional(vocabulary(SESSION_STATE_WORDS)),
+  stats: optional(
+    listOf(
+      record<QueryStat>({
+        key: required(text),
+        label: required(text),
+        value: required(textOrNumber),
+        unit: optional(text),
+        hint: optional(text),
+      }),
+    ),
+  ),
 });
 
 const agentReadingRequest = record<AgentReadingRequest>({

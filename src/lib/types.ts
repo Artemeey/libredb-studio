@@ -530,6 +530,13 @@ export interface QueryResult {
   fields: string[];
   rowCount: number;
   executionTime: number;
+  /**
+   * The engine's own figures for the statement, each described by its provider (`QueryStat`: a key, a
+   * label, a value, an optional unit and an optional hint), in the provider's order. The results panel
+   * draws the list it is given — the figures without labels it does not know — and an engine whose
+   * provider reports none leaves it out, so the panel renders nothing from its presence alone.
+   */
+  stats?: readonly QueryStat[];
   explainPlan?: unknown;
   /**
    * Set by the client, only when SANDBOX ran this statement and the server CONFIRMED the
@@ -572,6 +579,25 @@ export interface QueryResult {
    * `POST /api/db/transaction` do not send it.
    */
   resultSets?: QueryResultSet[];
+}
+
+/**
+ * One figure an engine reports about a statement's run, described by its provider: a short stable `key`,
+ * a human `label`, the `value` (a number, or text the provider formatted), an optional `unit` shown after
+ * the value and an optional `hint` sentence. The shape mirrors `QueryStat` in
+ * `@libredb/provider-sdk/calls`, so the host passes the provider's list through unchanged.
+ */
+export interface QueryStat {
+  /** A short stable name of the figure, unique in its list. */
+  key: string;
+  /** What a person reads: the figure's label. */
+  label: string;
+  /** The figure itself: a number, or text the provider formatted (a byte size, a duration). */
+  value: number | string;
+  /** An optional unit shown after the value (`rows`, `bytes`), where the value is a plain number. */
+  unit?: string;
+  /** An optional sentence shown beside the figure: what it measures, or that it is an estimate. */
+  hint?: string;
 }
 
 /** One result set of a text that produced several (`QueryResult.resultSets`). */

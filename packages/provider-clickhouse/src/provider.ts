@@ -68,6 +68,7 @@ import {
   toThrown,
 } from "./errors";
 import { runMaintenance } from "./maintenance";
+import { statementStats } from "./stats";
 import { readHealth, readPanel } from "./monitoring";
 import {
   CLICKHOUSE_OBJECT_MODEL,
@@ -249,10 +250,14 @@ function columnsOf(result: ClickHouseQueryResult): Column[] {
 function executeAnswer(result: ClickHouseQueryResult, measuredMs: number): ExecuteAnswer {
   const rows = result.rawText !== null ? [[result.rawText]] : positionalRows(result);
   const reportedMs = Math.round(result.executionTimeMs);
+  const stats = statementStats(result.stats);
   return {
     results: [rowsSource(columnsOf(result), rows, rows.length > 0 ? rows.length : result.mutationCount)],
     warnings: [],
     executionTimeMs: reportedMs > 0 ? reportedMs : measuredMs,
+    // The statement's figures (rows and bytes read, memory usage, rows before the LIMIT), each present
+    // only where the server reported it, so Studio shows nothing for an answer that carried no summary.
+    ...(stats.length > 0 && { stats }),
     pageApplied: false,
   };
 }

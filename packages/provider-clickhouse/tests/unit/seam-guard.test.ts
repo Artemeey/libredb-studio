@@ -67,10 +67,22 @@ const WIRE_TOKENS = [
 
 /**
  * Envelope and summary fields that are ALSO live column names, so text matching
- * would fire on legitimate SQL. Reading one off a payload is still a leak: the
- * neutral result calls them `mutationCount` and `executionTimeMs`.
+ * would fire on legitimate SQL (and `monitoring.ts` reads `sum(result_rows)` by
+ * that name). Reading one off a payload is still a leak: the neutral result calls
+ * them `mutationCount`, `executionTimeMs` and the `stats` counters of
+ * `ClickHouseStatementStats`.
  */
-const ENVELOPE_FIELDS = new Set(["written_rows", "statistics"]);
+const ENVELOPE_FIELDS = new Set([
+  "written_rows",
+  "statistics",
+  "read_rows",
+  "read_bytes",
+  "written_bytes",
+  "result_rows",
+  "result_bytes",
+  "total_rows_to_read",
+  "memory_usage",
+]);
 
 /** Everything the transport must speak, and nothing else may. */
 const WIRE_VOCABULARY = [...WIRE_TOKENS, ...ENVELOPE_FIELDS];

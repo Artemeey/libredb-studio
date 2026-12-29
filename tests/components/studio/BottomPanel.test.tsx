@@ -503,6 +503,28 @@ describe("BottomPanel", () => {
     expect(grid!.textContent).toBe("ResultsGrid");
   });
 
+  test("keeps the panel header to the row count and the duration, leaving the provider's figures to the stats strip", () => {
+    const props = createDefaultProps({
+      mode: "results",
+      currentTab: {
+        result: {
+          rows: [{ id: 1 }],
+          fields: ["id"],
+          rowCount: 1,
+          executionTime: 42,
+          stats: [
+            { key: "rowsRead", label: "Rows read", value: 3, unit: "rows" },
+            { key: "bytesRead", label: "Bytes read", value: "27 B" },
+          ],
+        },
+      },
+    });
+    const { container } = render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+
+    expect(container.textContent).toContain("1 rows • 42ms");
+    expect(container.textContent).not.toContain("Rows read");
+  });
+
   /*
     One boundary holds every panel mode, and Studio renders one panel for every tab, so a
     result the grid cannot draw used to leave the chunk notice up for every later result,

@@ -167,6 +167,7 @@ type ResultFieldClass = "payload" | "summary";
  * are bounded diagnostics, and run state already carries engine text in a
  * database-error refusal, so refusing them here would be inconsistent as well as
  * costly. `fields`, `columnTypes`, `vectorColumns` and `pagination` describe shape, not rows.
+ * `stats` is the engine's own bounded statement counters, a summary of the run, not its rows.
  */
 const QUERY_RESULT_FIELDS: Record<keyof QueryResult, ResultFieldClass> = {
   rows: "payload",
@@ -180,6 +181,7 @@ const QUERY_RESULT_FIELDS: Record<keyof QueryResult, ResultFieldClass> = {
   columnTypes: "summary",
   vectorColumns: "summary",
   rolledBack: "summary",
+  stats: "summary",
 };
 
 /**

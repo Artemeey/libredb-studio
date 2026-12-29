@@ -20,7 +20,12 @@
  * rows are positional.
  */
 import { uniqueFieldNames } from "@libredb/provider-sdk/rows";
-import { type ClickHouseQueryResult, type ClickHouseRow, ClickHouseTransportError } from "./transport";
+import {
+  type ClickHouseQueryResult,
+  type ClickHouseRow,
+  type ClickHouseStatementStats,
+  ClickHouseTransportError,
+} from "./transport";
 
 /**
  * The envelope this module parses, asked for per statement instead of appended
@@ -144,8 +149,8 @@ interface ClickHouseJsonEnvelope {
   data?: unknown;
   statistics?: { elapsed?: unknown };
   /**
-   * Added by the server whenever the statement carries a LIMIT. Not surfaced:
-   * nothing reads it.
+   * Added by the server whenever the statement carries a LIMIT: the rows it counted before cutting
+   * the result, an estimate surfaced as the statement's `stats.rowsBeforeLimitAtLeast`.
    */
   rows_before_limit_at_least?: number;
 }
@@ -154,9 +159,11 @@ interface ClickHouseJsonEnvelope {
 interface ResponseSummary {
   mutationCount: number;
   elapsedMs: number | null;
+  /** The statement's own counters, each present only where the header stated one. */
+  stats: ClickHouseStatementStats;
 }
 
-const NO_SUMMARY: ResponseSummary = { mutationCount: 0, elapsedMs: null };
+const NO_SUMMARY: ResponseSummary = { mutationCount: 0, elapsedMs: null, stats: {} };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -179,6 +186,45 @@ function toCount(value: unknown): number {
 }
 
 /**
+ * A counter the header states as a decimal string, or undefined where it states none usable.
+ *
+ * Every summary value is a string, and a counter the server did not measure is absent from the
+ * header; an empty string is what a hand-built summary writes for an absent counter, and
+ * `Number("")` is zero, so it reads as absent here rather than as a zero the server never reported.
+ */
+function optionalCount(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const count = Number(value);
+  return Number.isFinite(count) ? count : undefined;
+}
+
+/**
+ * The statement's statistics from the summary header, each counter only where the header stated one:
+ * the same values the results panel shows beside the row count and the duration, the way Tabix does.
+ * `memory_usage` is published from ClickHouse 25.11; on an older server it is simply absent.
+ */
+function parseStats(summary: Record<string, unknown>): ClickHouseStatementStats {
+  const readRows = optionalCount(summary.read_rows);
+  const readBytes = optionalCount(summary.read_bytes);
+  const writtenRows = optionalCount(summary.written_rows);
+  const writtenBytes = optionalCount(summary.written_bytes);
+  const resultRows = optionalCount(summary.result_rows);
+  const resultBytes = optionalCount(summary.result_bytes);
+  const totalRowsToRead = optionalCount(summary.total_rows_to_read);
+  const memoryUsageBytes = optionalCount(summary.memory_usage);
+  return {
+    ...(readRows === undefined ? {} : { readRows }),
+    ...(readBytes === undefined ? {} : { readBytes }),
+    ...(writtenRows === undefined ? {} : { writtenRows }),
+    ...(writtenBytes === undefined ? {} : { writtenBytes }),
+    ...(resultRows === undefined ? {} : { resultRows }),
+    ...(resultBytes === undefined ? {} : { resultBytes }),
+    ...(totalRowsToRead === undefined ? {} : { totalRowsToRead }),
+    ...(memoryUsageBytes === undefined ? {} : { memoryUsageBytes }),
+  };
+}
+
+/**
  * The counters a write produces exist only in this header, and every value in it
  * is a STRING. A reverse proxy is free to drop or mangle it, so a missing or
  * unparsable header reads as "the server did not say" rather than failing the
@@ -192,6 +238,7 @@ function parseSummary(raw: string | undefined): ResponseSummary {
   return {
     mutationCount: toCount(summary.written_rows),
     elapsedMs: Number.isFinite(elapsedNs) ? elapsedNs / 1e6 : null,
+    stats: parseStats(summary),
   };
 }
 
@@ -382,6 +429,7 @@ function untabulated(summary: ResponseSummary, rawText: string | null): ClickHou
     fieldNames: null,
     columnTypes: null,
     executionTimeMs: executionTimeMs(summary, null),
+    stats: summary.stats,
     mutationCount: summary.mutationCount,
     rawText,
   };
@@ -496,10 +544,16 @@ export function readResponse(response: ClickHouseResponse): ClickHouseQueryResul
 
   const envelope = parseEnvelope(response.text);
   const columns = describeColumns(envelope);
+  // The envelope's own estimate of the rows a LIMIT cut the result from, where the statement had one.
+  const rowsBeforeLimitAtLeast = optionalCount(envelope.rows_before_limit_at_least);
   return {
     rows: keyedRows(envelope.data, columns.fieldNames, columns.columnTypes),
     ...columns,
     executionTimeMs: executionTimeMs(summary, envelope),
+    stats:
+      rowsBeforeLimitAtLeast === undefined
+        ? summary.stats
+        : { ...summary.stats, rowsBeforeLimitAtLeast },
     mutationCount: summary.mutationCount,
     rawText: null,
   };

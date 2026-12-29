@@ -550,6 +550,8 @@ export function packagePageBody(
         // The provider's own count where the page holds every row it answered; the rows answered otherwise.
         rowCount: probed || byteCut || record.rowCount === undefined ? rows.length : record.rowCount,
         executionTime: record.executionTimeMs,
+        // The engine's own statement counters (ClickHouse's summary header), present only where it reported some.
+        ...(record.stats === undefined ? {} : { stats: record.stats }),
         ...(warnings.length > 0 && { warnings }),
         pagination: {
           limit: page.limit,

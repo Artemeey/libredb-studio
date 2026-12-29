@@ -3,7 +3,8 @@
  * monitoring call, a health call and a maintenance call answered.
  *
  * The host passes an execute answer's result list, its first result's columns with each column's vector shape, its row
- * count, its execution time and its warnings on to the caller, so it reads each of them once, here, before it pumps a
+ * count, its execution time, its warnings and its statement figures (`QueryStat[]`) on to the caller, so it reads
+ * each of them once, here, before it pumps a
  * row: a member that is missing where the SDK requires it, behind an accessor, or not of the SDK's type there is
  * refused by name as `execute-answer-unreadable`, never read as any value. The answer's other members are not read
  * here: the pump reads the first result's rows, a statement sent inside a transaction has its session state read by
@@ -182,10 +183,25 @@ export const ANSWER_LIST_MAX = Object.freeze({
   session: 65_536,
   consequences: 65_536,
   keys: 65_536,
+  stats: 64,
 });
 
 /** The members a warning can have: its message, and its optional code and severity. */
 const WARNING_MEMBERS: readonly string[] = Object.freeze(["message", "code", "severity"]);
+
+/**
+ * The bounds of a statement figure (`QueryStat`): its key, its label, a text value, its unit and its hint. A text past
+ * its bound is refused rather than cut, as every answer field is: the provider chooses what to say, and a figure it
+ * cannot say within the bound is one it should not show.
+ */
+export const STAT_KEY_MAX_CHARACTERS = 64;
+export const STAT_LABEL_MAX_CHARACTERS = 120;
+export const STAT_VALUE_MAX_CHARACTERS = 120;
+export const STAT_UNIT_MAX_CHARACTERS = 16;
+export const STAT_HINT_MAX_CHARACTERS = 240;
+
+/** The members one statement figure can have: its key, label, value, and its optional unit and hint. */
+const STAT_MEMBERS: readonly string[] = Object.freeze(["key", "label", "value", "unit", "hint"]);
 
 /** Where a reading of an answer puts what it refuses: the rule its check names, and the refusals found so far. */
 interface Refusals {
@@ -446,10 +462,92 @@ const resultsForm: Form = guarded((value, pointer, out) => {
 const warningListForm = listForm(warningForm, ANSWER_LIST_MAX.warnings, false);
 
 /**
+ * One statement figure at `pointer`, the SDK's `QueryStat`: no plain record, refused once at its pointer; any own key
+ * but its five named; a key or label that is missing, an accessor, not text, empty, past its bound, or inherited,
+ * refused at its own pointer; a value that is missing, an accessor, neither a finite number nor text within its bound,
+ * refused at its pointer; a unit or a hint that is an accessor, not text or past its bound refused at its own pointer.
+ * `seen`, where given, holds the keys of the items before this one: a key a figure before it already has is refused at
+ * the later key, since a reader keying the figure by it would find the earlier one.
+ */
+function statForm(seen: Set<string>): Form {
+  return guarded((stat, pointer, out) => {
+    if (!isPlainRecord(stat)) {
+      refuse(out, pointer);
+      return;
+    }
+    for (const own of Object.getOwnPropertyNames(stat)) {
+      if (!STAT_MEMBERS.includes(own)) refuse(out, pointerTo(pointer, own), own);
+    }
+    const keyAt = pointerTo(pointer, "key");
+    const key = readAt(stat, "key", keyAt, out);
+    if (key !== undefined) {
+      if (
+        key.kind !== "data" ||
+        typeof key.value !== "string" ||
+        key.value.length === 0 ||
+        key.value.length > STAT_KEY_MAX_CHARACTERS
+      ) {
+        refuse(out, keyAt);
+      } else if (seen.has(key.value)) {
+        refuse(out, keyAt);
+      } else {
+        seen.add(key.value);
+      }
+    }
+    const labelAt = pointerTo(pointer, "label");
+    const label = readAt(stat, "label", labelAt, out);
+    if (
+      label !== undefined &&
+      (label.kind !== "data" ||
+        typeof label.value !== "string" ||
+        label.value.length === 0 ||
+        label.value.length > STAT_LABEL_MAX_CHARACTERS)
+    ) {
+      refuse(out, labelAt);
+    }
+    const valueAt = pointerTo(pointer, "value");
+    const value = readAt(stat, "value", valueAt, out);
+    if (value !== undefined) {
+      const valid =
+        value.kind === "data" &&
+        ((typeof value.value === "number" && Number.isFinite(value.value)) ||
+          (typeof value.value === "string" && value.value.length <= STAT_VALUE_MAX_CHARACTERS));
+      if (!valid) refuse(out, valueAt);
+    }
+    for (const optional of [
+      ["unit", STAT_UNIT_MAX_CHARACTERS],
+      ["hint", STAT_HINT_MAX_CHARACTERS],
+    ] as const) {
+      const [member, bound] = optional;
+      const at = pointerTo(pointer, member);
+      const read = readAt(stat, member, at, out);
+      if (read === undefined) continue;
+      if (read.kind === "absent") {
+        if (inheritsAt(stat, member, at, out)) refuse(out, at);
+      } else if (
+        read.kind === "accessor" ||
+        (read.value !== undefined && (typeof read.value !== "string" || read.value.length > bound))
+      ) {
+        refuse(out, at);
+      }
+    }
+  });
+}
+
+/**
+ * The statement's figures at `/stats`, a list at most `ANSWER_LIST_MAX.stats` long of `statForm` items, a key stated
+ * twice refused at the later key: an empty list reads as no figures.
+ */
+function statsListForm(): Form {
+  return listForm(statForm(new Set<string>()), ANSWER_LIST_MAX.stats, false);
+}
+
+/**
  * Every way `answer`, what a console execute answered, is not readable where the host reads it, in this order: the
  * result list at `/results` (`resultsForm`); the execution time at `/executionTimeMs`, a finite non-negative number;
- * the warning list at `/warnings` (`warningListForm`). A member that is missing, an accessor or not of its type is
- * refused at its pointer, a key a warning cannot have is named, and no refusal carries a value. An answer that is no
+ * the warning list at `/warnings` (`warningListForm`); the statement figures at `/stats` (`statsListForm`), absent
+ * where the engine reported none. A member that is missing, an accessor or not of its type is
+ * refused at its pointer, a key a warning or a statistic cannot have is named, and no refusal carries a value. An answer that is no
  * object has none of its members. A reading that throws, a revoked Proxy or a trap that throws, is refused at the
  * pointer being read, so this never throws.
  */
@@ -474,6 +572,13 @@ function executeAnswerRefusals(answer: unknown): readonly CallRefusal[] {
   if (warnings !== undefined) {
     if (warnings.kind === "data") warningListForm(warnings.value, "/warnings", out);
     else refuse(out, "/warnings");
+  }
+  const stats = readAt(answer, "stats", "/stats", out);
+  if (stats !== undefined) {
+    if (stats.kind === "data") {
+      if (stats.value !== undefined) statsListForm()(stats.value, "/stats", out);
+    } else if (stats.kind === "accessor") refuse(out, "/stats");
+    else if (inheritsAt(answer, "stats", "/stats", out)) refuse(out, "/stats");
   }
   return out.list;
 }

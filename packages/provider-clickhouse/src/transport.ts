@@ -23,6 +23,35 @@ import type { LookupSource, NetworkFailureKind } from "@libredb/provider-sdk/net
 export type ClickHouseRow = Record<string, unknown>;
 
 /**
+ * What the server measured about one statement, read from the `X-ClickHouse-Summary` header.
+ *
+ * The neutral shape the results panel shows beside the row count and the duration, the way Tabix does:
+ * the server reports every counter as a string in the header, in bytes for the byte figures and in rows
+ * for the row figures. Every member is optional: a counter the header did not carry (an older server,
+ * or a proxy that dropped the header) stays absent rather than becoming a zero the server never said.
+ */
+export interface ClickHouseStatementStats {
+  /** Rows read from storage, all tables and subqueries included (`read_rows`). */
+  readRows?: number;
+  /** Bytes read from storage, uncompressed (`read_bytes`). */
+  readBytes?: number;
+  /** Rows written (`written_rows`). */
+  writtenRows?: number;
+  /** Bytes written, uncompressed (`written_bytes`). */
+  writtenBytes?: number;
+  /** Rows in the result (`result_rows`). */
+  resultRows?: number;
+  /** Size of the result in bytes (`result_bytes`). */
+  resultBytes?: number;
+  /** Rows the server expected the statement to read (`total_rows_to_read`). */
+  totalRowsToRead?: number;
+  /** Memory the statement used, in bytes (`memory_usage`, ClickHouse >= 25.11). */
+  memoryUsageBytes?: number;
+  /** Rows the server counted before a LIMIT cut the result (`rows_before_limit_at_least` of the JSON envelope). */
+  rowsBeforeLimitAtLeast?: number;
+}
+
+/**
  * Normalized outcome of one statement.
  *
  * `columnTypes` sits in the neutral type because any ClickHouse client knows
@@ -57,6 +86,12 @@ export interface ClickHouseQueryResult {
   columnTypes: Record<string, string> | null;
 
   executionTimeMs: number;
+
+  /**
+   * The statement's own counters from the summary header (`ClickHouseStatementStats`); empty when the
+   * server sent none, never a set of zeros it did not report.
+   */
+  stats: ClickHouseStatementStats;
 
   /**
    * How many rows the server says the statement changed.

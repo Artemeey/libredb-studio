@@ -640,12 +640,41 @@ export interface ResultSource {
   close(): Promise<void>;
 }
 
+/**
+ * One figure the engine reported about a statement's run, as its provider describes it for the results panel:
+ * `key` is a short stable name, `label` is what a person reads, `value` is a number or text the provider already
+ * formatted, `unit` is an optional word shown after the value, and `hint` is an optional sentence shown beside it.
+ *
+ * The provider owns the semantics, the labels, the order and the formatting, since only it knows what its engine's
+ * counters mean; the host passes the list to the results surface, which draws each figure it is given and knows no
+ * engine's counters. The shape is the standard one of every provider-written list of figures (a maintenance
+ * preview's facts are the same `label`/`value` pair), so a package states its own and core gains no engine branch.
+ */
+export interface QueryStat {
+  /** A short stable name of the figure, unique in its list. */
+  readonly key: string;
+  /** What a person reads: the figure's label. */
+  readonly label: string;
+  /** The figure itself: a number, or text the provider formatted (a byte size, a duration). */
+  readonly value: number | string;
+  /** An optional unit shown after the value (`rows`, `bytes`), where the value is a plain number. */
+  readonly unit?: string;
+  /** An optional sentence shown beside the figure: what it measures, or that it is an estimate. */
+  readonly hint?: string;
+}
+
 /** What console execute answers. */
 export interface ExecuteAnswer {
   /** One source per result set, in the engine's order. */
   readonly results: readonly ResultSource[];
   readonly warnings: readonly Warning[];
   readonly executionTimeMs: number;
+  /**
+   * The engine's own figures for the statement, in the provider's order (`QueryStat[]`): absent for an engine
+   * that reports none, never an empty list, so the results panel renders nothing from its presence alone. The
+   * provider describes each figure (label, value, unit, hint); core only renders the list.
+   */
+  readonly stats?: readonly QueryStat[];
   /**
    * Whether the session applied the page it was sent: the rows its first result answers start at the page's offset
    * and hold at most its limit, by whichever means, a statement rewritten to carry the bound or a cursor skipped to the

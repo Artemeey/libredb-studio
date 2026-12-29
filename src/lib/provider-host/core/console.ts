@@ -104,6 +104,7 @@ import {
   type Page,
   type PumpLimits,
   pumpPage,
+  type QueryStat,
   type ResultSource,
   type TransactionAnswer,
   type TransactionRequest,
@@ -193,6 +194,12 @@ export interface PageRecord {
   readonly pageApplied: boolean;
   readonly boundApplied?: true;
   readonly executionTimeMs: number;
+  /**
+   * The engine's own figures for the statement, each described by its provider (`QueryStat`), a fresh
+   * frozen copy of what `checkExecuteAnswer` read at `/stats`, present only where the answer carried
+   * some: absent for an engine that reports none, so the caller renders nothing from its presence alone.
+   */
+  readonly stats?: readonly QueryStat[];
   readonly warnings: readonly Warning[];
   /** The session state the execute answered, present exactly when the request was sent with `transaction`. */
   readonly sessionState?: SessionState;
@@ -433,6 +440,26 @@ function checkedWarnings(warnings: readonly Warning[]): readonly Warning[] {
 }
 
 /**
+ * A fresh frozen copy of `stats`, rebuilt from the figures `checkExecuteAnswer` read as `QueryStat[]`: the
+ * answer's own list and items are never handed on, so a package that changes them after the check changes
+ * nothing the caller holds. The check already refused an accessor, an unknown key and a value neither a
+ * finite number nor text within its bound.
+ */
+function checkedStats(stats: readonly QueryStat[]): readonly QueryStat[] {
+  return Object.freeze(
+    stats.map((stat) =>
+      Object.freeze({
+        key: stat.key,
+        label: stat.label,
+        value: stat.value,
+        ...(stat.unit === undefined ? {} : { unit: stat.unit }),
+        ...(stat.hint === undefined ? {} : { hint: stat.hint }),
+      }),
+    ),
+  );
+}
+
+/**
  * The run of an execute call: the provider's execute, its first result pumped under `budget`, every other result
  * closed. The slot the page takes is recorded in `hold`, and given back on every path that answers no page; the phase
  * the run is in is recorded in `progress`.
@@ -530,6 +557,7 @@ async function runExecute(
     pageApplied: answer.pageApplied,
     ...(answer.boundApplied === true ? { boundApplied: true as const } : {}),
     executionTimeMs: answer.executionTimeMs,
+    ...(answer.stats === undefined ? {} : { stats: checkedStats(answer.stats) }),
     warnings: checkedWarnings(answer.warnings),
     ...(inTransaction ? { sessionState: answer.sessionState as SessionState } : {}),
     ...(operation === undefined

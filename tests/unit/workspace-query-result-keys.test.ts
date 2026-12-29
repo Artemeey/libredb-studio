@@ -23,6 +23,7 @@ const QUERY_RESULT_KEYS: Readonly<Record<keyof QueryResult, true>> = {
   vectorColumns: true,
   resultSets: true,
   rolledBack: true,
+  stats: true,
 };
 
 const WORKSPACE_RESULT_KEYS: Readonly<Record<keyof WorkspaceQueryResult, true>> = {
@@ -44,6 +45,7 @@ const NOT_CARRIED: Readonly<Partial<Record<keyof QueryResult, string>>> = {
   rolledBack: "set by the standalone app when its SANDBOX rolled a run back; the embedded shell has no SANDBOX",
   columnTypes:
     "carried under another name: a host declares WorkspaceQueryResult.columns[].type and the adapter builds columnTypes from it",
+  stats: "the embedded shell's WorkspaceQueryResult has no statement-counter channel; only the standalone app shows them",
 };
 
 describe("QueryResult and WorkspaceQueryResult", () => {

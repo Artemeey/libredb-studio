@@ -238,7 +238,12 @@ mock.module("@/lib/db-ui-config", () => ({
   },
 }));
 
-import { CONNECTION_FORM_DEFAULTS, readOnlyControl, useConnectionForm } from "@/hooks/use-connection-form";
+import {
+  CONNECTION_FORM_DEFAULTS,
+  type ConnectionForm,
+  readOnlyControl,
+  useConnectionForm,
+} from "@/hooks/use-connection-form";
 import { resolveAgentRunConnectionId } from "@/hooks/use-connection-payload";
 import { ENVIRONMENT_LABELS, type DatabaseConnection } from "@/lib/types";
 import { providerCacheKey } from "@/lib/db/provider-cache-key";
@@ -246,6 +251,9 @@ import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catal
 import { inPickerOrder } from "@/lib/catalog/engine-order";
 import { pasteFormatsText } from "@/lib/connection-paste-formats";
 import { BODY_CONNECTION_FIELDS, initialFieldValues } from "@/lib/db/connection-fields";
+
+/** A seed copy's run id never reads the own-connections answer, so the one it has before the policy read will do. */
+const OWN_PENDING = { state: "pending" } as const;
 
 /** The published catalog with postgres granted a guarded write reach: the crafted stand-in for a guarded engine. */
 const guardedPostgres = (): ClientCatalog => withGrants(defaultClientCatalog(), "postgres", { writeReach: "guarded" });
@@ -742,8 +750,7 @@ describe("useConnectionForm", () => {
     act(() => result.current.setType("postgres"));
     const setterFor = (key: string) =>
       Object.entries(result.current).find(([name]) => name.toLowerCase() === `set${key}`.toLowerCase())?.[1] as
-        | ((value: unknown) => void)
-        | undefined;
+        ((value: unknown) => void) | undefined;
 
     const changed: Record<string, unknown> = {
       type: "libredb",
@@ -1216,6 +1223,43 @@ describe("useConnectionForm", () => {
     expect(result.current.testResult!.message).toBe("Connection refused");
   });
 
+  // A user's own connection keeps its MCP tick in its stored record. No box of this form draws it, so an edit saves
+  // it as loaded: dropping it would take the connection out of its owner's MCP listing without a word.
+  test("an edit keeps a user's own connection's MCP tick as loaded", async () => {
+    const own: DatabaseConnection = {
+      id: "own-ticked",
+      name: "Ticked",
+      type: "postgres",
+      host: "ticked.example.com",
+      port: 5432,
+      user: "pgadmin",
+      password: "pgpass",
+      database: "tickeddb",
+      mcp: true,
+      createdAt: new Date(0),
+    };
+    const onConnect = mock((_connection: DatabaseConnection) => {});
+    const { result } = renderHook(() =>
+      useConnectionForm({
+        ...defaultProps,
+        editConnection: own,
+        onConnect,
+        onTestConnection: async () => ({ success: true }),
+      }),
+    );
+
+    act(() => {
+      result.current.setName("Ticked again");
+    });
+    await act(async () => {
+      await result.current.handleConnect();
+    });
+
+    expect(onConnect).toHaveBeenCalledTimes(1);
+    const saved = onConnect.mock.calls[0][0];
+    expect([saved.name, saved.mcp]).toEqual(["Ticked again", true]);
+  });
+
   /*
     An edit must not silently drop what this form does not show.
 
@@ -1276,7 +1320,150 @@ describe("useConnectionForm", () => {
     // alone would not have caught this, because the earlier eligibility tests built
     // their "edited" copy by hand rather than through the editor that produces it.
     const served = { ...seedCopy, createdAt: seedCopy.createdAt.toISOString() };
-    expect(resolveAgentRunConnectionId(saved, { loaded: true, seeds: [served] }, [])).toEqual({ id: "seed:sample" });
+    expect(resolveAgentRunConnectionId(saved, { loaded: true, seeds: [served] }, [], OWN_PENDING)).toEqual({
+      id: "seed:sample",
+    });
+  });
+
+  describe("the agent credential and the MCP tick (#3632)", () => {
+    const AGENT_PASSWORD = ["agent", "pw"].join("_");
+    const ownConnection: DatabaseConnection = {
+      id: "own-pg",
+      name: "Own",
+      type: "postgres",
+      host: "db.example.com",
+      port: 5432,
+      user: "pgadmin",
+      database: "mydb",
+      agentUser: "agent_ro",
+      agentPassword: AGENT_PASSWORD,
+      mcp: true,
+      createdAt: new Date(0),
+    };
+
+    /** The connection `onConnect` was handed on its `call`th save. */
+    const savedAt = (onConnect: { mock: { calls: unknown[][] } }, call: number) =>
+      onConnect.mock.calls[call][0] as DatabaseConnection;
+
+    test("agent fields and mcp load from the edited connection and save as edited", async () => {
+      const onConnect = mock((_connection: DatabaseConnection) => {});
+      const { result } = renderHook(() =>
+        useConnectionForm({
+          ...defaultProps,
+          editConnection: ownConnection,
+          onConnect,
+          onTestConnection: async () => ({ success: true }),
+        }),
+      );
+      expect([result.current.agentUser, result.current.agentPassword, result.current.mcp]).toEqual([
+        "agent_ro",
+        AGENT_PASSWORD,
+        true,
+      ]);
+
+      // Emptied and unticked: the form owns them, so the save carries none of them.
+      act(() => {
+        result.current.setAgentUser("");
+        result.current.setAgentPassword("");
+        result.current.setMcp(false);
+      });
+      await act(async () => {
+        await result.current.handleConnect();
+      });
+      const cleared = savedAt(onConnect, 0);
+      expect(["agentUser", "agentPassword", "mcp"].filter((key) => key in cleared)).toEqual([]);
+      expect(cleared.user).toBe("pgadmin");
+    });
+
+    test("a new connection saves the agent fields and the tick it was given", async () => {
+      const onConnect = mock((_connection: DatabaseConnection) => {});
+      const { result } = renderHook(() =>
+        useConnectionForm({ ...defaultProps, onConnect, onTestConnection: async () => ({ success: true }) }),
+      );
+      act(() => result.current.setType("postgres"));
+      act(() => {
+        result.current.setAgentUser("reader");
+        result.current.setAgentPassword(["reader", "pw"].join("_"));
+        result.current.setMcp(true);
+      });
+      await act(async () => {
+        await result.current.handleConnect();
+      });
+      const saved = savedAt(onConnect, 0);
+      expect([saved.agentUser, saved.agentPassword, saved.mcp]).toEqual(["reader", "reader_pw", true]);
+    });
+
+    test("with no control changing them they round-trip as loaded", async () => {
+      const onConnect = mock((_connection: DatabaseConnection) => {});
+      const { result } = renderHook(() =>
+        useConnectionForm({
+          ...defaultProps,
+          editConnection: ownConnection,
+          onConnect,
+          onTestConnection: async () => ({ success: true }),
+        }),
+      );
+      act(() => result.current.setName("Renamed"));
+      await act(async () => {
+        await result.current.handleConnect();
+      });
+      const saved = savedAt(onConnect, 0);
+      expect([saved.agentUser, saved.agentPassword, saved.mcp]).toEqual([
+        ownConnection.agentUser,
+        ownConnection.agentPassword,
+        true,
+      ]);
+    });
+
+    test("another engine clears the agent credential and keeps the MCP tick", () => {
+      const { result } = renderHook(() => useConnectionForm({ ...defaultProps, editConnection: ownConnection }));
+      act(() => result.current.setType(OPEN_OTHER_THAN_POSTGRES));
+      expect([result.current.agentUser, result.current.agentPassword, result.current.mcp]).toEqual(["", "", true]);
+    });
+  });
+
+  describe("the column values setting", () => {
+    const ticked: DatabaseConnection = {
+      id: "own-values",
+      name: "Own",
+      type: "postgres",
+      host: "db.example.com",
+      port: 5432,
+      user: "app",
+      database: "app",
+      agentColumnValues: true,
+      createdAt: new Date(0),
+    };
+    const saved = async (edit: DatabaseConnection, change: (form: ConnectionForm) => void = () => {}) => {
+      const onConnect = mock((_connection: DatabaseConnection) => {});
+      const { result } = renderHook(() =>
+        useConnectionForm({
+          ...defaultProps,
+          editConnection: edit,
+          onConnect,
+          onTestConnection: async () => ({ success: true }),
+        }),
+      );
+      act(() => change(result.current));
+      await act(async () => {
+        await result.current.handleConnect();
+      });
+      return onConnect.mock.calls[0][0];
+    };
+
+    test("loads from the edited connection, and is saved only while it is on", async () => {
+      expect((await saved(ticked)).agentColumnValues).toBe(true);
+      expect("agentColumnValues" in (await saved(ticked, (form) => form.setAgentColumnValues(false)))).toBe(false);
+      const { agentColumnValues: _on, ...off } = ticked;
+      expect("agentColumnValues" in (await saved(off))).toBe(false);
+      expect((await saved(off, (form) => form.setAgentColumnValues(true))).agentColumnValues).toBe(true);
+    });
+
+    test("is not saved for an engine that declares no such reading, which draws no tick to take it back", () => {
+      const { result } = renderHook(() => useConnectionForm({ ...defaultProps, editConnection: ticked }));
+      act(() => result.current.setType(OPEN_OTHER_THAN_POSTGRES));
+      expect("agentColumnValues" in result.current.buildConnection()).toBe(false);
+    });
   });
 
   // Read roots never reach the browser, so they decide nothing here: the run resolves the seed's own roots on the
@@ -1296,7 +1483,9 @@ describe("useConnectionForm", () => {
       agentReadRoots: [`root-${crypto.randomUUID()}`],
       createdAt: copy.createdAt.toISOString(),
     };
-    expect(resolveAgentRunConnectionId(copy, { loaded: true, seeds: [served] }, [])).toEqual({ id: "seed:plant" });
+    expect(resolveAgentRunConnectionId(copy, { loaded: true, seeds: [served] }, [], OWN_PENDING)).toEqual({
+      id: "seed:plant",
+    });
   });
 
   // The fields an engine declares with no dialog never reach the browser either, so they decide nothing here: an
@@ -1322,7 +1511,7 @@ describe("useConnectionForm", () => {
     // part of it.
     const declared = declaredFieldNames(operatorCatalog, OPERATOR_ENGINE);
     expect(declared).toEqual([OPERATOR_DRAWN]);
-    expect(resolveAgentRunConnectionId(copy, { loaded: true, seeds: [served] }, declared)).toEqual({
+    expect(resolveAgentRunConnectionId(copy, { loaded: true, seeds: [served] }, declared, OWN_PENDING)).toEqual({
       id: "seed:plant",
     });
   });
@@ -1429,7 +1618,7 @@ describe("useConnectionForm", () => {
     expect(saved.password).toBeUndefined();
 
     const served = { ...fileSeed, createdAt: fileSeed.createdAt.toISOString() };
-    expect(resolveAgentRunConnectionId(saved, { loaded: true, seeds: [served] }, [])).toEqual({
+    expect(resolveAgentRunConnectionId(saved, { loaded: true, seeds: [served] }, [], OWN_PENDING)).toEqual({
       id: "seed:file-sample",
     });
   });
@@ -2232,6 +2421,19 @@ describe("useConnectionForm", () => {
     );
   });
 
+  test("dbTypes names the compatible products each engine's package declares", () => {
+    const catalog = defaultClientCatalog();
+    const { result } = renderHook(() => useConnectionForm(defaultProps), { catalog });
+
+    expect(result.current.dbTypes.map(({ value, products }) => ({ value, products }))).toEqual(
+      inPickerOrder(catalog.engines).map(({ id, relatives }) => ({
+        value: id,
+        products: relatives.map(({ product }) => product),
+      })),
+    );
+    expect(result.current.dbTypes.some(({ products }) => products.length > 0)).toBe(true);
+  });
+
   // ── handleTestConnection handles network error ─────────────────────────────
 
   test("handleTestConnection sets network error on fetch failure", async () => {
@@ -2593,6 +2795,67 @@ describe("useConnectionForm", () => {
       await result.current.handleConnect();
     });
     expect(onConnect.mock.calls[1][0].skipObjectScan).toBe(true);
+  });
+
+  describe("where the engine lists no objects", () => {
+    /** The published catalog, MySQL's entry stating that its package offers no object tree. */
+    const treeless = () => {
+      const { engines, unavailable } = defaultClientCatalog();
+      return {
+        engines: engines.map((engine) => (engine.id === "mysql" ? { ...engine, declaredObjectTree: false } : engine)),
+        unavailable,
+      };
+    };
+
+    test("a tick kept from another engine is not saved, and is saved again on an engine that lists them", async () => {
+      const onConnect = mock((_connection: DatabaseConnection) => {});
+      const props = { ...defaultProps, onConnect, onTestConnection: async () => ({ success: true }) };
+      for (const [types, saved] of [
+        [["postgres", "mysql"], false],
+        [["postgres", "mysql", "postgres"], true],
+      ] as const) {
+        const { result, unmount } = renderHook(() => useConnectionForm(props), { catalog: treeless() });
+        act(() => result.current.setType("postgres"));
+        act(() => result.current.setSkipObjectScan(true));
+        for (const type of types) act(() => result.current.setType(type));
+        onConnect.mockClear();
+        // oxlint-disable-next-line no-await-in-loop -- one form at a time.
+        await act(async () => {
+          await result.current.handleConnect();
+        });
+        expect(onConnect).toHaveBeenCalledTimes(1);
+        expect({ types, saved: "skipObjectScan" in onConnect.mock.calls[0][0] }).toEqual({ types, saved });
+        unmount();
+      }
+    });
+
+    test("saving a stored connection that carries the choice drops it", async () => {
+      const onConnect = mock((_connection: DatabaseConnection) => {});
+      const editConnection: DatabaseConnection = {
+        id: "c1",
+        name: "Stored",
+        type: "mysql",
+        host: "db.internal",
+        port: 3306,
+        skipObjectScan: true,
+        createdAt: new Date(0),
+      };
+      const { result } = renderHook(
+        () =>
+          useConnectionForm({
+            ...defaultProps,
+            editConnection,
+            onConnect,
+            onTestConnection: async () => ({ success: true }),
+          }),
+        { catalog: treeless() },
+      );
+      await act(async () => {
+        await result.current.handleConnect();
+      });
+      expect(onConnect).toHaveBeenCalledTimes(1);
+      expect("skipObjectScan" in onConnect.mock.calls[0][0]).toBe(false);
+    });
   });
 
   test("editing a connection shows its saved no-scan choice", () => {

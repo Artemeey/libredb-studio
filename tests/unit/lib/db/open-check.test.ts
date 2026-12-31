@@ -15,6 +15,7 @@ import { forgetEgressDecision } from "@/lib/db/egress-decision";
 import { DatabaseConfigError } from "@/lib/db/errors";
 import { errorOutcome } from "@/lib/db/error-record";
 import {
+  ADMINISTRATOR_NOT_CONFINED_SENTENCE,
   assertClaimsGranted,
   assertOpenable,
   assertOpenableBeforeTunnel,
@@ -38,7 +39,7 @@ import { composeFormEntry } from "@/lib/db/connection-compose";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import { absentReading } from "@libredb/provider-sdk/absent-readings";
 import { TUNNEL_FAR_END } from "@/lib/types";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import {
   admittedFor,
   admittedManifest,
@@ -272,6 +273,32 @@ describe("the one ordered open check", () => {
         assertOpenable(granted(engine, { deniedFileAccessRefusal: null }), connectionOf(engine), denied, "connect"),
       ).not.toThrow();
 
+      // 7a. The same posture of an administrator only the setting denies: open where the package confines the handle.
+      const confined = { ...denied, confinedAdministrator: true as const };
+      const administrators = { deniedFileAccessRefusal: "Denied by its grants." };
+      expect(() =>
+        assertOpenable(
+          granted(engine, { ...administrators, confinesDeniedFileAccess: true }),
+          connectionOf(engine),
+          confined,
+          "connect",
+        ),
+      ).not.toThrow();
+      expect(
+        openRefusal(
+          granted(engine, { ...administrators, confinesDeniedFileAccess: true }),
+          connectionOf(engine),
+          denied,
+        ),
+      ).toEqual(refusal(engine, "Denied by its grants."));
+      expect(
+        openRefusal(
+          granted(engine, { ...administrators, confinesDeniedFileAccess: false }),
+          connectionOf(engine),
+          confined,
+        ),
+      ).toEqual(refusal(engine, ADMINISTRATOR_NOT_CONFINED_SENTENCE));
+
       // 9. A host path field the grants name, set, is refused only for a record that offers no host file.
       const [hostPath] = PLANTED_HOST_PATH_FIELDS;
       const hostFiles = granted(engine, { hostPathFields: Object.freeze([hostPath]) });
@@ -349,7 +376,7 @@ describe("the one ordered open check", () => {
       assertOpenable(PACKAGE, connectionOf(PACKAGE, { sshTunnel: { ...tunnelOn(), enabled: false } }), {}, "connect"),
     ).not.toThrow();
 
-    // The crafted cross cases: the offer decides, never the source. A package record offering a tunnel, with a grant
+    // The crafted cross cases: the grant decides, never the source. A package record offering a tunnel, with a grant
     // that takes one, is decided by core as a legacy one is; a legacy record offering none is refused with its
     // grant's sentence.
     const tunnelledPackage = granted(offering(PACKAGE, { sshTunnel: true }), { sshTunnel: null });
@@ -749,6 +776,44 @@ describe("a package's host and port", () => {
       const connection = connectionOf(engine, { ...required, host: "127.0.0.1/", port: 27017 });
       expect(() => assertOpenable(engine, connection, {}, "connect")).not.toThrow();
     }
+  });
+});
+
+describe("a package's host read by its declared host reading", () => {
+  const SNOWFLAKE = committedPackageEngine("provider-snowflake", "snowflake").record;
+  /** A Snowflake connection with `host`, every required field but the Account filled. */
+  const snowflakeConnection = (host: unknown) =>
+    connectionOf(SNOWFLAKE, { host, user: "studio_svc", role: "STUDIO_RO", privateKey: randomUUID() });
+
+  test("Snowflake's record opens with an account identifier, its host and its https:// URL, which 1.3.0 took", () => {
+    for (const host of [
+      "myorg-myacct",
+      "MYORG-MYACCT",
+      "myorg-myacct.snowflakecomputing.com",
+      "https://myorg-myacct.snowflakecomputing.com",
+      "https://myorg-myacct.snowflakecomputing.com/",
+      "https://app.snowflake.com/myorg/myacct/",
+      "xy12345.eu-central-1.aws",
+    ]) {
+      expect(() => assertOpenable(SNOWFLAKE, snowflakeConnection(host), {}, "connect")).not.toThrow();
+    }
+  });
+
+  test("Snowflake's record leaves a text no form reads to the package, whose own open refuses it, and holds a host that is no text to the host rule", () => {
+    // The library load check opens every engine at 127.0.0.1, which no account form reads: the refusal it proves must be
+    // the package's own (scripts/check-lib-load.mjs), so the core open check lets such a text through to the package.
+    for (const host of [
+      "127.0.0.1",
+      "jdbc:snowflake://myorg-myacct.snowflakecomputing.com/?warehouse=WH2",
+      "snowflake://myorg-myacct",
+      "not an account!!",
+      "https://attacker.example/",
+    ]) {
+      expect(() => assertOpenable(SNOWFLAKE, snowflakeConnection(host), {}, "connect")).not.toThrow();
+    }
+    expect(openRefusal(SNOWFLAKE, snowflakeConnection(5432))).toEqual(
+      unnamed("Invalid host: expected a hostname, an IPv4 address or an IPv6 address"),
+    );
   });
 });
 

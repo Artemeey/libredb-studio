@@ -55,13 +55,15 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { CatalogRows, ComposedKindResolver } from "@libredb/provider-sdk/agent";
 import {
+  type ConfirmationConnection,
   type ConfirmationReading,
+  confirmationConnection,
   type ConnectionImportEntry,
   type InventoryCheckInventory,
   PLAN_LABEL_MAX_CHARACTERS,
   type ProviderFunction,
 } from "@libredb/provider-sdk/calls";
-import type { AgentRequestTextForm } from "@libredb/provider-sdk/manifest";
+import type { AgentRequestTextForm, EngineDiscovery } from "@libredb/provider-sdk/manifest";
 import { AgentComposedSqlError } from "@/lib/agent/composed-sql-primitives";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import type { EngineRecord } from "@/lib/db/server-catalog";
@@ -251,6 +253,19 @@ function outcomeOf(call: () => unknown): { readonly answer?: unknown; readonly e
   }
 }
 
+/** A Proxy over `target` each of whose traps throws, as a package's object that runs its own code when it is read. */
+function trappedProxy<T extends object>(target: T): T {
+  const trap = () => {
+    throw new Error("the package's trap ran");
+  };
+  return new Proxy(target, {
+    get: trap,
+    has: trap,
+    ownKeys: trap,
+    getOwnPropertyDescriptor: trap,
+    getPrototypeOf: trap,
+  });
+}
 describe("callPackageFunction", () => {
   test("each slot's answer is held to its form and bound, and a refused answer or a throw names the engine and the slot in Studio's words", () => {
     const logged = spyOn(logger, "error").mockImplementation(() => undefined);
@@ -419,7 +434,7 @@ describe("callPackageFunction", () => {
 });
 
 describe("callCaptureBuilder", () => {
-  test("a capture builder's answer is held to its form, and a refused answer or a throw names the engine and its catalog capture in Studio's words", () => {
+  test("a capture builder's answer is held to its form, and a refused answer, a throw, or a throw of a trap inside its answer names the engine and its catalog capture in Studio's words", () => {
     const logged = spyOn(logger, "error").mockImplementation(() => undefined);
     try {
       const read = engineWith({
@@ -453,6 +468,12 @@ describe("callCaptureBuilder", () => {
         ["no map", () => ({ orders: capturedTable("orders") }), "wrong-form"],
         ["a promise", () => Promise.resolve(new Map()), "thenable"],
         ["a proxy", () => new Proxy(new Map(), {}), "wrong-form"],
+        // A Proxy inside the answer runs the package's own trap while Studio checks it: a throw there is the package's.
+        [
+          "a table whose proxy's trap throws",
+          () => new Map([["orders", trappedProxy(capturedTable("orders"))]]),
+          "threw",
+        ],
         [
           "more tables than rows",
           () => new Map(["a", "b", "c", "d"].map((name) => [name, capturedTable(name)])),
@@ -1118,6 +1139,62 @@ describe("readPackageConfirmation", () => {
     expect(() => readPackageConfirmation(unreviewed, "drop x")).toThrow(TypeError);
     expect(counted.calls).toEqual([]);
   });
+
+  test("a confirmation reader forwards the optional connection context as its second argument and preserves the one-argument shape without it", () => {
+    const logged = spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      const statement = `drop ${randomUUID()}`;
+      const marker = randomUUID();
+      const context: ConfirmationConnection = confirmationConnection({
+        readOnly: true,
+        seedId: "s1",
+        fieldClasses: [
+          { field: "mode", class: "public" },
+          { field: "token", class: "secret" },
+        ],
+        hostPathFields: [],
+        values: { mode: "refuse", token: marker, password: marker },
+      });
+      const counted = counting(((_text: string, connection?: ConfirmationConnection) =>
+        connection?.readOnly === true && connection.fields.mode === "refuse"
+          ? { kind: "refusal", sentence: "Writes are refused." }
+          : { kind: "operations", operations: ["drop"] }) as ProviderFunction);
+      const engine = confirmationEngine(counted.reader as ProviderFunction);
+
+      expect(readPackageConfirmation(engine, statement, context)).toEqual({
+        kind: "refusal",
+        sentence: "Writes are refused.",
+      });
+      expect(readPackageConfirmation(engine, statement)).toEqual({
+        kind: "operations",
+        operations: ["drop"],
+      });
+      expect(counted.calls).toEqual([
+        { self: undefined, args: [statement, context] },
+        { self: undefined, args: [statement] },
+      ]);
+      const forwarded = counted.calls[0]?.args[1] as ConfirmationConnection;
+      expect([
+        Object.isFrozen(forwarded),
+        Object.isFrozen(forwarded.fields),
+        Object.isFrozen(forwarded.withheld),
+      ]).toEqual([true, true, true]);
+      expect(JSON.stringify(forwarded)).not.toContain(marker);
+
+      // A failure when connection context is supplied still answers unreadable and logs safely without secrets.
+      const failing = confirmationEngine(throwing(new Error(marker)) as ProviderFunction);
+      expect(readPackageConfirmation(failing, statement, context)).toEqual({ kind: "unreadable" });
+      expect(logged.mock.calls).toEqual([
+        [
+          "[confirmation] A provider package's confirmation reader failed, so Studio asks for a confirmation of the statement.",
+          { engine: failing.id, slot: CONFIRMATION_READER, kind: "threw" },
+        ],
+      ]);
+      expect(JSON.stringify(logged.mock.calls)).not.toContain(marker);
+    } finally {
+      logged.mockRestore();
+    }
+  });
 });
 
 const IMPORTER = "/connection/import/importer";
@@ -1448,6 +1525,13 @@ function discoveryEngine(discovered: ProviderFunction): EngineRecord {
   return catalog.engines.get(id) as EngineRecord;
 }
 
+/** The container discovery `engine`'s declaration states, which a caller hands over with the container. */
+function discoveryOf(engine: EngineRecord): EngineDiscovery {
+  const { discovery } = engine.declaration;
+  if (discovery === undefined) throw new Error(`the planted engine ${engine.id} states no discovery`);
+  return discovery;
+}
+
 describe("readPackageDiscoveredConnection", () => {
   test("a discovery function is handed the container with only its engine's declared keys, and its answer is passed through", () => {
     const logged = spyOn(logger, "error").mockImplementation(() => undefined);
@@ -1459,7 +1543,7 @@ describe("readPackageDiscoveredConnection", () => {
       })) as ProviderFunction);
       const engine = discoveryEngine(counted.reader as ProviderFunction);
       const other = randomUUID();
-      const answer = readPackageDiscoveredConnection(engine, {
+      const answer = readPackageDiscoveredConnection(engine, discoveryOf(engine), {
         variant: "Acme",
         matchedBy: "env",
         env: { ACME_USER: "", ACME_PASSWORD: password, OTHER_PASSWORD: other, REDIS_PASSWORD: other },
@@ -1482,7 +1566,7 @@ describe("readPackageDiscoveredConnection", () => {
       expect(JSON.stringify(counted.calls)).not.toContain(other);
 
       // A declared command line variable is handed by name.
-      readPackageDiscoveredConnection(engine, {
+      readPackageDiscoveredConnection(engine, discoveryOf(engine), {
         variant: "Acme",
         matchedBy: "image",
         env: { ACME_USER: "admin" },
@@ -1503,9 +1587,14 @@ describe("readPackageDiscoveredConnection", () => {
       // A missing declared key and a container that is none of the engine's are passed through.
       const container = { variant: "Acme", matchedBy: "image", env: {}, commandPasswordVariable: null } as const;
       const missing = discoveryEngine((() => ({ kind: "missing", key: "ACME_PASSWORD" })) as ProviderFunction);
-      expect(readPackageDiscoveredConnection(missing, container)).toEqual({ kind: "missing", key: "ACME_PASSWORD" });
+      expect(readPackageDiscoveredConnection(missing, discoveryOf(missing), container)).toEqual({
+        kind: "missing",
+        key: "ACME_PASSWORD",
+      });
       const unmatched = discoveryEngine((() => ({ kind: "not-matched" })) as ProviderFunction);
-      expect(readPackageDiscoveredConnection(unmatched, container)).toEqual({ kind: "not-matched" });
+      expect(readPackageDiscoveredConnection(unmatched, discoveryOf(unmatched), container)).toEqual({
+        kind: "not-matched",
+      });
       expect(logged).not.toHaveBeenCalled();
       expect(counted.calls).toHaveLength(2);
     } finally {
@@ -1549,7 +1638,7 @@ describe("readPackageDiscoveredConnection", () => {
       for (const [name, discovered, kind] of cases) {
         logged.mockClear();
         const engine = discoveryEngine(discovered);
-        const answer = readPackageDiscoveredConnection(engine, container);
+        const answer = readPackageDiscoveredConnection(engine, discoveryOf(engine), container);
         expect({ name, answer }).toEqual({ name, answer: { kind: "failed" } });
         expect({ name, calls: logged.mock.calls.length }).toEqual({ name, calls: 1 });
         expect({ name, line: logged.mock.calls[0]?.[0], named: logged.mock.calls[0]?.[1] }).toEqual({

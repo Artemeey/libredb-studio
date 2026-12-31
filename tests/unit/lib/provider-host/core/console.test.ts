@@ -27,6 +27,7 @@ import {
   PAGE_MAX_BYTES,
   type PumpLimits,
   type ResultSource,
+  type RowBatch,
   rowsSource,
   type SocketEgress,
   sparseRowsSource,
@@ -39,8 +40,9 @@ import {
   type ExecuteCall,
   type ExecuteRecord,
   type HostCallPorts,
+  type PageLimits,
 } from "@/lib/provider-host/core/console";
-import { createPageBudget } from "@/lib/provider-host/core/page-budget";
+import { createPageBudget, type PageTaker } from "@/lib/provider-host/core/page-budget";
 import { createMockProvider } from "../../../../helpers/mock-provider";
 
 let executeCall: ExecuteCall;
@@ -456,6 +458,155 @@ describe("executeCall", () => {
       refusals: [{ rule: "execute-answer-unreadable", pointer: "/results/0/sparseRows" }],
     });
     expect(stated.seen).toEqual({ pulls: 0, closes: 1 });
+  });
+
+  test("a page record carries the statement figures the answer stated, frozen, and none where it stated none", async () => {
+    const { ports } = portsOf();
+    const stats = [{ key: "rowsRead", label: "Rows read", value: 3, unit: "rows" }];
+    const run = (over: Partial<ExecuteAnswer>) =>
+      executeCall(
+        sessionOf(async () => answerOf([rowsSource([{ name: "v" }], [[1]])], over)).session,
+        requestOf(),
+        contextOf(),
+        () => LIMITS,
+        ports,
+      );
+
+    const record = await run({ stats });
+    if (record.kind !== "page") throw new Error(`the answer was not a page: ${JSON.stringify(record)}`);
+    expect(record.stats).toEqual(stats);
+    expect(record.stats).not.toBe(stats);
+    expect(Object.isFrozen(record.stats)).toBe(true);
+    expect(Object.isFrozen(record.stats?.[0])).toBe(true);
+    record.release();
+
+    const plain = await run({});
+    if (plain.kind !== "page") throw new Error(`the answer was not a page: ${JSON.stringify(plain)}`);
+    expect("stats" in plain).toBe(false);
+    plain.release();
+  });
+
+  test("a page record and the taker of its rows are told the columns the rows bring", async () => {
+    const { ports } = portsOf();
+    const growing = (): ResultSource => {
+      const batches: RowBatch[] = [
+        { rows: [["a"]], done: false },
+        { rows: [["b", 1]], done: false, newColumns: [{ name: "n", type: "int" }] },
+        { rows: [[undefined, 2, true]], done: true, newColumns: [{ name: "live" }] },
+      ];
+      return {
+        columns: [{ name: "id" }],
+        sparseRows: true,
+        next: async () => batches.shift() as RowBatch,
+        close: async () => {},
+      };
+    };
+    const limits = { ...LIMITS, maxRows: 10 };
+    const run = (over: Partial<PageLimits> = {}) =>
+      executeCall(
+        sessionOf(async () => answerOf([growing()])).session,
+        requestOf(),
+        contextOf(),
+        () => ({ ...limits, ...over }),
+        ports,
+      );
+    const brought = [{ name: "n", type: "int" }, { name: "live" }];
+
+    const kept = await run();
+    if (kept.kind !== "page") throw new Error(`the answer was not a page: ${JSON.stringify(kept)}`);
+    expect(kept.page).toMatchObject({ rows: [["a"], ["b", 1], [undefined, 2, true]], newColumns: brought });
+    kept.release();
+
+    const taken: unknown[] = [];
+    const into: PageTaker = {
+      take: (rows, _, newColumns) => taken.push([rows, newColumns]),
+      room: () => undefined,
+    };
+    const handed = await run({ into });
+    if (handed.kind !== "page") throw new Error(`the answer was not a page: ${JSON.stringify(handed)}`);
+    expect(handed.page).toMatchObject({ rows: [], newColumns: brought });
+    expect(taken).toEqual([
+      [[["a"]], []],
+      [[["b", 1]], [brought[0]]],
+      [[[undefined, 2, true]], [brought[1]]],
+    ]);
+    handed.release();
+  });
+
+  test("a page record hands on the JSON texts its first result states, each a row, a column and a text, as its reader walks them", async () => {
+    const { ports } = portsOf();
+    const columns = [{ name: "id" }, { name: "doc" }];
+    const source = (jsonTexts?: unknown) =>
+      ({ ...rowsSource(columns, [["a", { n: "9007199254740993" }]]), jsonTexts }) as ResultSource;
+    const recordOf = async (results: readonly ResultSource[]) => {
+      const { session } = sessionOf(async () => answerOf(results));
+      const record = await executeCall(session, requestOf(), contextOf(), () => LIMITS, ports);
+      if (record.kind !== "page") throw new Error(`the answer was not a page: ${JSON.stringify(record)}`);
+      record.release();
+      return record;
+    };
+    const text = { row: 0, column: 1, text: '{"n": 9007199254740993}' };
+    let made = 0;
+    const walked = (entries: readonly unknown[]) => ({
+      *[Symbol.iterator]() {
+        for (const entry of entries) {
+          made += 1;
+          yield entry;
+        }
+      },
+    });
+
+    // One of a row the page does not hold is the reader's to leave out.
+    const record = await recordOf([source(walked([text, { ...text, row: 7 }]))]);
+    expect(made).toBe(0);
+    for (const entry of record.jsonTexts ?? []) {
+      expect(entry).toEqual(text);
+      break;
+    }
+    expect(made).toBe(1);
+
+    // What is no text of a cell is left out, and one that is arrives as its three members and nothing else of its own.
+    class Cell {
+      readonly row = 0;
+      readonly column = 1;
+      readonly text = text.text;
+    }
+    const stated = [
+      null,
+      "x",
+      { ...text, row: -1 },
+      { ...text, column: 0.5 },
+      { row: 0, text: text.text },
+      { ...text, text: 1 },
+      new Cell(),
+      { ...text, planted: marker() },
+    ];
+    expect([...((await recordOf([source(stated)])).jsonTexts ?? [])]).toStrictEqual([text, text]);
+
+    // No text to walk: no result, none stated, and the texts of a result that is not read.
+    for (const results of [[], [source()], [source(), source([text])]]) {
+      // oxlint-disable-next-line no-await-in-loop -- one execute at a time, each record released before the next.
+      expect("jsonTexts" in (await recordOf(results))).toBe(false);
+    }
+
+    // Texts that cannot be walked, or that are an accessor, are refused as the package's defect, and nothing is walked.
+    const getter = Object.defineProperty(source(), "jsonTexts", { get: () => walked([text]), enumerable: true });
+    for (const refused of [source({ 0: text, length: 1 }), source(1), getter]) {
+      // oxlint-disable-next-line no-await-in-loop -- one execute at a time.
+      const answer = await executeCall(
+        sessionOf(async () => answerOf([refused])).session,
+        requestOf(),
+        contextOf(),
+        () => LIMITS,
+        ports,
+      );
+      expect(answer).toEqual({
+        kind: "refused",
+        called: true,
+        refusals: [{ rule: "execute-answer-unreadable", pointer: "/results/0/jsonTexts" }],
+      });
+    }
+    expect(made).toBe(1);
   });
 
   test("a malformed execution time, row count or warning list is refused at the core as the package's defect", async () => {
@@ -897,6 +1048,21 @@ describe("a package's metadata-only answer", () => {
     expect(Object.isFrozen(held.metadataColumns)).toBe(true);
     held.release();
 
+    // A text the package lists is none of the declared kinds, so the record carries none.
+    const texted = Object.assign(rowPerPull(names, [["a", 1, true]]).source, {
+      jsonTexts: [{ row: 0, column: 0, text: marker() }],
+    });
+    const textless = await run(
+      session(() => answerOf([texted])),
+      requestOf({ readOnly }),
+      contextOf(),
+      () => LIMITS,
+      ports,
+    );
+    if (textless.kind !== "page") throw new Error(`the answer was not a page: ${JSON.stringify(textless)}`);
+    expect("jsonTexts" in textless).toBe(false);
+    textless.release();
+
     // A package that renames its column during the pump, after the column check, is answered the declared names.
     const renamed = rowPerPull(names, [["a", 1, true]]);
     const pull = renamed.source.next;
@@ -920,7 +1086,38 @@ describe("a package's metadata-only answer", () => {
     expect(late.metadataColumns).toEqual(names);
     late.release();
 
+    // Rows that bring a column beside the operation's are an answer of none that is stated, whatever they hold there.
     const planted = marker();
+    const grown = [
+      { rows: [["a", 1, true]], done: false },
+      { rows: [["b", 2, false, planted]], done: true, newColumns: [{ name: planted }] },
+    ];
+    let grownCloses = 0;
+    const wider: ResultSource = {
+      columns: names.map((name) => ({ name })),
+      sparseRows: true,
+      next: async () => grown.shift() as RowBatch,
+      close: async () => {
+        grownCloses += 1;
+      },
+    };
+    const taken: unknown[] = [];
+    const into: PageTaker = { take: (rows) => taken.push(rows), room: () => undefined };
+    const refusedColumns = await run(
+      session(() => answerOf([wider])),
+      requestOf({ readOnly }),
+      contextOf(),
+      () => ({ ...LIMITS, into }),
+      ports,
+    );
+    expect(refusedColumns).toEqual({
+      kind: "refused",
+      called: true,
+      refusals: [{ rule: "metadata-only-answer-unreadable", pointer: "/newColumns" }],
+    });
+    expect([taken, grownCloses]).toEqual([[], 1]);
+    expect(budget.state().held).toBe(0);
+
     const columnCases: readonly (readonly string[])[] = [
       ["total", "label", "live"],
       ["label", "total", "live", planted],

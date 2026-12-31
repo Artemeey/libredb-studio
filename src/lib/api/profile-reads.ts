@@ -1,5 +1,5 @@
 import type { ExecuteRequest } from "@libredb/provider-sdk/calls";
-import { callContext, executeDeadlineFor, executeViewsFor, hostPorts } from "@/lib/api/editor-query";
+import { withCallContext, executeDeadlineFor, executeViewsFor, hostPorts } from "@/lib/api/editor-query";
 import { type ConsoleTarget, markedCall, type TargetReadForm } from "@/lib/api/session-target";
 import type { ProviderTextScrub } from "@/lib/db/operations/provider-text";
 import { refusalError, stopError } from "@/lib/provider-host/access";
@@ -10,9 +10,10 @@ import type { QueryResult } from "@/lib/types";
 /*
  * THE DATA PROFILE'S READS ON THE PROVIDER HOST CORE.
  *
- * `openProfileReads` is the caller facade of `POST /api/db/profile` (src/app/api/db/profile/route.ts): every read the
- * route sends is one host core execute on the editor's console target the route opened, so the route
- * calls no provider statement member and forks on no form. A read the route composes, the row count, a column's
+ * `openProfileReads` is the caller facade of the data profile's shared core (`objectProfile` in
+ * src/lib/api/object-profile.ts), which `POST /api/db/profile` and the providers entry's `readObjectProfile` read: every
+ * read the profile sends is one host core execute on the editor's console target its caller opened, so the profile
+ * calls no provider statement member and forks on no form. A read the profile composes, the row count, a column's
  * measures and its null count, runs as the target's composed read
  * (`ConsoleTarget.composedRead`), so it reaches the engine exactly as written, with every row as its page: a provider
  * package's as the composed
@@ -36,7 +37,7 @@ import type { QueryResult } from "@/lib/types";
  * when the request left, `StudioTimeoutRefusal` with the editor statement's sentence when its deadline ended it, each
  * not-sent when refused at its start, outcome unknown otherwise. No read sends a run id, so no cancel is sent, and a
  * read's failure after the stop is logged under the route by kind and code, never its text (`hostPorts`). Every failure
- * of a read is thrown as the request's answer of it (`ProfileRequest.answer`), the route's one answer of the engine's
+ * of a read is thrown as the request's answer of it (`ProfileRequest.answer`), the caller's one answer of the engine's
  * failures, which answers Studio's own as themselves.
  */
 
@@ -79,11 +80,13 @@ export function openProfileReads(
     answered: (result: QueryResult, record: PageRecord) => Answer,
   ): Promise<Answer> => {
     const sent: ExecuteRequest = { statement: form.statement, page: form.page };
-    const context = callContext(executeDeadlineFor(target.timeout(), now()), caller, target.env, target.socketEgress);
+    const deadline = executeDeadlineFor(target.timeout(), now());
     let record: Awaited<ReturnType<typeof core.executeCall>>;
     try {
       record = await markedCall(target, () =>
-        core.executeCall(form.session, sent, context, form.pumpLimits, hostPorts(route)),
+        withCallContext(deadline, caller, target, (context) =>
+          core.executeCall(form.session, sent, context, form.pumpLimits, hostPorts(route)),
+        ),
       );
     } catch (error) {
       throw request.answer(error);

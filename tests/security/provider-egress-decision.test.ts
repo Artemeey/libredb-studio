@@ -1,5 +1,5 @@
 /**
- * Every served engine's open is handed the egress decision core took (FND-2 slice 2b, docs/SECURITY.md row 0.6), never
+ * Every served engine's open is handed the egress decision core took (FND-2 slice 2b, docs/SECURITY_CONTROLS.md row 0.6), never
  * a caller's.
  *
  * Core reads DB_HTTP_BLOCK_PRIVATE_HOSTS once per process (`src/lib/db/egress-decision.ts`). Every engine is served by
@@ -8,7 +8,7 @@
  * the published server catalog and finds the very decision object the process keeps there, by identity, under either
  * setting of the variable. A provider package's socket dial and the SDK's text transport take the decision in
  * tests/security/package-egress-dial.test.ts; SNMP's name lookup asks the call's egress service, held in its package's
- * packages/provider-snmp/tests/unit/egress.test.ts; a provider handed a blocking decision refusing on the fetch path is
+ * libredb-studio-plugins/providers/snmp/tests/unit/egress.test.ts; a provider handed a blocking decision refusing on the fetch path is
  * held by tests/unit/db/http/egress-policy-providers.test.ts.
  */
 import { afterAll, describe, expect, test } from "bun:test";
@@ -40,7 +40,7 @@ function openContextOf(engine: EngineRecord) {
   });
 }
 
-describe("a served engine's open is handed the egress decision core took (FND-2 slice 2b)", () => {
+describe("control 0.6: a served engine's open is handed the egress decision core took (FND-2 slice 2b)", () => {
   for (const flag of ["true", "false"]) {
     test(`every served engine's open context carries the process's decision by identity, DB_HTTP_BLOCK_PRIVATE_HOSTS=${flag}`, () => {
       setEgressFlag(flag);

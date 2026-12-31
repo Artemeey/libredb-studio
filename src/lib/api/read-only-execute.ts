@@ -1,14 +1,14 @@
 import {
   BATCH_MAX_BYTES,
   type Column,
-  deadlineSignal,
   type ExecuteAnswer,
   type ExecuteRequest,
   PAGE_MAX_BYTES,
   type PageBound,
   type PumpLimits,
 } from "@libredb/provider-sdk/calls";
-import { contextOn, hostPorts } from "@/lib/api/editor-query";
+import { hostPorts, withCallContext } from "@/lib/api/editor-query";
+import { rowsHeldWithTexts } from "@/lib/api/json-texts";
 import { isPackageFailure, packageStatementFailure, packageWarnings } from "@/lib/api/package-errors";
 import { markedCall, type ReadOnlyStatementTarget, readOnlyPageResult } from "@/lib/api/session-target";
 import { markNotSent, QueryError, StudioTimeBudgetRefusal } from "@/lib/db/errors";
@@ -22,16 +22,16 @@ import { type BudgetView, budgetRefusalError, budgetStopError } from "@/lib/prov
 import type { HostCore } from "@/lib/provider-host/core/host-core";
 import { hostCore } from "@/lib/provider-host/instance";
 import { packageReadAllowance } from "@/lib/provider-host/package-read-allowance";
-import type { QueryResult } from "@/lib/types";
+import type { JsonCellText, QueryResult } from "@/lib/types";
 
 /*
- * THE AGENT'S, THE HAND-OVER'S AND MCP'S STATEMENTS ON THE PROVIDER HOST CORE.
+ * THE AGENT'S AND MCP'S STATEMENTS ON THE PROVIDER HOST CORE.
  *
  * `runReadOnlyPage` is the caller facade of a read-only statement and the page it asks for: every MCP statement
  * tool's statement (`statementOnHost` in src/lib/mcp/tools/run-statement.ts), whose deadline is the MCP
  * call's, and whose page run_read_query bounds. `runReadOnlyExecute` is the same facade with every row as its page:
  * every statement the agent's run sends, the model's and every composed grounding statement (`runStatement` in
- * src/lib/agent/tools.ts), and the editor's hand-over replay (src/app/api/agent/runs/[runId]/handover/route.ts). Each
+ * src/lib/agent/tools.ts). Each
  * runs on a target (`ReadOnlyStatementTarget` in ./session-target): a provider package's read-only statement
  * session's, which the last paragraph describes.
  *
@@ -81,8 +81,9 @@ import type { QueryResult } from "@/lib/types";
  * service over it, `readAllowance` (`packageReadAllowance` in src/lib/provider-host/package-read-allowance.ts), whose
  * refusal of a package's charge is answered as Studio's own from the host's record of it (`studioFailureAnswer` in
  * ./package-errors), and a context of a budget without one carries none. The page is read into a result (`readOnlyPageResult` in
- * ./session-target), under the first result's columns, with their declared types and vector shapes, or the stated
- * operation's column names with no type and no vector shape for a page the host held to a metadata-only operation, a page the host cut at its 32 MiB refused as `StudioByteBudgetRefusal` with none of its rows, held
+ * ./session-target), under the first result's columns and those its rows brought, with their declared types and vector
+ * shapes, or the stated operation's column names with no type and no vector shape for a page the host held to a
+ * metadata-only operation, a page the host cut at its 32 MiB refused as `StudioByteBudgetRefusal` with none of its rows, held
  * again to the budget as the provider arm's, and its warnings answered by the engine record's words grant: as Studio's
  * one sentence naming their count, each logged once through core's scrub (`packageWarnings` in ./package-errors), where
  * the grant is code-only, and through the scrub where it is scrubbed. A failure the package raised, or a refusal of what
@@ -237,8 +238,8 @@ async function readOnlySessionPage(
       ...(mode === undefined ? {} : { mode }),
     },
   };
-  // The first result's columns, kept from the answer the pump reads, since a page record carries none; a page held to a
-  // metadata-only operation is answered under that operation's names instead (`readOnlyPageResult`).
+  // The first result's columns, kept from the answer the pump reads: a page record carries only those its rows brought.
+  // A page held to a metadata-only operation is answered under that operation's names instead (`readOnlyPageResult`).
   let columns: readonly Column[] = [];
   const pumpLimits = (answer: ExecuteAnswer): PumpLimits => {
     columns = answer.results[0]?.columns ?? [];
@@ -254,16 +255,18 @@ async function readOnlySessionPage(
   let record: Awaited<ReturnType<HostCore["executeCall"]>>;
   try {
     record = await markedCall(target, () =>
-      core.executeCall(
-        session,
-        request,
-        {
-          ...contextOn(deadline, deadlineSignal(deadline, call.caller), target.env, target.socketEgress),
-          // The run's or the call's ledger, as a host service.
-          ...(budget.readAllowance !== undefined && { readAllowance: packageReadAllowance(budget.readAllowance) }),
-        },
-        pumpLimits,
-        hostPorts(call.route),
+      withCallContext(deadline, call.caller, target, (ctx) =>
+        core.executeCall(
+          session,
+          request,
+          {
+            ...ctx,
+            // The run's or the call's ledger, as a host service.
+            ...(budget.readAllowance !== undefined && { readAllowance: packageReadAllowance(budget.readAllowance) }),
+          },
+          pumpLimits,
+          hostPorts(call.route),
+        ),
       ),
     );
   } catch (error) {
@@ -288,7 +291,22 @@ async function readOnlySessionPage(
         : packageWarnings("execute", record.warnings, scrub, call.route);
     // Studio answers whether it applied a page it wrote, never the package's word for it.
     const pageApplied = sent.pageApplied ?? record.pageApplied;
-    return { result: warnings.length === 0 ? result : { ...result, warnings }, pageApplied };
+    const maxBytes = Math.min(budget.maxResultBytes, PAGE_MAX_BYTES);
+    let jsonTexts: readonly JsonCellText[];
+    try {
+      // The model, MCP and the library's `queryReadOnly` read this answer too and show no text, so it does not say
+      // where its documents go without theirs.
+      ({ jsonTexts } = rowsHeldWithTexts(record, result.rows.length, maxBytes, null));
+    } catch (error) {
+      // The package makes each text as it is walked, so it can fail here as it can in its execute.
+      throw packageAnswer(error);
+    }
+    const answered = {
+      ...result,
+      ...(jsonTexts.length > 0 && { jsonTexts }),
+      ...(warnings.length > 0 && { warnings }),
+    };
+    return { result: answered, pageApplied };
   } finally {
     record.release();
   }

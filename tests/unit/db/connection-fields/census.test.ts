@@ -3,25 +3,29 @@
  * vocabulary of field names, the seed-only refusal writer, and an import graph that reaches neither React's icon set
  * nor src/lib/db-ui-config.ts.
  * Below it, the close of #3309: no core table, SDK enum, connection type or core source names a field one engine
- * declares for itself.
+ * declares for itself. The engines are the bundled set's (scripts/bundled-set.mjs) and the SDK's schema is the
+ * installed SDK's (tests/helpers/sdk-files.ts); the SDK's own source is the plugins repository's to scan.
  */
 import { describe, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
 import { CONNECTION_FIELD_DESCRIPTORS, type SeedOnlyFields, seedOnlyRefusal } from "@/lib/db/connection-fields";
 import { SeedConnectionSchema } from "@/lib/seed/types";
 import { CONNECTION_FIELDS } from "@/lib/storage/secret-fields";
 import type { DatabaseConnection } from "@/lib/types";
+import { bundledPackages } from "../../../../scripts/bundled-set.mjs";
+import { parseSources, type SyntaxParser, withSyntaxParser } from "../../../../scripts/typescript-syntax.mjs";
 import { trackedFiles } from "../../../helpers/repo-text-scope";
+import { sdkSchemaFile } from "../../../helpers/sdk-files";
 import { SINGLE_ENGINE_FIELDS, SINGLE_ENGINE_NAMES } from "../../../helpers/single-engine-fields";
 
 const ROOT = join(import.meta.dir, "..", "..", "..", "..");
 const MODULE = join(ROOT, "src/lib/db/connection-fields.ts");
 
 /** Every specifier a module loads at run time: value imports and re-exports, never a type-only one. */
-function valueImports(path: string): string[] {
-  const file = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+async function valueImports(path: string, parser: SyntaxParser): Promise<string[]> {
+  const file = await parser.parse(path, readFileSync(path, "utf8"));
   const found: string[] = [];
   for (const statement of file.statements) {
     if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) continue;
@@ -29,7 +33,7 @@ function valueImports(path: string): string[] {
     if (specifier === undefined || !ts.isStringLiteral(specifier)) continue;
     if (ts.isImportDeclaration(statement)) {
       const clause = statement.importClause;
-      if (clause?.isTypeOnly === true) continue;
+      if (clause?.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
       const bindings = clause?.namedBindings;
       const onlyTypes =
         clause !== undefined &&
@@ -59,24 +63,27 @@ function resolveLocal(from: string, specifier: string): string | null {
 }
 
 /** Every specifier the module's run-time import graph reaches, followed through repository files. */
-function reachedSpecifiers(entry: string): string[] {
+async function reachedSpecifiers(entry: string): Promise<string[]> {
   const seen = new Set<string>();
   const specifiers = new Set<string>();
   const queue = [entry];
-  while (queue.length > 0) {
-    const path = queue.pop() as string;
-    if (seen.has(path)) continue;
-    seen.add(path);
-    for (const specifier of valueImports(path)) {
-      specifiers.add(specifier);
-      const local = resolveLocal(path, specifier);
-      if (local !== null) queue.push(local);
+  await withSyntaxParser(async (parser) => {
+    while (queue.length > 0) {
+      const path = queue.pop() as string;
+      if (seen.has(path)) continue;
+      seen.add(path);
+      // oxlint-disable-next-line no-await-in-loop -- the imports of each file name the files parsed after it.
+      for (const specifier of await valueImports(path, parser)) {
+        specifiers.add(specifier);
+        const local = resolveLocal(path, specifier);
+        if (local !== null) queue.push(local);
+      }
     }
-  }
+  });
   return [...specifiers];
 }
 
-describe("the connection-field vocabulary (src/lib/db/connection-fields.ts)", () => {
+describe("control 3.41: the connection-field vocabulary (src/lib/db/connection-fields.ts)", () => {
   // Rows keeping today's lists had LibreDB's as their last row: no engine is served by the legacy path since its move
   // into its provider package (#3182), and the rows go with the legacy machinery (backlog PP398).
 
@@ -87,11 +94,8 @@ describe("the connection-field vocabulary (src/lib/db/connection-fields.ts)", ()
     const take = (id: string, fields: readonly string[]) => {
       for (const field of fields) takers.set(field, [...(takers.get(field) ?? []), id]);
     };
-    const packages = join(ROOT, "packages");
-    for (const directory of readdirSync(packages).filter((name) => name.startsWith("provider-"))) {
-      const manifest = join(packages, directory, "libredb-provider.json");
-      if (!existsSync(manifest)) continue;
-      const { engines } = JSON.parse(readFileSync(manifest, "utf8")) as {
+    for (const { manifestFile } of bundledPackages(ROOT)) {
+      const { engines } = JSON.parse(readFileSync(manifestFile, "utf8")) as {
         engines: { id: string; connection: { fields: string[] } }[];
       };
       for (const engine of engines) take(engine.id, engine.connection.fields);
@@ -123,8 +127,8 @@ describe("the connection-field vocabulary (src/lib/db/connection-fields.ts)", ()
     expect(run.exitCode).toBe(0);
   });
 
-  test("its import graph reaches neither the icon set nor the dialog's table", () => {
-    const reached = reachedSpecifiers(MODULE);
+  test("its import graph reaches neither the icon set nor the dialog's table", async () => {
+    const reached = await reachedSpecifiers(MODULE);
     expect(reached.filter((specifier) => specifier === "lucide-react" || specifier === "@/lib/db-ui-config")).toEqual(
       [],
     );
@@ -143,15 +147,13 @@ const DISTINCTIVE = [
   "tlsServerName",
 ] as const;
 
-/** The trees of core source, the VS Code extension's and the SDK's own source the word scan reads. */
-const SCANNED = ["src/", "bin/", "scripts/", "vscode-extension/src/", "packages/provider-sdk/src/"];
+/** The trees of core source and the VS Code extension's the word scan reads. */
+const SCANNED = ["src/", "bin/", "scripts/", "vscode-extension/src/"];
 
 /** The SSH tunnel's own sign-in method, a member of `sshTunnel`, never an engine's connection field. */
 const SSH_TUNNEL = "the SSH tunnel's own authMethod, a member of sshTunnel, not an engine's connection field";
 /** A Kubernetes Service's name, which resource discovery reads and writes, never an Oracle connection field. */
 const KUBERNETES_SERVICE = "a Kubernetes Service's name in resource discovery, not Oracle's connection field";
-/** The SDK's discovery field kind `serviceName`, the name of a Service a discovered resource dials. */
-const DISCOVERY_KIND = "the SDK's discovery resource field kind serviceName, a Service's name";
 /** The governance contract v1 is published and versioned: its wire keys change only with a new contract version. */
 const GOVERNANCE = "a wire key of the published governance contract v1, which changes only with its version";
 
@@ -160,10 +162,6 @@ const GOVERNANCE = "a wire key of the published governance contract v1, which ch
  * that no longer names an allowed name fails here until its entry goes.
  */
 const ALLOWED: Readonly<Record<string, { readonly names: readonly string[]; readonly reason: string }>> = {
-  "packages/provider-sdk/src/manifest/manifest-schema.generated.ts": { names: ["serviceName"], reason: DISCOVERY_KIND },
-  "packages/provider-sdk/src/manifest/manifest-types.generated.ts": { names: ["serviceName"], reason: DISCOVERY_KIND },
-  "packages/provider-sdk/src/manifest/manifest.schema.json": { names: ["serviceName"], reason: DISCOVERY_KIND },
-  "packages/provider-sdk/src/manifest/validate.ts": { names: ["serviceName"], reason: DISCOVERY_KIND },
   "scripts/core-engine-prose.lists.json": {
     names: ["authSource"],
     reason: `the generated prose baseline quoting the governance vector script's line: ${GOVERNANCE}`,
@@ -171,10 +169,6 @@ const ALLOWED: Readonly<Record<string, { readonly names: readonly string[]; read
   "scripts/generate-governance-vectors.ts": {
     names: ["apiKeyId", "apiKeySecret", "authSource", "instanceName", "serviceName"],
     reason: `the vectors of the published governance contract v1: ${GOVERNANCE}`,
-  },
-  "scripts/isolation-ratchet.ts": {
-    names: ["serviceName"],
-    reason: "the pending entry of #3225, Oracle's server level, which that issue settles",
   },
   "src/hooks/use-connection-form.ts": { names: ["authMethod"], reason: SSH_TUNNEL },
   "src/hooks/use-connection-payload.ts": { names: ["authMethod"], reason: SSH_TUNNEL },
@@ -193,24 +187,26 @@ const ALLOWED: Readonly<Record<string, { readonly names: readonly string[]; read
 };
 
 /** The property names of the object literal a module's top-level `const` of that name is set to, read from its source. */
-function literalKeys(path: string, name: string): string[] {
-  const file = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+async function literalKeys(path: string, name: string): Promise<string[]> {
+  const [file] = await parseSources([{ path, text: readFileSync(path, "utf8") }]);
   let found: ts.ObjectLiteralExpression | undefined;
   const visit = (node: ts.Node): void => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
       const literal = (function inner(expression: ts.Node): ts.ObjectLiteralExpression | undefined {
         if (ts.isObjectLiteralExpression(expression)) return expression;
-        return ts.forEachChild(expression, inner);
+        return expression.forEachChild(inner);
       })(node);
       if (literal !== undefined) found = literal;
       return;
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(file);
   if (found === undefined) throw new Error(`${path} sets no const ${name} to an object literal`);
   return found.properties.flatMap((property) =>
-    property.name !== undefined && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+    !ts.isSpreadAssignment(property) &&
+    property.name !== undefined &&
+    (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
       ? [property.name.text]
       : [],
   );
@@ -219,21 +215,21 @@ function literalKeys(path: string, name: string): string[] {
 /** The one engine name type the eleven are, by the engine that declares each. */
 type SingleEngineName = (typeof SINGLE_ENGINE_FIELDS)[keyof typeof SINGLE_ENGINE_FIELDS][number];
 
-describe("no core table names a field one engine declares (#3309)", () => {
-  test("none of the eleven is a key of core's field tables, the seed schema or the VS Code prompt table", () => {
+describe("control 3.41: no core table names a field one engine declares (#3309)", () => {
+  test("none of the eleven is a key of core's field tables, the seed schema or the VS Code prompt table", async () => {
     const named = (keys: readonly string[]) => keys.filter((key) => SINGLE_ENGINE_NAMES.includes(key));
     expect(named(Object.keys(CONNECTION_FIELD_DESCRIPTORS))).toEqual([]);
     expect(named(Object.keys(CONNECTION_FIELDS))).toEqual([]);
     expect(named(Object.keys(SeedConnectionSchema.shape))).toEqual([]);
     expect(
-      named(literalKeys(join(ROOT, "vscode-extension/src/host/connections/field-prompts.ts"), "FIELD_PROMPTS")),
+      named(await literalKeys(join(ROOT, "vscode-extension/src/host/connections/field-prompts.ts"), "FIELD_PROMPTS")),
     ).toEqual([]);
   });
 
   test("none of the eleven is a member of the SDK's field name enums", () => {
-    const schema = JSON.parse(
-      readFileSync(join(ROOT, "packages/provider-sdk/src/manifest/manifest.schema.json"), "utf8"),
-    ) as { $defs: Record<string, { enum?: string[] }> };
+    const schema = JSON.parse(readFileSync(sdkSchemaFile(ROOT), "utf8")) as {
+      $defs: Record<string, { enum?: string[] }>;
+    };
     for (const definition of ["fieldName", "secretFieldName", "identityFieldName", "publicFieldName"]) {
       const members = schema.$defs[definition]?.enum;
       if (members === undefined) throw new Error(`the manifest schema has no enum $defs/${definition}`);

@@ -4,6 +4,7 @@ import { agentLanguageMcpFacets } from "@/lib/agent/languages/mcp";
 import {
   AGENT_TOOL_DEFINITIONS,
   type AgentToolDefinition,
+  type AgentCoreToolName,
   type AgentToolName,
   agentToolDefinition,
 } from "@/lib/agent/tools";
@@ -30,12 +31,19 @@ import { mcpStatementSurface } from "@/lib/mcp/tools/statement-arms";
  *   resolves to a read at risk class 0 or 1, or is one of the tools that reach no database.
  */
 
-/** The agent tools that name no operation: each records or compares what the run already read, and reads nothing. */
+/**
+ * The agent tools that name no operation. The first four record or compare what the run already read, the next two
+ * answer from the schema inventory the run captured before its first turn, and the last one from the results its
+ * conversation holds. None of them reads a database.
+ */
 const NO_DATABASE_TOOLS: ReadonlySet<AgentToolName> = new Set([
   "compare_plans",
   "recommend_change",
   "present_answer",
   "compose_report",
+  "search_schema",
+  "describe_tables",
+  "read_result",
 ]);
 
 const READ_ACCESS = new Set(["metadata-read", "data-read"]);
@@ -61,7 +69,7 @@ describe("no agent or MCP tool reaches provider management", () => {
     const registry = createCanonicalOperationRegistry();
     const languages = Object.keys(agentLanguageMcpFacets()) as AgentStatementLanguageId[];
     const workflows = Object.keys(AGENT_WORKFLOW_BUDGETS) as AgentRunWorkflowType[];
-    const names = Object.keys(AGENT_TOOL_DEFINITIONS) as AgentToolName[];
+    const names = Object.keys(AGENT_TOOL_DEFINITIONS) as AgentCoreToolName[];
     const definitions: AgentToolDefinition[] = [
       ...Object.values(AGENT_TOOL_DEFINITIONS),
       ...languages.flatMap((language) =>

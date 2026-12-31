@@ -113,9 +113,10 @@ beforeAll(async () => {
 });
 afterAll(forgetServerCatalog);
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 // ─── Mock auth + seed resolution BEFORE importing the route ─────────────────
 mock.module("@/lib/auth", () => ({
@@ -262,13 +263,14 @@ function withSecondCallDeadline<T>(ms: number, run: () => Promise<T>): Promise<T
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
-describe("POST /api/db/profile", () => {
+describe("control 3.43: POST /api/db/profile", () => {
   beforeEach(async () => {
     await freshState();
     mockGetSession.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
   });
 
   // The column name arrives in the request. It used to be embedded as a string literal
@@ -804,8 +806,10 @@ describe("POST /api/db/profile on the host core", () => {
       expect(ctx.signal.aborted).toBe(false);
     }
     expect(new Set(record.executes.map((execute) => execute.ctx.signal)).size).toBe(3);
+    // Each read's deadline was released once it settled (#3531), so a request that leaves afterwards ends none of them;
+    // one that leaves while a read runs is the next case.
     controller.abort();
-    expect(record.executes.map((execute) => execute.ctx.signal.aborted)).toEqual([true, true, true]);
+    expect(record.executes.map((execute) => execute.ctx.signal.aborted)).toEqual([false, false, false]);
   });
 
   test("a read its deadline stops ends the profile with Studio's 504, and no further read is sent", async () => {
@@ -963,7 +967,7 @@ describe("POST /api/db/profile on the host core", () => {
   });
 });
 
-describe("POST /api/db/profile under governance", () => {
+describe("control 3.43: POST /api/db/profile under governance", () => {
   const GOVERNANCE_ENV: Readonly<Record<string, string>> = {
     GOVERNANCE_SOURCE: "postgres",
     GOVERNANCE_POSTGRES_URL: "postgresql://libredb_studio@db.internal:5432/libredb?sslmode=verify-full",
@@ -1000,7 +1004,12 @@ describe("POST /api/db/profile under governance", () => {
     }
     recordedEvents.length = 0;
     sinkState = { queued: 0, dropped: 0, rejected: 0, lastFlushAt: null, backingOff: false, lastSqlstate: null };
-    mockGetSession.mockImplementation(async () => ({ role: "user", username: "alice", idpSubject: SUBJECT }));
+    mockGetSession.mockImplementation(async () => ({
+      role: "user",
+      username: "alice",
+      idpSubject: SUBJECT,
+      idpIssuer: "https://idp.example.test",
+    }));
   });
 
   afterEach(() => {

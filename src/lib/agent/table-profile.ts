@@ -7,7 +7,7 @@
  * acceptable at all: every statistic is an aggregate — how many rows, how many are
  * present, how many are distinct, how many match a shape — so no name, address or
  * account number is ever written to the ledger, shown to the model, or rendered in
- * the rail. A `min`/`max` of a text column would return an actual value, which is
+ * the panel. A `min`/`max` of a text column would return an actual value, which is
  * why neither is here even though both are conventional in a profiler.
  *
  * Three further decisions:
@@ -15,7 +15,7 @@
  *  - **The model names a table; the server chooses the columns.** They come from the
  *    run's own captured inventory, so a profile cannot be aimed at a column the run
  *    never established exists, and the statement is composed rather than supplied —
- *    the same rule `inspect_schema` follows.
+ *    the same rule the catalog read follows.
  *  - **The findings are derived from the numbers, not asserted by the model.** Every
  *    one is a mechanical predicate over counts with a stated threshold. A model may
  *    interpret them; it cannot invent them.
@@ -30,7 +30,6 @@
  */
 
 import type { AgentProfileComposition } from "@libredb/provider-sdk/agent";
-import { servedEngineRecord } from "@/lib/db/server-catalog";
 import type { ColumnSchema } from "@/lib/types";
 import { AgentComposedSqlError, MAX_CATALOG_SELECTOR_LENGTH } from "./composed-sql-primitives";
 import { engineServerDialect } from "./package-dialect";
@@ -253,23 +252,6 @@ function quoteTarget(quoteIdentifier: (name: string) => string, segments: readon
 }
 
 /**
- * The identifier writer of engine `dialect`'s record (`EngineRecord.sqlWriting`),
- * composed from its provider package's declaration.
- *
- * @throws {Error} A host defect, for an engine with a profile composition and no SQL writing, which the SDK's validator
- *   refuses for a package.
- */
-function identifierWriter(dialect: string): (name: string) => string {
-  const writing = servedEngineRecord(dialect).sqlWriting;
-  if (writing === null) {
-    throw new Error(
-      `composeTableProfile: the engine ${dialect} composes a profile and states no SQL writing: a host defect`,
-    );
-  }
-  return writing.quoteIdentifier;
-}
-
-/**
  * The spelling a TYPE TEST must match against, which is not always the declared one.
  *
  * One engine's alias types are why: `Person.PersonPhone.PhoneNumber` is declared `Phone`,
@@ -328,7 +310,7 @@ export function composeTableProfile(
   if (columns.length === 0) {
     throw new AgentComposedSqlError("that table has no columns to profile", "INVALID_SELECTOR");
   }
-  const quoteIdentifier = identifierWriter(dialect);
+  const { quoteIdentifier } = composition;
 
   const parts = ["count(*) AS row_count"];
   columns.forEach((column, index) => {

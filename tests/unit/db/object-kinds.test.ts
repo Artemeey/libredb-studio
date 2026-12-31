@@ -5,7 +5,6 @@ import {
   SOURCE_PART_LIMIT,
   sourceBoundTruncationReason,
 } from "@libredb/provider-sdk/calls";
-import { QueryError } from "@/lib/db/errors";
 import * as objectKinds from "@/lib/db/object-kinds";
 import type {
   ContainerLevelSpec,
@@ -16,8 +15,6 @@ import type {
 } from "@/lib/db/types";
 import {
   acceptedContainerShapes,
-  assertContainerPathShape,
-  type ContainerPathShapeEngine,
   catalogOfPath,
   containerDepth,
   declaredKinds,
@@ -34,18 +31,19 @@ import {
   isCountUnavailable,
   isIndexesUnavailable,
   kindHasColumns,
+  kindHasContent,
+  kindTakesUpload,
   kindHasSource,
   isSourcePartUnavailable,
   isSourcePartStatement,
-  requireSourceKind,
   kindAcceptsSourceEdits,
   requireEditableKind,
   renderContainerShapes,
   applicableKinds,
   kindGroup,
   kindsForContainer,
+  activationBrowsesKeys,
   activationRowActionForKind,
-  assertObjectPathShape,
   declaredLevels,
   type ObjectModelView,
   rowActionsForKind,
@@ -95,7 +93,7 @@ describe("containerDepth", () => {
    * would write one and has to be cast in here. What the cast reaches is the clamp, and the
    * clamp answers two rather than three: the tree models two levels, and every two-level
    * provider's own path validation refuses a three-segment container independently
-   * (DuckDB's package, `packages/provider-duckdb/tests/integration/duckdb-provider.test.ts`).
+   * (DuckDB's package, `libredb-studio-plugins/providers/duckdb/tests/integration/duckdb-provider.test.ts`).
    */
   test("a third declared level is clamped to two, which is the deepest tree this phase models", () => {
     const threeLevels = {
@@ -177,7 +175,6 @@ describe("enumerableKinds and keyBrowserKind", () => {
     expect(findKind(withKeyBrowser, "key")?.enumeratedBy).toBe("key-browser");
     expect(kindHasSource(withKeyBrowser, "key")).toBe(true);
     expect(kindAcceptsSourceEdits(withKeyBrowser, "key")).toBe(true);
-    expect(requireSourceKind(withKeyBrowser, "key", engine).sourceLanguage).toBe("json");
     expect(requireEditableKind(withKeyBrowser, "key", engine).id).toBe("key");
   });
 });
@@ -400,6 +397,36 @@ describe("kindHasSource", () => {
   });
 });
 
+describe("kindHasContent", () => {
+  test("only a kind that states content has it: absent, a source and an undeclared kind do not", () => {
+    const model = {
+      objectKinds: [
+        { id: "file", role: "config", label: "F", labelPlural: "Fs", hasContent: true },
+        { id: "function", role: "routine", label: "F", labelPlural: "Fs", hasSource: true },
+      ],
+    } as const;
+    expect(["file", "function", "gone"].map((id) => kindHasContent(model, id))).toEqual([true, false, false]);
+  });
+});
+
+describe("kindTakesUpload", () => {
+  test("only a kind that states what it takes does: absent, a declaration's null and an undeclared kind do not", () => {
+    const model = {
+      objectKinds: [
+        { id: "file", role: "config", label: "F", labelPlural: "Fs", takesUpload: { maxBytes: 0 } },
+        { id: "note", role: "config", label: "N", labelPlural: "Ns", takesUpload: null },
+        { id: "function", role: "routine", label: "F", labelPlural: "Fs", hasContent: true },
+      ],
+    } as const;
+    expect(["file", "note", "function", "gone"].map((id) => kindTakesUpload(model, id))).toEqual([
+      true,
+      false,
+      false,
+      false,
+    ]);
+  });
+});
+
 describe("kindHasColumns", () => {
   const spec = (extra: Partial<ObjectKindSpec>): ObjectKindSpec => ({
     id: "table",
@@ -614,7 +641,7 @@ describe("the source bounds", () => {
     expect(SOURCE_PART_LIMIT).toBe(8);
   });
 
-  // object-kinds.ts is in the VS Code extension's host bundle, which never carries workspace package code
+  // object-kinds.ts is in the VS Code extension's host bundle, whose only package is vscode-jsonrpc
   // (vscode-extension/scripts/bundle-checks.mjs), so the bounds are read from the SDK and never through it.
   test("object-kinds states no source bound, reason or bound helper, so every reader imports the SDK's", () => {
     const stated = ["SOURCE_CHARACTER_LIMIT", "SOURCE_PART_LIMIT", "sourceBoundTruncationReason", "applySourceBound"];
@@ -624,86 +651,6 @@ describe("the source bounds", () => {
   test("the bound sentence names the number and the caller", () => {
     expect(sourceBoundTruncationReason(1_000_000)).toBe(
       "the source read was bounded at 1,000,000 characters by its caller",
-    );
-  });
-});
-
-describe("requireSourceKind", () => {
-  const engine = { displayName: "SQLite", type: "sqlite" } as const;
-
-  const sourceKinds = {
-    ...base,
-    objectKinds: [
-      { id: "table", role: "relation", label: "Table", labelPlural: "Tables", hasSource: true, sourceLanguage: "sql" },
-      { id: "column", role: "relation", label: "Column", labelPlural: "Columns" },
-      { id: "trigger", role: "trigger", label: "Trigger", labelPlural: "Triggers", hasSource: true },
-    ],
-  } as unknown as ProviderCapabilities;
-
-  test("answers the declared kind with its language narrowed to a string", () => {
-    const spec = requireSourceKind(sourceKinds, "table", engine);
-
-    expect(spec.id).toBe("table");
-    // The narrowing is the point: the caller reads `spec.sourceLanguage` with no `??` and no
-    // second undefined check, which is what nine providers each wrote for themselves.
-    const language: string = spec.sourceLanguage;
-    expect(language).toBe("sql");
-  });
-
-  test("a kind the engine never declared raises, naming the engine and the kind", () => {
-    expect(() => requireSourceKind(sourceKinds, "materialized_view", engine)).toThrow(
-      new QueryError('SQLite declares no object kind "materialized_view"', "sqlite"),
-    );
-  });
-
-  test("a declared kind that publishes no definition text raises, and it is a different sentence", () => {
-    expect(() => requireSourceKind(sourceKinds, "column", engine)).toThrow(
-      new QueryError('SQLite publishes no definition text for the kind "column"', "sqlite"),
-    );
-  });
-
-  test("a source-bearing kind with no sourceLanguage raises rather than defaulting to one", () => {
-    expect(() => requireSourceKind(sourceKinds, "trigger", engine)).toThrow(
-      new QueryError(
-        'SQLite declares readable source for the kind "trigger" and no sourceLanguage to render it with',
-        "sqlite",
-      ),
-    );
-  });
-
-  test("every raise is a QueryError carrying the engine's own type id, never a bare Error", () => {
-    // This loop is the only place in the repository that asserts `raised.provider` and
-    // `instanceof QueryError` for all three arms, so a zero-iteration state would let the helper
-    // answer a bare Error with no provider id and leave this file green. The floor therefore counts
-    // the iterations the loop actually ran, over the same named const it iterates. Measured on
-    // 2026-09-13: the previous floor asserted `toHaveLength(3)` on a SECOND freshly written literal,
-    // so replacing the loop's array with `[] as string[]` still reported 35 pass 0 fail, with
-    // expect() calls falling from 60 to 48 as the only trace. With the counter below, the same
-    // emptying fails this test by name.
-    const arms = ["materialized_view", "column", "trigger"];
-    let raisedArms = 0;
-    for (const kind of arms) {
-      let raised: unknown;
-      try {
-        requireSourceKind(sourceKinds, kind, { displayName: "Trino", type: "trino" });
-      } catch (error) {
-        raised = error;
-      }
-      expect(raised).toBeInstanceOf(QueryError);
-      if (!(raised instanceof QueryError)) throw new Error("narrowing");
-      expect(raised.provider).toBe("trino");
-      expect(raised.message).toContain("Trino");
-      expect(raised.message).toContain(`"${kind}"`);
-      raisedArms += 1;
-    }
-    if (raisedArms !== 3) {
-      throw new Error(`requireSourceKind arms: expected 3 iterations, ran ${raisedArms}`);
-    }
-  });
-
-  test("an engine declaring no kinds at all raises the unknown-kind sentence, not a crash", () => {
-    expect(() => requireSourceKind(base, "table", engine)).toThrow(
-      new QueryError('SQLite declares no object kind "table"', "sqlite"),
     );
   });
 });
@@ -808,17 +755,6 @@ function declaration(levels: readonly ContainerLevelSpec[], policy?: "exact" | "
 const ids = (shapes: readonly (readonly ContainerLevelSpec[])[]): string[][] =>
   shapes.map((shape) => shape.map((level) => level.id));
 
-/** The error a call raised, so a message can be compared whole rather than as a substring. */
-function refusal(call: () => void): QueryError {
-  try {
-    call();
-  } catch (error) {
-    if (error instanceof QueryError) return error;
-    throw error;
-  }
-  throw new Error("the call did not refuse");
-}
-
 describe("acceptedContainerShapes (#1147)", () => {
   test("exact accepts the declared depth and nothing else, at depths 0, 1 and 2", () => {
     expect(ids(acceptedContainerShapes(declaration([], "exact")))).toEqual([[]]);
@@ -911,81 +847,6 @@ describe("renderContainerShapes (#1147)", () => {
     expect(renderContainerShapes(acceptedContainerShapes(declaration([], "exact")), "label")).toBe("empty");
     expect(renderContainerShapes(acceptedContainerShapes(declaration([], "prefixes")), "label")).toBe(
       "nothing: this declaration carries no container level",
-    );
-  });
-});
-
-describe("assertContainerPathShape (#1147)", () => {
-  const POSTGRES: ContainerPathShapeEngine = { code: "postgres", label: "A PostgreSQL", shapeNames: "id" };
-  const TRINO: ContainerPathShapeEngine = { code: "trino", label: "A Trino", shapeNames: "id" };
-  const SQLITE: ContainerPathShapeEngine = { code: "sqlite", label: "A SQLite", shapeNames: "label" };
-  const DUCKDB: ContainerPathShapeEngine = { code: "duckdb", label: "A DuckDB", shapeNames: "label" };
-
-  test("prefixes over two levels accepts one or two segments and refuses the rest", () => {
-    const capabilities = declaration([CATALOG_LEVEL, SCHEMA_LEVEL], "prefixes");
-    expect(() => assertContainerPathShape(capabilities, ["c"], TRINO)).not.toThrow();
-    expect(() => assertContainerPathShape(capabilities, ["c", "s"], TRINO)).not.toThrow();
-    expect(refusal(() => assertContainerPathShape(capabilities, [], TRINO)).message).toBe(
-      "A Trino container path is [catalog] or [catalog, schema], received []",
-    );
-    expect(refusal(() => assertContainerPathShape(capabilities, ["c", "s", "x"], TRINO)).message).toBe(
-      'A Trino container path is [catalog] or [catalog, schema], received ["c","s","x"]',
-    );
-  });
-
-  test("exact over one level accepts only that level", () => {
-    const capabilities = declaration([SCHEMA_LEVEL], "exact");
-    expect(() => assertContainerPathShape(capabilities, ["app"], POSTGRES)).not.toThrow();
-    expect(refusal(() => assertContainerPathShape(capabilities, [], POSTGRES)).message).toBe(
-      "A PostgreSQL container path is [schema], received []",
-    );
-    expect(refusal(() => assertContainerPathShape(capabilities, ["app", "x"], POSTGRES)).message).toBe(
-      'A PostgreSQL container path is [schema], received ["app","x"]',
-    );
-  });
-
-  test("the two empty wordings survive the move byte for byte", () => {
-    expect(refusal(() => assertContainerPathShape(declaration([], "exact"), ["main"], SQLITE)).message).toBe(
-      'A SQLite container path is empty, received ["main"]',
-    );
-    expect(refusal(() => assertContainerPathShape(declaration([], "prefixes"), [], DUCKDB)).message).toBe(
-      "A DuckDB container path is nothing: this declaration carries no container level, received []",
-    );
-  });
-
-  test("an absent policy refuses a partial path", () => {
-    expect(
-      refusal(() => assertContainerPathShape(declaration([CATALOG_LEVEL, SCHEMA_LEVEL]), ["c"], TRINO)).message,
-    ).toBe('A Trino container path is [catalog, schema], received ["c"]');
-  });
-
-  test("the refusal is a QueryError stamped with the descriptor's code", () => {
-    const raised = refusal(() => assertContainerPathShape(declaration([SCHEMA_LEVEL], "exact"), [], POSTGRES));
-    expect(raised).toBeInstanceOf(QueryError);
-    expect(raised.provider).toBe("postgres");
-  });
-
-  test("the descriptor carries no accepted depths any more, and the compiler holds it there", () => {
-    const withShapes: ContainerPathShapeEngine = {
-      code: "postgres",
-      label: "A PostgreSQL",
-      shapeNames: "id",
-      // @ts-expect-error the accepted depths are the declaration's containerPathShapes since #1147
-      shapes: "exact",
-    };
-    const withEmptyShapes: ContainerPathShapeEngine = {
-      code: "postgres",
-      label: "A PostgreSQL",
-      shapeNames: "id",
-      // @ts-expect-error the empty wording follows from containerPathShapes since #1147
-      emptyShapes: "empty",
-    };
-    // A stray member is inert: the declaration decides, whatever the descriptor carries.
-    expect(() =>
-      assertContainerPathShape(declaration([CATALOG_LEVEL, SCHEMA_LEVEL], "prefixes"), ["c"], withShapes),
-    ).not.toThrow();
-    expect(refusal(() => assertContainerPathShape(declaration([], "prefixes"), [], withEmptyShapes)).message).toEndWith(
-      "nothing: this declaration carries no container level, received []",
     );
   });
 });
@@ -1115,6 +976,35 @@ describe("kindsForContainer, applicableKinds and rowActionsForKind", () => {
     expect(activationRowActionForKind(twice, "nodes")?.id).toBe("describe");
   });
 
+  test("a root kind browses its keys on activation unless it is a relation or has an activating row action", () => {
+    const rooted = (overrides: Record<string, unknown>) =>
+      ({
+        ...base,
+        objectKinds: [
+          { id: "shelf", role: "config", label: "Shelf", labelPlural: "Shelves" },
+          { id: "crate", role: "config", label: "Crate", labelPlural: "Crates" },
+        ],
+        keyScan: { defaultCount: 25, maxCount: 50, levels: { rootKind: "shelf" } },
+        ...overrides,
+      }) as unknown as ProviderCapabilities;
+
+    expect(activationBrowsesKeys(rooted({}), "shelf")).toBe(true);
+    expect(activationBrowsesKeys(rooted({}), "crate")).toBe(false);
+    // A relation previews its rows.
+    const relation = [{ id: "shelf", role: "relation", label: "Shelf", labelPlural: "Shelves" }];
+    expect(activationBrowsesKeys(rooted({ objectKinds: relation }), "shelf")).toBe(false);
+    // An activating row action runs; one that only sits in the menu leaves the activation to the keys.
+    const logs = { id: "logs", label: "Logs", kinds: ["shelf"] };
+    expect(activationBrowsesKeys(rooted({ rowActions: [{ ...logs, activates: true }] }), "shelf")).toBe(false);
+    expect(activationBrowsesKeys(rooted({ rowActions: [logs] }), "shelf")).toBe(true);
+    // No key scan, a flat one, and a level walk that names no root kind.
+    expect(activationBrowsesKeys(rooted({ keyScan: undefined }), "shelf")).toBe(false);
+    expect(activationBrowsesKeys(rooted({ keyScan: { defaultCount: 25, maxCount: 50 } }), "shelf")).toBe(false);
+    expect(activationBrowsesKeys(rooted({ keyScan: { defaultCount: 25, maxCount: 50, levels: {} } }), "shelf")).toBe(
+      false,
+    );
+  });
+
   test("a group is read only when it is a record with a string id and label, so a host's malformed one is no group", () => {
     const pods = { id: "pods", role: "config", label: "Pod", labelPlural: "Pods" } as ObjectKindSpec;
     expect(kindGroup({ ...pods, group: { id: "workloads", label: "Workloads" } })).toEqual({
@@ -1184,7 +1074,6 @@ describe("the object model in either form", () => {
     ],
   } as unknown as ProviderCapabilities;
 
-  const ENGINE = { code: "postgres", label: "A planted", attachedSegment: "required" } as const;
   const DISPLAY = { displayName: "Planted", type: "postgres" } as const;
   const IDS = ["item", "key", "part", "entry", "draft", "sealed", "unstated"];
 
@@ -1209,9 +1098,6 @@ describe("the object model in either form", () => {
       keyBrowser: keyBrowserKind(model)?.id,
       levels: declaredLevels(model).map((level) => level.id),
       shapes: acceptedContainerShapes(model).map((shape) => shape.length),
-      containers: [0, 1, 2, 3].map((length) =>
-        outcome(() => assertContainerPathShape(model, Array(length).fill("x"), { ...ENGINE, shapeNames: "label" })),
-      ),
       relations: outcome(() => relationKindIds(model)),
       kinds: IDS.map((id) => {
         const spec = findKind(model, id);
@@ -1226,14 +1112,7 @@ describe("the object model in either form", () => {
           group: spec === undefined ? undefined : kindGroup(spec),
           columns: kindHasColumns(spec),
           withheld: kindNamesWithheld(spec),
-          requireSource: outcome(() => requireSourceKind(model, id, DISPLAY).sourceLanguage),
           requireEditable: outcome(() => requireEditableKind(model, id, DISPLAY).sourceLanguage),
-          paths:
-            spec === undefined
-              ? []
-              : [2, 3, 4].map((length) =>
-                  outcome(() => assertObjectPathShape(model, spec, id, Array(length).fill("x"), ENGINE)),
-                ),
         };
       }),
     };
@@ -1259,17 +1138,12 @@ describe("the object model in either form", () => {
     expect(fromCapabilities.keyBrowser).toBe("key");
     const byId = Object.fromEntries(fromCapabilities.kinds.map((kind, index) => [IDS[index], kind]));
     expect(byId.entry?.activation).toEqual({ answered: "run" });
-    expect(byId.draft?.requireSource).toEqual({
-      threw: 'Planted declares readable source for the kind "draft" and no sourceLanguage to render it with',
+    expect(byId.draft?.requireEditable).toEqual({
+      threw: 'Planted declares an editable kind "draft" and no sourceLanguage to render it with',
     });
-    expect(byId.part?.paths).toEqual([
-      { threw: 'A planted "part" path is [shelf, folder, item, name], received ["x","x"]' },
-      { threw: 'A planted "part" path is [shelf, folder, item, name], received ["x","x","x"]' },
-      { answered: undefined },
-    ]);
     expect(byId.item?.group).toEqual({ id: "stock", label: "Stock" });
     expect(byId.sealed?.withheld).toBe(true);
-    expect(byId.unstated?.requireSource).toEqual({ threw: 'Planted declares no object kind "unstated"' });
+    expect(byId.unstated?.requireEditable).toEqual({ threw: 'Planted declares no object kind "unstated"' });
     expect(fromCapabilities.shapes).toEqual([1, 2]);
   });
 });

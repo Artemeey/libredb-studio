@@ -32,6 +32,7 @@ import {
 } from "@/lib/data-masking";
 import { splitMaskedColumns } from "@/lib/db/masking-exemption";
 import type { ProviderCapabilities } from "@/lib/db/types";
+import { cellOf } from "@/lib/export/csv";
 import { cn } from "@/lib/utils";
 import {
   ChartColumn,
@@ -63,6 +64,7 @@ import { storage } from "@/lib/storage";
 import { chartTheme } from "@/lib/charts/palette";
 import { useEffectiveTheme } from "@/hooks/use-effective-theme";
 import { downloadBlob } from "@/lib/export/download";
+import { exactJson } from "@/lib/results/json-texts";
 import { logger } from "@/lib/logger";
 
 type ChartType = "bar" | "line" | "pie" | "area" | "scatter" | "histogram" | "stacked-bar" | "stacked-area";
@@ -231,7 +233,7 @@ export function analyzeData(result: QueryResult | null): DataAnalysis {
   const fields = fieldNames.map((name) =>
     analyzeField(
       name,
-      result.rows.map((row) => row[name]),
+      result.rows.map((row) => cellOf(row, name)),
     ),
   );
 
@@ -473,10 +475,10 @@ export function chartCategory(value: unknown): string | number {
   return String(value);
 }
 
-/** An object's JSON, or its plain text when it has none (a bigint inside it, or a cycle). */
+/** An object's JSON as the grid shows it, or its plain text when it has none (a bigint inside it, or a cycle). */
 function objectCategory(value: object): string {
   try {
-    return JSON.stringify(value);
+    return exactJson(value) ?? JSON.stringify(value);
   } catch {
     return String(value);
   }
@@ -600,7 +602,8 @@ export function DataCharts({
 
   // Recharts paints an SVG canvas from JS values and cannot read the CSS tokens,
   // so the chart is the one surface that has to be handed its palette.
-  const viz = chartTheme(useEffectiveTheme());
+  const effectiveTheme = useEffectiveTheme();
+  const viz = chartTheme(effectiveTheme);
   const CHART_COLORS = viz.series;
   // The palette has one colour per slot; past that, a series or pie slice
   // would repeat an earlier colour and become indistinguishable from it. Cap
@@ -716,7 +719,7 @@ export function DataCharts({
     // masked field's buckets are withheld rather than drawn.
     if (chartType === "histogram" && yAxis.length > 0) {
       if (sensitiveColumns.has(yAxis[0])) return [];
-      const values = result.rows.map((r) => chartNumber(r[yAxis[0]]));
+      const values = result.rows.map((r) => chartNumber(cellOf(r, yAxis[0])));
       return computeHistogramBins(values, histogramBuckets);
     }
 
@@ -724,8 +727,8 @@ export function DataCharts({
     if (chartType === "scatter") {
       if (!xAxis || !scatterY || sensitiveColumns.has(xAxis) || sensitiveColumns.has(scatterY)) return [];
       return result.rows.map((row) => ({
-        [xAxis]: chartNumber(row[xAxis]),
-        [scatterY]: chartNumber(row[scatterY]),
+        [xAxis]: chartNumber(cellOf(row, xAxis)),
+        [scatterY]: chartNumber(cellOf(row, scatterY)),
       }));
     }
 
@@ -734,9 +737,9 @@ export function DataCharts({
     // The category is labelled last, after any grouping, so a NULL group stays apart from
     // a cell that holds the text "NULL" until both are drawn.
     const baseData = result.rows.map((row) => {
-      const dataPoint: Record<string, unknown> = { [xAxis]: row[xAxis] };
+      const dataPoint: Record<string, unknown> = { [xAxis]: cellOf(row, xAxis) };
       visibleYAxis.forEach((field) => {
-        dataPoint[field] = chartNumber(row[field]);
+        dataPoint[field] = chartNumber(cellOf(row, field));
       });
       return dataPoint;
     });
@@ -811,18 +814,32 @@ export function DataCharts({
     });
     setShowSaveDialog(false);
     setSaveName("");
-  }, [saveName, chartType, xAxis, yAxis, scatterY, aggregation, dateGrouping, savedCharts]);
+  }, [
+    saveName,
+    chartType,
+    xAxis,
+    yAxis,
+    scatterY,
+    aggregation,
+    dateGrouping,
+    savedCharts,
+    setShowSaveDialog,
+    setSaveName,
+  ]);
 
   // Load saved chart config
-  const loadSavedChart = useCallback((chart: (typeof savedCharts)[0]) => {
-    setChartType(chart.chartType);
-    setXAxis(chart.xAxis);
-    setYAxis(chart.yAxis);
-    // The other half of the save above: a scatter's saved Y is the one it draws.
-    if (chart.chartType === "scatter") setScatterY(chart.yAxis[0]);
-    setAggregation(chart.aggregation);
-    setDateGrouping((chart.dateGrouping || "") as DateGrouping | "");
-  }, []);
+  const loadSavedChart = useCallback(
+    (chart: (typeof savedCharts)[0]) => {
+      setChartType(chart.chartType);
+      setXAxis(chart.xAxis);
+      setYAxis(chart.yAxis);
+      // The other half of the save above: a scatter's saved Y is the one it draws.
+      if (chart.chartType === "scatter") setScatterY(chart.yAxis[0]);
+      setAggregation(chart.aggregation);
+      setDateGrouping((chart.dateGrouping || "") as DateGrouping | "");
+    },
+    [setChartType, setXAxis, setYAxis, setScatterY, setAggregation, setDateGrouping],
+  );
 
   // Delete saved chart
   const deleteSavedChart = useCallback(
@@ -846,7 +863,7 @@ export function DataCharts({
           // CDN stylesheet breaks webfont CSS collection (SecurityError).
           const { snapdom } = await import("@zumer/snapdom");
           const capture = await snapdom(chartRef.current, {
-            backgroundColor: viz.exportBackground,
+            backgroundColor: chartTheme(effectiveTheme).exportBackground,
             scale: 2,
             embedFonts: false,
           });
@@ -871,11 +888,11 @@ export function DataCharts({
         }
       }
     },
-    // `viz` is derived from the effective theme, and this list used to be empty:
+    // The export ground comes from the effective theme, and this list used to be empty:
     // after a theme toggle the PNG was still painted on the ground the chart was
     // first rendered on — a light chart exported onto near-black. Same defect the
     // ERD export fixed in #384, in the surface that comment points at.
-    [viz.exportBackground],
+    [effectiveTheme],
   );
 
   const toggleYAxis = (field: string) => {
@@ -1147,7 +1164,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">X-Axis</span>
             <Select value={xAxis} onValueChange={setXAxis}>
-              <SelectTrigger className="h-7 w-[140px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[140px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue placeholder="Select field" />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1169,7 +1186,11 @@ export function DataCharts({
           <span className="text-xs text-fg-subtle">{chartType === "pie" ? "Value" : "Y-Axis"}</span>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm" className="h-7 text-xs bg-fill border-hairline-strong gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs bg-fill dark:bg-fill border-hairline-strong dark:border-hairline-strong gap-1"
+              >
                 {yAxis.length > 0 ? yAxis.join(", ") : "Select fields"}
                 <Settings2 strokeWidth={1.5} className="w-3 h-3 ml-1" />
               </Button>
@@ -1195,7 +1216,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">Y</span>
             <Select value={scatterY} onValueChange={setScatterY}>
-              <SelectTrigger className="h-7 w-[120px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[120px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue placeholder="Y field" />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1216,7 +1237,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">Buckets</span>
             <Select value={String(histogramBuckets)} onValueChange={(v) => setHistogramBuckets(Number(v))}>
-              <SelectTrigger className="h-7 w-[70px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[70px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1235,7 +1256,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">Agg</span>
             <Select value={aggregation} onValueChange={(v) => setAggregation(v as AggregationType)}>
-              <SelectTrigger className="h-7 w-[80px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[80px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1260,7 +1281,7 @@ export function DataCharts({
                 value={dateGrouping || "none"}
                 onValueChange={(v) => setDateGrouping(v === "none" ? "" : (v as DateGrouping))}
               >
-                <SelectTrigger className="h-7 w-[80px] text-xs bg-fill border-hairline-strong">
+                <SelectTrigger className="h-7 w-[80px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="bg-overlay border-hairline-strong">

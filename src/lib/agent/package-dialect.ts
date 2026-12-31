@@ -38,21 +38,23 @@ import type {
   AgentCatalogRows,
   AgentCatalogSelector,
   AgentPlanEstimate,
-  AgentProfileComposition,
   AgentStatisticsReading,
   CatalogRows,
   ComposedKindResolver,
 } from "@libredb/provider-sdk/agent";
 import { absentReading } from "@libredb/provider-sdk/absent-readings";
 import type { ProfileTypePattern, SqlDialect } from "@libredb/provider-sdk/manifest";
+import { admitted } from "@/lib/db/admitted";
 import { grantedDialect, grantedOverlay } from "@/lib/db/granted-dialect";
 import { type EngineRecord, servedEngineRecord, servedEngines } from "@/lib/db/server-catalog";
 import { callCaptureBuilder, callPackageFunction, readPackagePlanSummary } from "@/lib/provider-host/package-functions";
 import type {
+  AgentColumnValuesReading,
   AgentEngineServerDialect,
   AgentLanguageGrounding,
   AgentLanguageServerPack,
   AgentPlanReading,
+  AgentServerProfileComposition,
 } from "./languages/pack";
 
 /** Each package engine's composed dialect, by its record. */
@@ -98,6 +100,7 @@ const NO_SERVER_DIALECT: AgentEngineServerDialect = Object.freeze({
   profileComposition: "unsupported",
   statistics: "unsupported",
   catalogCapture: "unsupported",
+  columnValues: "unsupported",
   planReading: "unverified",
 });
 
@@ -120,19 +123,14 @@ export function servedPackageDialects(): readonly AgentEngineServerDialect[] {
 /**
  * The dialect of `engine`, composed from `declared`, the dialect its declaration states; see `packageServerDialect`.
  * Each member the declaration leaves out is read from the SDK's table of absent readings (`absentReading`): a dialect
- * that leaves its estimating plan, its profile or its statistics out composes that member as `"unsupported"`; a catalog
+ * that leaves its estimating plan, its profile, its statistics or its column values out composes that member as `"unsupported"`; a catalog
  * read that leaves its schema fold, its retry or its row mapper out composes none; a profile that leaves its
  * uncountable type out composes none, so the profile counts every type; statistics that leave the probe out read
  * with none, and leave the limit note out say none; and a dialect that leaves its plan reading out composes it as
  * `"unverified"`, and a reading that leaves `costed` out is uncosted.
  */
 function composedDialect(engine: EngineRecord, declared: SqlDialect): AgentEngineServerDialect {
-  const writing = engine.sqlWriting;
-  if (writing === null) {
-    throw new Error(
-      `packageServerDialect: the engine ${engine.id} states a dialect beside no SQL writing: a host defect`,
-    );
-  }
+  const writing = admitted(engine.sqlWriting, "agent-dialect-without-sql-writing", `The engine ${engine.id}'s dialect`);
   const quoteLiteral = writing.escapeLiteral;
   const compose = (kind: AgentCatalogKind) => (selector: AgentCatalogSelector) =>
     callPackageFunction(engine, COMPOSER_SLOTS[kind], [selector, quoteLiteral]);
@@ -177,10 +175,11 @@ function composedDialect(engine: EngineRecord, declared: SqlDialect): AgentEngin
       ? null
       : (profile.uncountableType ??
         absentReading("engines[].agent.overlay.dialect.profileComposition.uncountableType"));
-  const profileComposition: AgentProfileComposition | "unsupported" =
+  const profileComposition: AgentServerProfileComposition | "unsupported" =
     profile === null
       ? "unsupported"
       : Object.freeze({
+          quoteIdentifier: writing.quoteIdentifier,
           shapeTests: Object.freeze({
             email: (quoted: string, likePattern: string) =>
               callPackageFunction(engine, "/agent/overlay/dialect/profileComposition/shapeTests/email", [
@@ -231,7 +230,25 @@ function composedDialect(engine: EngineRecord, declared: SqlDialect): AgentEngin
           summarise: (rows: readonly Record<string, unknown>[]) => readPackagePlanSummary(engine, rows),
         });
 
-  return Object.freeze({ catalogRead, planEstimate, profileComposition, statistics, catalogCapture, planReading });
+  const valuesReading = declared.columnValues ?? absentReading("engines[].agent.overlay.dialect.columnValues");
+  const columnValues: AgentColumnValuesReading | "unsupported" =
+    valuesReading === null
+      ? "unsupported"
+      : Object.freeze({
+          compose: (most: number) => callPackageFunction(engine, "/agent/overlay/dialect/columnValues/compose", [most]),
+          build: (rows: readonly Record<string, unknown>[], most: number) =>
+            callPackageFunction(engine, "/agent/overlay/dialect/columnValues/build", [rows, most]),
+        });
+
+  return Object.freeze({
+    catalogRead,
+    planEstimate,
+    profileComposition,
+    statistics,
+    catalogCapture,
+    columnValues,
+    planReading,
+  });
 }
 
 /** The declared kind words as a frozen null-prototype record of each word's kind, in declared order. */

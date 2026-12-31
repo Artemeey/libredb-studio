@@ -14,18 +14,18 @@
  * Identity is held open for the same reason: the session reader and the MCP token's owner check admit the caller, so
  * every answer here is the hold's and never an identity refusal.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test, beforeAll } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, beforeAll } from "bun:test";
 import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as mcpRoute from "@/app/api/mcp/route";
-import { AGENT_DRIVE_HEADER, mintAgentDriveToken } from "@/lib/agent/drive-token";
 import * as modelAdapter from "@/lib/agent/model-adapter";
 import * as auth from "@/lib/auth";
 import { logger } from "@/lib/logger";
 import * as accountCheck from "@/lib/mcp/account-check";
 import { configureAgentModel, restoreAgentModel } from "../helpers/agent-model-env";
+import { closeWorld, openFilesUnder } from "../helpers/local-world";
 import { countMethod, pinMcpTestEnvironment, resetMcpTestState, writeSeedFile } from "../helpers/mcp-fixtures";
 import { legacyPost, readJsonRpc } from "../helpers/mcp-harness";
 import { mintTestToken, useMcpChannel } from "../helpers/mcp-token";
@@ -67,10 +67,17 @@ const HANDLERS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
 const SEGMENT_VALUES: Readonly<Record<string, string>> = {
   runId: "arun_0123456789abcdef",
   correlationId: "corr_governance_hold",
+  conversationId: "arun_governance_hold",
+  resultId: "r1",
 };
 
-/** One body every agent handler can read: a run to open, an objective to classify and an action to take. */
-const AGENT_BODY = { mode: "agent", objective: "why is checkout slow", connectionId: "seed:shop", action: "pause" };
+/** One body every agent handler can read: a question to ask and an action to take. */
+const AGENT_BODY = {
+  permission: "read-data",
+  objective: "why is checkout slow",
+  connectionId: "seed:shop",
+  action: "pause",
+};
 
 const SESSION: auth.UserPayload = {
   role: "admin",
@@ -111,7 +118,7 @@ beforeEach(() => {
       return s ? { kind: "authenticated", session: s } : { kind: "anonymous" };
     }),
     spyOn(accountCheck, "mcpTokenOwnerAllowed").mockResolvedValue(true),
-    // The classifier and the classify route log a model they could not build; the count is what is read.
+    // The start of a run logs a model it could not build; the count is what is read.
     spyOn(logger, "warn").mockImplementation(() => {}),
   ];
 });
@@ -124,8 +131,11 @@ afterEach(async () => {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
   }
+  // Windows refuses to remove a file that is still open; Linux removes it and says nothing, so the list is read first.
+  const open = existsSync(ledgerDir) ? openFilesUnder(ledgerDir) : [];
   rmSync(ledgerDir, { recursive: true, force: true });
   await resetMcpTestState();
+  expect(open).toEqual([]);
 });
 
 afterAll(() => {
@@ -163,8 +173,8 @@ async function countBuilds(action: () => Promise<void>): Promise<{ connects: num
   }
 }
 
-/** Calls one agent handler as Next.js would, with every dynamic segment filled in and the drive credential sent. */
-async function callAgentHandler(key: string, method: string, handler: Handler, driveToken: string): Promise<Response> {
+/** Calls one agent handler as Next.js would, with every dynamic segment filled in. */
+async function callAgentHandler(key: string, method: string, handler: Handler): Promise<Response> {
   const segments = [...key.matchAll(/\[(\w+)\]/g)].map(([, name]) => name);
   const missing = segments.filter((name) => !(name in SEGMENT_VALUES));
   if (missing.length > 0) throw new Error(`agent route "${key}" has segments this test has no value for: ${missing}`);
@@ -172,17 +182,17 @@ async function callAgentHandler(key: string, method: string, handler: Handler, d
   const withBody = method === "POST" || method === "PUT" || method === "PATCH";
   const request = new Request(`http://localhost:3000/api/agent/${path}`, {
     method,
-    headers: { "content-type": "application/json", [AGENT_DRIVE_HEADER]: driveToken },
+    headers: { "content-type": "application/json" },
     ...(withBody ? { body: JSON.stringify(AGENT_BODY) } : {}),
   });
   const params = Object.fromEntries(segments.map((name) => [name, SEGMENT_VALUES[name]]));
   return handler(request, { params: Promise.resolve(params) });
 }
 
-describe("governance holds MCP and the agent off", () => {
+describe("control 0.3: governance holds MCP and the agent off", () => {
   test("the walk finds the agent routes, the probe among them", () => {
     const keys = AGENT_ROUTES.map(([key]) => key);
-    expect(keys.length).toBeGreaterThanOrEqual(8);
+    expect(keys.length).toBeGreaterThanOrEqual(7);
     expect(keys).toContain("config");
     expect(keys).toContain("runs");
   });
@@ -190,7 +200,6 @@ describe("governance holds MCP and the agent off", () => {
   test("under governance with LIBREDB_MCP_ENABLED=true and an LLM configured, /api/mcp and every agent route answer 404, agent/config reports the agent off, and no provider is constructed", async () => {
     process.env.GOVERNANCE_SOURCE = "postgres";
     const token = await mintTestToken();
-    const driveToken = await mintAgentDriveToken(SEGMENT_VALUES.runId);
     const answered: string[] = [];
 
     const builds = await countBuilds(async () => {
@@ -209,7 +218,7 @@ describe("governance holds MCP and the agent off", () => {
           const handler = routeModule[method] as Handler | undefined;
           if (handler === undefined) continue;
           const label = `${method} /api/agent/${key}`;
-          const response = await callAgentHandler(key, method, handler, driveToken);
+          const response = await callAgentHandler(key, method, handler);
           answered.push(label);
           if (key === "config") {
             // The probe answers for the surface instead of being one: the agent is off, and the hold is the reason.
@@ -225,37 +234,51 @@ describe("governance holds MCP and the agent off", () => {
     });
 
     expect(answered).toContain("POST /api/agent/runs");
-    expect(answered).toContain("POST /api/agent/drive");
     expect(answered).toContain("GET /api/agent/config");
     expect(builds).toEqual({ connects: 0, models: 0 });
     // No run service was reached either: the durable ledger was never opened.
     expect(existsSync(ledgerDir)).toBe(false);
   });
 
-  test("the control: with governance off, the same MCP call connects, classify builds a model and the probe opens the ledger", async () => {
+  test("the control: with governance off, the same MCP call connects, a question builds a model and the probe opens the ledger", async () => {
     const token = await mintTestToken();
-    const classify = AGENT_ROUTES.find(([key]) => key === "classify");
+    const runs = AGENT_ROUTES.find(([key]) => key === "runs");
     const config = AGENT_ROUTES.find(([key]) => key === "config");
-    if (classify === undefined || config === undefined) throw new Error("the classify and config agent routes moved");
-    const driveToken = await mintAgentDriveToken(SEGMENT_VALUES.runId);
+    if (runs === undefined || config === undefined) throw new Error("the runs and config agent routes moved");
 
     const builds = await countBuilds(async () => {
       expect((await readJsonRpc(await mcpServe(runReadQuery(token)))).error).toBeUndefined();
-      const classified = await callAgentHandler(
-        "classify",
-        "POST",
-        (await classify[1]()).POST as unknown as Handler,
-        driveToken,
-      );
-      expect(await classified.json()).toEqual({ workflowType: "investigation", outcome: "unclassified" });
-      const probe = await callAgentHandler("config", "GET", (await config[1]()).GET as unknown as Handler, driveToken);
-      expect(await probe.json()).toMatchObject({ enabled: true, ledgerVerified: true });
+      const asked = await callAgentHandler("runs", "POST", (await runs[1]()).POST as unknown as Handler);
+      expect(asked.status).toBe(202);
+      try {
+        // Its drive goes on behind the answer and needs the ledger's directory, so the test waits for its end.
+        await endOfRun(((await asked.json()) as { runId: string }).runId);
+        const probe = await callAgentHandler("config", "GET", (await config[1]()).GET as unknown as Handler);
+        expect(await probe.json()).toMatchObject({ enabled: true, ledgerVerified: true });
+      } finally {
+        // The accepted question built the runtime's world, closed here so that the ledger's folder can be removed.
+        const { getWorld } = await import("workflow/runtime");
+        await closeWorld(await getWorld());
+      }
     });
 
-    expect(builds).toEqual({ connects: 1, models: 1 });
+    expect(builds).toEqual({ connects: 1, models: 2 });
     expect(existsSync(ledgerDir)).toBe(true);
   });
 });
+
+/** Waits until the run has ended, which it does soon: its model cannot be built. */
+async function endOfRun(runId: string): Promise<void> {
+  const { GET } = (await import("@/app/api/agent/runs/[runId]/route")) as unknown as { GET: Handler };
+  for (let read = 0; read < 200; read += 1) {
+    const request = new Request(`http://localhost:3000/api/agent/runs/${runId}`);
+    const answer = await GET(request, { params: Promise.resolve({ runId }) });
+    const { record } = (await answer.json()) as { record: { events: readonly { kind: string }[] } };
+    if (record.events.some(({ kind }) => kind === "run-finished")) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("the run has not ended");
+}
 
 /** A GET or DELETE to /api/mcp with the token as its bearer. */
 function withBearer(method: string, token: string): Request {

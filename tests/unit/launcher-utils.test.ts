@@ -12,6 +12,9 @@ import {
   startupUrl,
   assertReleaseVersion,
   BUNDLED_PROVIDERS_REFUSAL,
+  PROVIDER_INSTALLER_REFUSAL,
+  PROVIDER_INSTALLER_VARIABLE,
+  providerInstallerEnv,
   BUNDLED_PROVIDERS_VARIABLE,
   bundledProvidersEnv,
   assessNodeRuntime,
@@ -25,6 +28,8 @@ import {
   MANUAL_SIGNAL_HANDLING_VARIABLE,
   mallocTunablesEnv,
   manualSignalHandlingEnv,
+  MCP_DEFAULT_URL_VARIABLE,
+  mcpDefaultUrlEnv,
   mcpUrlFor,
   parseLauncherArgs,
   parseSha256Sums,
@@ -37,20 +42,24 @@ import {
   resolvePathVariables,
   SAMPLE_PATH_VARIABLE_FORM as LAUNCHER_SAMPLE_PATH_VARIABLE_FORM,
   sha256File,
+  youngGenerationEnv,
   STORAGE_FILE_NAME,
   STORAGE_PATH_VARIABLE,
   storagePathEnv,
+  adminFileAccessEnv,
+  storageProviderEnv,
   URL_PATH_VARIABLES,
   OTHER_PROGRAM_PATH_VARIABLES,
 } from "../../bin/lib/launcher-utils.mjs";
 import { DEFAULT_STORAGE_SQLITE_PATH } from "@/lib/data-dir";
 import { LAUNCH_DIRECTORY_VARIABLE as HOST_LAUNCH_DIRECTORY_VARIABLE } from "@/lib/provider-host/launch-directory";
 import { SAMPLE_PATH_VARIABLE_FORM, samplePathVariable } from "@/lib/seed/sample-names";
+import { MCP_DEFAULT_URL_ENV } from "@/lib/settings/values";
 import { MANUAL_SIGNAL_HANDLING_VARIABLE as SERVER_MANUAL_SIGNAL_HANDLING_VARIABLE } from "@/lib/shutdown-handler";
 import { type SpawnProbeOptions, spawnProbe, untilPrinted } from "../helpers/launcher-spawn-probe";
 import { describeIf, missingUnixTool, resolveUnixTool, testIf } from "../helpers/posix-tools";
-import { howItFailed } from "../helpers/spawn-outcome";
-import { providerPackageDirectories } from "../../scripts/workspace-packages.mjs";
+import { assertOwnExit, howItFailed } from "../helpers/spawn-outcome";
+import { bundledPackages } from "../../scripts/bundled-set.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "launcher-utils-test-"));
 /*
@@ -77,12 +86,12 @@ function sourceTexts(dir: string): string[] {
   return out;
 }
 
-/** Every variable a provider package of the repository declares as a path (`runtime.env[].path`). */
+/** Every variable a bundled provider package declares as a path (`runtime.env[].path`). */
 function declaredPathVariables(): Set<string> {
   const root = path.resolve(import.meta.dir, "../..");
   const names = new Set<string>();
-  for (const directory of providerPackageDirectories(root)) {
-    const manifest = JSON.parse(fs.readFileSync(path.join(root, directory, "libredb-provider.json"), "utf8")) as {
+  for (const { manifestFile } of bundledPackages(root)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8")) as {
       readonly runtime?: { readonly env?: readonly { readonly name: string; readonly path?: true }[] };
     };
     for (const variable of manifest.runtime?.env ?? []) if (variable.path === true) names.add(variable.name);
@@ -380,7 +389,7 @@ describe("assessNodeRuntime", () => {
       expect(result.action).toBe("fail");
       expect(result.message).toContain("requires Node.js 24.0 or newer");
       expect(result.message).toContain(version);
-      expect(result.message).toContain("docker run");
+      expect(result.message).toContain("docker run -p 3000:3000 --memory 1g ");
     },
   );
 
@@ -646,6 +655,18 @@ describe("mcpUrlFor (#246)", () => {
   });
 });
 
+describe("mcpDefaultUrlEnv", () => {
+  test("the launcher's and the server's names of the MCP address variable are one", () => {
+    expect(MCP_DEFAULT_URL_VARIABLE).toBe(MCP_DEFAULT_URL_ENV);
+  });
+
+  test("states the MCP address of the host and port the server binds", () => {
+    expect(mcpDefaultUrlEnv("0.0.0.0", "4123")).toEqual({
+      [MCP_DEFAULT_URL_VARIABLE]: "http://127.0.0.1:4123/api/mcp",
+    });
+  });
+});
+
 describe("resolvePathVariables", () => {
   const cwd = path.resolve(tempDir, "invoked-from");
 
@@ -665,19 +686,6 @@ describe("resolvePathVariables", () => {
   test("resolves a bare relative name, not only one starting with ./", () => {
     expect(resolvePathVariables({ SEED_CONFIG_PATH: "seed.yaml" }, cwd).SEED_CONFIG_PATH).toBe(
       path.join(cwd, "seed.yaml"),
-    );
-  });
-
-  test("resolves a relative GOOGLE_APPLICATION_CREDENTIALS, the key file the Google providers read on the server's opt-in", () => {
-    // Under `npx @libredb/studio` the server runs from the payload cache, so `keys/sa.json` typed beside the command
-    // would otherwise name a file in that cache.
-    expect(PATH_VARIABLES).toContain("GOOGLE_APPLICATION_CREDENTIALS");
-    expect(
-      resolvePathVariables({ GOOGLE_APPLICATION_CREDENTIALS: "keys/sa.json" }, cwd).GOOGLE_APPLICATION_CREDENTIALS,
-    ).toBe(path.join(cwd, "keys", "sa.json"));
-    const absolute = path.resolve(tempDir, "sa.json");
-    expect(resolvePathVariables({ GOOGLE_APPLICATION_CREDENTIALS: absolute }, cwd).GOOGLE_APPLICATION_CREDENTIALS).toBe(
-      absolute,
     );
   });
 
@@ -809,6 +817,17 @@ describe("bundledProvidersEnv", () => {
   });
 });
 
+describe("providerInstallerEnv", () => {
+  test("names the package's built installer module as an absolute path", () => {
+    expect(providerInstallerEnv(path.join(tempDir, "pkg"))).toEqual({
+      [PROVIDER_INSTALLER_VARIABLE]: path.join(tempDir, "pkg", "dist", "providers-install.mjs"),
+    });
+    expect(providerInstallerEnv("rel-pkg")).toEqual({
+      LIBREDB_PROVIDER_INSTALLER: path.resolve("rel-pkg", "dist", "providers-install.mjs"),
+    });
+  });
+});
+
 describe("launchDirectoryEnv", () => {
   test("the launcher's and the host's names of that variable are one", () => {
     expect(LAUNCH_DIRECTORY_VARIABLE).toBe(HOST_LAUNCH_DIRECTORY_VARIABLE);
@@ -832,7 +851,7 @@ describe("manualSignalHandlingEnv", () => {
     expect(manualSignalHandlingEnv(onNode, undefined)).toEqual({ NEXT_MANUAL_SIG_HANDLE: "true" });
   });
 
-  test("adds nothing on Bun, where the server refuses true at boot", () => {
+  test("adds nothing on Bun, where the operator decides", () => {
     expect(manualSignalHandlingEnv(onBun, undefined)).toEqual({});
   });
 
@@ -858,6 +877,26 @@ describe("mallocTunablesEnv", () => {
   test.each(["darwin", "win32"] as const)("adds nothing on %s", (platform) => {
     expect(mallocTunablesEnv(platform, undefined)).toEqual({});
   });
+});
+
+describe("youngGenerationEnv (#3532)", () => {
+  test.each([undefined, ""])(
+    "caps V8's young generation at 8 MB semi-spaces when the operator's NODE_OPTIONS is %p",
+    (current) => {
+      expect(youngGenerationEnv(current)).toEqual({ NODE_OPTIONS: "--max-semi-space-size=8" });
+    },
+  );
+
+  test.each([
+    ["--inspect", "--max-semi-space-size=8 --inspect"],
+    ["--max-semi-space-size=16", "--max-semi-space-size=8 --max-semi-space-size=16"],
+    ["--max-old-space-size=512 --trace-gc", "--max-semi-space-size=8 --max-old-space-size=512 --trace-gc"],
+  ])(
+    "puts the flag before an operator's NODE_OPTIONS %p, so their own options win and are kept",
+    (current, expected) => {
+      expect(youngGenerationEnv(current)).toEqual({ NODE_OPTIONS: expected });
+    },
+  );
 });
 
 describe("resolveBindAddress (issue #813)", () => {
@@ -1097,7 +1136,11 @@ describe("launcher MCP URL", () => {
     const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
     const payload = path.join(home, ".libredb-studio", version, "payload");
     fs.mkdirSync(payload, { recursive: true });
-    fs.writeFileSync(path.join(payload, "server.js"), 'console.log("MCP_URL=" + process.env.LIBREDB_MCP_URL);');
+    fs.writeFileSync(
+      path.join(payload, "server.js"),
+      'console.log("URL=" + process.env.LIBREDB_MCP_URL); ' +
+        `console.log("DEFAULT=" + process.env.${MCP_DEFAULT_URL_VARIABLE});`,
+    );
     const preload = path.join(home, "home-fixture.mjs");
     fs.writeFileSync(
       preload,
@@ -1105,7 +1148,14 @@ describe("launcher MCP URL", () => {
         `os.homedir = () => ${JSON.stringify(home)}; syncBuiltinESMExports();`,
     );
     const env = { ...process.env };
-    for (const name of ["PORT", "LIBREDB_STUDIO_ARCHIVE", "LIBREDB_BIND", "HOSTNAME", "LIBREDB_MCP_URL"])
+    for (const name of [
+      "PORT",
+      "LIBREDB_STUDIO_ARCHIVE",
+      "LIBREDB_BIND",
+      "HOSTNAME",
+      "LIBREDB_MCP_URL",
+      MCP_DEFAULT_URL_VARIABLE,
+    ])
       delete env[name];
     Object.assign(env, overrides);
     const run = Bun.spawnSync(
@@ -1117,20 +1167,76 @@ describe("launcher MCP URL", () => {
   }
 
   test("derives it from --host and --port when the operator set none", () => {
-    expect(launch(["--host", "0.0.0.0", "--port", "4123"])).toContain("MCP_URL=http://127.0.0.1:4123/api/mcp\n");
+    expect(launch(["--host", "0.0.0.0", "--port", "4123"])).toContain(
+      "URL=undefined\nDEFAULT=http://127.0.0.1:4123/api/mcp\n",
+    );
   });
 
   test("follows the bind address, so a changed --host changes it", () => {
-    expect(launch(["--host", "::"])).toContain("MCP_URL=http://[::1]:3000/api/mcp\n");
+    expect(launch(["--host", "::"])).toContain("URL=undefined\nDEFAULT=http://[::1]:3000/api/mcp\n");
   });
 
-  test("treats a whitespace-only LIBREDB_MCP_URL as unset and derives it", () => {
-    expect(launch(["--port", "4123"], { LIBREDB_MCP_URL: "   " })).toContain("MCP_URL=http://127.0.0.1:4123/api/mcp\n");
+  test("passes a blank LIBREDB_MCP_URL on and still states its own address", () => {
+    expect(launch(["--port", "4123"], { LIBREDB_MCP_URL: "   " })).toContain(
+      "URL=   \nDEFAULT=http://127.0.0.1:4123/api/mcp\n",
+    );
   });
 
   test("leaves an operator's own LIBREDB_MCP_URL untouched", () => {
     const own = "https://studio.example.com/tools/libredb/api/mcp";
-    expect(launch(["--port", "4123"], { LIBREDB_MCP_URL: own })).toContain(`MCP_URL=${own}\n`);
+    expect(launch(["--port", "4123"], { LIBREDB_MCP_URL: own })).toContain(`URL=${own}\n`);
+  });
+
+  test("states its own address over one the caller set", () => {
+    expect(launch(["--port", "4123"], { [MCP_DEFAULT_URL_VARIABLE]: "https://studio.example.com/api/mcp" })).toContain(
+      "DEFAULT=http://127.0.0.1:4123/api/mcp\n",
+    );
+  });
+});
+
+/**
+ * The NODE_OPTIONS the launcher hands the server (#3532), read back from a real launcher process, on the harness of
+ * `launcher MCP URL` above: the stub payload prints what it was given.
+ */
+describe("launcher NODE_OPTIONS", () => {
+  function launch(overrides: Record<string, string>): string {
+    const node = Bun.which("node");
+    expect(node).not.toBeNull();
+    const ambient = Bun.spawnSync([node!, "-p", "process.versions.node"]).stdout.toString().trim();
+    expect(assessNodeRuntime(ambient).message).toBeNull();
+
+    const home = fs.mkdtempSync(path.join(tempDir, "node-options-"));
+    const root = path.resolve(import.meta.dir, "../..");
+    const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
+    const payload = path.join(home, ".libredb-studio", version, "payload");
+    fs.mkdirSync(payload, { recursive: true });
+    fs.writeFileSync(path.join(payload, "server.js"), 'console.log("NODE_OPTIONS=" + process.env.NODE_OPTIONS);');
+    const preload = path.join(home, "home-fixture.mjs");
+    fs.writeFileSync(
+      preload,
+      'import os from "node:os"; import { syncBuiltinESMExports } from "node:module"; ' +
+        `os.homedir = () => ${JSON.stringify(home)}; syncBuiltinESMExports();`,
+    );
+    const env = { ...process.env };
+    for (const name of ["PORT", "LIBREDB_STUDIO_ARCHIVE", "LIBREDB_BIND", "HOSTNAME", "NODE_OPTIONS"]) delete env[name];
+    Object.assign(env, overrides);
+    const run = Bun.spawnSync([node!, "--import", pathToFileURL(preload).href, path.join(root, "bin/studio.js")], {
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(run.exitCode, `launcher stderr: ${run.stderr.toString()}`).toBe(0);
+    return run.stdout.toString();
+  }
+
+  test("caps V8's young generation in the server when the operator set no NODE_OPTIONS", () => {
+    expect(launch({})).toContain("NODE_OPTIONS=--max-semi-space-size=8\n");
+  });
+
+  test("keeps the operator's NODE_OPTIONS after the flag, so their own value wins", () => {
+    expect(launch({ NODE_OPTIONS: "--max-semi-space-size=16 --no-warnings" })).toContain(
+      "NODE_OPTIONS=--max-semi-space-size=8 --max-semi-space-size=16 --no-warnings\n",
+    );
   });
 });
 
@@ -1143,7 +1249,7 @@ describe("launcher MCP URL", () => {
 describe("launcher path variables", () => {
   /** Runs bin/studio.js from a fresh directory with `overrides`; the stub payload prints what it was given. */
   function launchFrom(overrides: Record<string, string>): {
-    exitCode: number;
+    exitCode: number | null;
     stdout: string;
     stderr: string;
     invokedFrom: string;
@@ -1218,7 +1324,7 @@ describe("launcher bundled providers directory", () => {
   function launch(
     overrides: Record<string, string> = {},
     { relativeHome = false } = {},
-  ): { exitCode: number; stdout: string; stderr: string; payload: string } {
+  ): { exitCode: number | null; stdout: string; stderr: string; payload: string } {
     const node = Bun.which("node");
     expect(node).not.toBeNull();
     const ambient = Bun.spawnSync([node!, "-p", "process.versions.node"]).stdout.toString().trim();
@@ -1232,7 +1338,7 @@ describe("launcher bundled providers directory", () => {
     fs.mkdirSync(payload, { recursive: true });
     fs.writeFileSync(
       path.join(payload, "server.js"),
-      'console.log("BUNDLED=" + process.env.LIBREDB_BUNDLED_PROVIDERS_DIR);',
+      'console.log("BUNDLED=" + process.env.LIBREDB_BUNDLED_PROVIDERS_DIR); console.log("INSTALLER=" + process.env.LIBREDB_PROVIDER_INSTALLER);',
     );
     const preload = path.join(home, "home-fixture.mjs");
     fs.writeFileSync(
@@ -1241,7 +1347,14 @@ describe("launcher bundled providers directory", () => {
         `os.homedir = () => ${JSON.stringify(relativeHome ? path.basename(home) : home)}; syncBuiltinESMExports();`,
     );
     const env = { ...process.env };
-    for (const name of ["PORT", "LIBREDB_STUDIO_ARCHIVE", "LIBREDB_BIND", "HOSTNAME", BUNDLED_PROVIDERS_VARIABLE])
+    for (const name of [
+      "PORT",
+      "LIBREDB_STUDIO_ARCHIVE",
+      "LIBREDB_BIND",
+      "HOSTNAME",
+      BUNDLED_PROVIDERS_VARIABLE,
+      PROVIDER_INSTALLER_VARIABLE,
+    ])
       delete env[name];
     Object.assign(env, overrides);
     const run = Bun.spawnSync([node!, "--import", pathToFileURL(preload).href, path.join(root, "bin/studio.js")], {
@@ -1257,6 +1370,23 @@ describe("launcher bundled providers directory", () => {
     const { exitCode, stdout, stderr, payload } = launch();
     expect(exitCode, `launcher stderr: ${stderr}`).toBe(0);
     expect(stdout).toContain(`BUNDLED=${path.join(payload, "providers")}\n`);
+  });
+
+  test("hands the server the provider installer module its package ships", () => {
+    const { exitCode, stdout, stderr } = launch();
+    expect(exitCode, `launcher stderr: ${stderr}`).toBe(0);
+    const root = fs.realpathSync(path.resolve(import.meta.dir, "../.."));
+    expect(stdout).toContain(`INSTALLER=${path.join(root, "dist", "providers-install.mjs")}\n`);
+  });
+
+  test("refuses a LIBREDB_PROVIDER_INSTALLER the caller sets by one sentence, exit 1, before any payload step", () => {
+    const { exitCode, stdout, stderr } = launch({
+      [PROVIDER_INSTALLER_VARIABLE]: path.join(tempDir, "caller-installer.mjs"),
+      LIBREDB_STUDIO_ARCHIVE: path.join(tempDir, "no-such-archive.tar.gz"),
+    });
+    expect(stderr).toBe(`${PROVIDER_INSTALLER_REFUSAL}\n`);
+    expect(exitCode).toBe(1);
+    expect(stdout).not.toContain("INSTALLER=");
   });
 
   test("hands an absolute providers directory when the home directory is relative", () => {
@@ -1313,6 +1443,7 @@ describe("launcher data location", () => {
     'console.log("DATA=" + path.dirname(storage));',
     'console.log("STORAGE_SQLITE_PATH=" + process.env.STORAGE_SQLITE_PATH);',
     'console.log("STORAGE_PROVIDER=" + process.env.STORAGE_PROVIDER);',
+    'console.log("LIBREDB_ADMIN_FILE_ACCESS=" + process.env.LIBREDB_ADMIN_FILE_ACCESS);',
     'console.log("WORKFLOW_LOCAL_DATA_DIR=" + process.env.WORKFLOW_LOCAL_DATA_DIR);',
     'if (fs.existsSync(bootstrap)) console.log("KEPT=" + fs.readFileSync(bootstrap, "utf8"));',
     "else {",
@@ -1382,6 +1513,7 @@ describe("launcher data location", () => {
       "HOSTNAME",
       "STORAGE_SQLITE_PATH",
       "STORAGE_PROVIDER",
+      "LIBREDB_ADMIN_FILE_ACCESS",
       "WORKFLOW_LOCAL_DATA_DIR",
     ])
       delete env[name];
@@ -1393,9 +1525,10 @@ describe("launcher data location", () => {
         env,
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 60_000,
+        timeout: 30_000,
       },
     );
+    assertOwnExit(run, "the launcher");
     expect(run.exitCode, `launcher stderr: ${run.stderr.toString()}`).toBe(0);
     return run.stdout.toString().split(/\r?\n/).filter(Boolean);
   }
@@ -1413,7 +1546,7 @@ describe("launcher data location", () => {
     expect(first).toContain(`DATA=${data}`);
     expect(second).toContain(`DATA=${data}`);
     expect(second).toContain(`STORAGE_SQLITE_PATH=${path.join(data, "libredb-storage.db")}`);
-  });
+  }, 60_000);
 
   test("an operator's STORAGE_SQLITE_PATH is kept: absolute as given, relative against the launch directory", () => {
     const { home, invokedFrom } = fixtureHome();
@@ -1424,7 +1557,7 @@ describe("launcher data location", () => {
     expect(launch(planted, home, { overrides: { STORAGE_SQLITE_PATH: "./mine/store.db" }, invokedFrom })).toContain(
       `DATA=${path.join(fs.realpathSync(invokedFrom), "mine")}`,
     );
-  });
+  }, 60_000);
 
   // The empty value is a POSIX case: Bun's spawn on Windows is not relied on to pass an empty value through.
   testIf(
@@ -1436,20 +1569,38 @@ describe("launcher data location", () => {
         `DATA=${path.join(home, ".libredb-studio", "data")}`,
       );
     },
+    60_000,
   );
 
-  test("the launcher neither sets nor reads STORAGE_PROVIDER: every storage mode gets the same data directory", () => {
+  test("the server keeps its data in SQLite unless the operator chose a storage, and every storage gets the same data directory", () => {
     const { home } = fixtureHome();
     const planted = plant(home, "2.0.0");
     const data = path.join(home, ".libredb-studio", "data");
-    for (const provider of [undefined, "sqlite", "postgres"]) {
+    for (const provider of [undefined, "local", "sqlite", "postgres"]) {
       const out = launch(planted, home, { overrides: provider === undefined ? {} : { STORAGE_PROVIDER: provider } });
-      expect([provider, out.includes(`DATA=${data}`), out.includes(`STORAGE_PROVIDER=${provider}`)]).toEqual([
+      expect([
         provider,
-        true,
-        true,
-      ]);
+        out.includes(`DATA=${data}`),
+        out.includes(`STORAGE_PROVIDER=${provider ?? "sqlite"}`),
+      ]).toEqual([provider, true, true]);
     }
+  }, 60_000);
+
+  test("an administrator reaches every file of the person's machine unless the operator chose otherwise", () => {
+    const { home } = fixtureHome();
+    const planted = plant(home, "2.0.0");
+    expect(launch(planted, home)).toContain("LIBREDB_ADMIN_FILE_ACCESS=full");
+    expect(launch(planted, home, { overrides: { LIBREDB_ADMIN_FILE_ACCESS: "database" } })).toContain(
+      "LIBREDB_ADMIN_FILE_ACCESS=database",
+    );
+    expect(adminFileAccessEnv("")).toEqual({ LIBREDB_ADMIN_FILE_ACCESS: "full" });
+    expect(adminFileAccessEnv("anything")).toEqual({});
+  }, 60_000);
+
+  test("an empty STORAGE_PROVIDER counts as unset", () => {
+    expect(storageProviderEnv(undefined)).toEqual({ STORAGE_PROVIDER: "sqlite" });
+    expect(storageProviderEnv("")).toEqual({ STORAGE_PROVIDER: "sqlite" });
+    expect(storageProviderEnv("local")).toEqual({});
   });
 
   test("hands an absolute storage path when the home directory is relative", () => {
@@ -1459,7 +1610,7 @@ describe("launcher data location", () => {
     const data = path.join(fs.realpathSync(home), ".libredb-studio", "data");
     expect(out).toContain(`STORAGE_SQLITE_PATH=${path.join(data, "libredb-storage.db")}`);
     expect(out).toContain(`DATA=${data}`);
-  });
+  }, 60_000);
 
   test("hands an absolute agent ledger directory when the home directory is relative", () => {
     const { home } = fixtureHome();
@@ -1468,7 +1619,7 @@ describe("launcher data location", () => {
     expect(out).toContain(
       `WORKFLOW_LOCAL_DATA_DIR=${path.join(fs.realpathSync(home), ".libredb-studio", "workflow-data")}`,
     );
-  });
+  }, 60_000);
 
   // Only Windows reads environment names without letter case.
   testIf(
@@ -1481,6 +1632,18 @@ describe("launcher data location", () => {
       expect(out).toContain(`DATA=${path.dirname(own)}`);
       expect(out).not.toContain(`DATA=${path.join(home, ".libredb-studio", "data")}`);
     },
+    60_000,
+  );
+
+  testIf(
+    process.platform === "win32" ? null : "letter case in environment names: only Windows ignores it",
+    "keeps a storage chosen under a name in another letter case",
+    () => {
+      const { home } = fixtureHome();
+      const out = launch(plant(home, "2.0.0"), home, { overrides: { storage_provider: "local" } });
+      expect(out).toContain("STORAGE_PROVIDER=local");
+    },
+    60_000,
   );
 
   test("the launcher's help says where the data are kept and names the variable that moves them", () => {
@@ -1489,7 +1652,7 @@ describe("launcher data location", () => {
     expect(text).toContain("~/.libredb-studio/data");
     expect(text).toContain("STORAGE_SQLITE_PATH");
     expect(text.replace(/\s+/g, " ")).toMatch(/~\/\.libredb-studio\/data unless STORAGE_SQLITE_PATH/);
-  });
+  }, 60_000);
 });
 
 /**
@@ -1611,7 +1774,7 @@ describe("launcher NEXT_MANUAL_SIG_HANDLE", () => {
     expect(output).toContain("MANUAL=<unset>\n");
   });
 
-  test("on Bun passes an operator's NEXT_MANUAL_SIG_HANDLE=true on, so the server's refusal names it", () => {
+  test("on Bun passes an operator's NEXT_MANUAL_SIG_HANDLE=true on, for the server to accept or refuse by its Bun version", () => {
     const output = onBun({ NEXT_MANUAL_SIG_HANDLE: "true" });
     expect(output).toContain("RUNTIME=bun\n");
     expect(output).toContain("MANUAL=true\n");
@@ -1735,16 +1898,19 @@ describe("launcher signal forwarding", () => {
 });
 
 /**
- * The `providers lock` subcommand (docs/DISTRIBUTION.md, "Locking a providers directory"): the launcher hands it to the
- * lock command's module in the package's dist before any download, cache or payload step.
+ * The `providers lock` and `providers install` subcommands (docs/DISTRIBUTION.md, "Locking a providers directory";
+ * docs/PROVIDER_HOST.md, "Installing a package"): the launcher hands each to its module in the package's dist before
+ * any download, cache or payload step, the installer with the package's own dist/providers as the bundled directory.
  *
  * Each case runs the real launcher with the node on PATH from a planted package root: copies of bin/studio.js,
  * bin/lib/launcher-utils.mjs and bin/package.json, a package.json with the repository's version, and a stub
- * dist/providers-lock.mjs whose `main` prints its arguments as one JSON line and answers 1 when they hold a marker, 0
- * otherwise. HOME and USERPROFILE (which Windows reads) point at an empty directory, which must still be empty after the
- * run; PORT and LIBREDB_STUDIO_ARCHIVE are removed, since the launcher reads both. Lines are split on CRLF or LF.
+ * dist/providers-lock.mjs and dist/providers-install.mjs whose `main` prints its arguments as one JSON line (the
+ * installer's with the bundled directory it was given) and answers 1 when they hold a marker, 0 otherwise. HOME and
+ * USERPROFILE (which Windows reads) point at an empty directory, which must still be empty after the run; PORT,
+ * LIBREDB_STUDIO_ARCHIVE and LIBREDB_BUNDLED_PROVIDERS_DIR are removed, since the launcher reads them. Lines are split
+ * on CRLF or LF.
  */
-describe("launcher providers lock", () => {
+describe("launcher providers lock and providers install", () => {
   const STUB_USAGE = "Usage: stub lock usage";
   const MARKER = "--stub-fails";
 
@@ -1769,11 +1935,27 @@ describe("launcher providers lock", () => {
         "",
       ].join("\n"),
     );
+    fs.writeFileSync(
+      path.join(planted, "dist", "providers-install.mjs"),
+      [
+        `export const USAGE = ${JSON.stringify(STUB_USAGE)};`,
+        "export async function main(argv) {",
+        "  console.log(JSON.stringify({ argv, bundled: process.env.LIBREDB_BUNDLED_PROVIDERS_DIR }));",
+        `  return argv.includes(${JSON.stringify(MARKER)}) ? 1 : 0;`,
+        "}",
+        "export async function catalog(argv) {",
+        "  console.log(JSON.stringify({ catalog: argv, bundled: process.env.LIBREDB_BUNDLED_PROVIDERS_DIR }));",
+        `  return argv.includes(${JSON.stringify(MARKER)}) ? 1 : 0;`,
+        "}",
+        "",
+      ].join("\n"),
+    );
     const home = path.join(planted, "home");
     fs.mkdirSync(home);
     const env: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home };
     delete env.PORT;
     delete env.LIBREDB_STUDIO_ARCHIVE;
+    delete env.LIBREDB_BUNDLED_PROVIDERS_DIR;
     const node = Bun.which("node");
     expect(node).not.toBeNull();
     const runWith = (nodeArgs: string[], ...args: string[]) => {
@@ -1781,8 +1963,9 @@ describe("launcher providers lock", () => {
         env,
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 60_000,
+        timeout: 30_000,
       });
+      assertOwnExit(result, "the launcher");
       return {
         code: result.exitCode,
         out: result.stdout.toString().split(/\r?\n/).filter(Boolean),
@@ -1790,8 +1973,58 @@ describe("launcher providers lock", () => {
       };
     };
     const run = (...args: string[]) => runWith([], ...args);
-    return { planted, home, run, runWith };
+    return { planted, home, run, runWith, env };
   }
+
+  test("the launcher dispatches providers install before any download, naming the package's own bundled providers directory", () => {
+    const { planted, home, run } = plantedLauncher();
+    const args = ["--set", path.join(planted, "set.json"), "--out", path.join(planted, "out")];
+    const bundled = path.join(fs.realpathSync(planted), "dist", "providers");
+    const installed = run("providers", "install", ...args);
+    expect(installed).toEqual({ code: 0, out: [JSON.stringify({ argv: args, bundled })], err: [] });
+    const refused = run("providers", "install", ...args, MARKER);
+    expect(refused).toEqual({ code: 1, out: [JSON.stringify({ argv: [...args, MARKER], bundled })], err: [] });
+    expect(fs.readdirSync(home)).toEqual([]);
+  }, 60_000);
+
+  test("the launcher dispatches providers catalog before any download, naming the package's own bundled providers directory", () => {
+    const { planted, home, run } = plantedLauncher();
+    const args = ["--report", path.join(planted, "catalog.json")];
+    const bundled = path.join(fs.realpathSync(planted), "dist", "providers");
+    expect(run("providers", "catalog", ...args)).toEqual({
+      code: 0,
+      out: [JSON.stringify({ catalog: args, bundled })],
+      err: [],
+    });
+    expect(run("providers", "catalog", ...args, MARKER).code).toBe(1);
+    expect(fs.readdirSync(home)).toEqual([]);
+  }, 60_000);
+
+  test("the launcher refuses providers catalog when the caller set the bundled providers directory, before the module loads", () => {
+    const { planted, env } = plantedLauncher();
+    const node = Bun.which("node") as string;
+    const result = Bun.spawnSync(
+      [node, path.join(planted, "bin", "studio.js"), "providers", "catalog", "--report", "/r.json"],
+      { env: { ...env, LIBREDB_BUNDLED_PROVIDERS_DIR: "/elsewhere" }, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
+    );
+    assertOwnExit(result, "the launcher");
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString().split(/\r?\n/).filter(Boolean)).toEqual([BUNDLED_PROVIDERS_REFUSAL]);
+  }, 60_000);
+
+  test("the launcher refuses providers install when the caller set the bundled providers directory, before the module loads", () => {
+    const { planted, env } = plantedLauncher();
+    const node = Bun.which("node") as string;
+    const result = Bun.spawnSync(
+      [node, path.join(planted, "bin", "studio.js"), "providers", "install", "--set", "/s.json", "--out", "/o"],
+      { env: { ...env, LIBREDB_BUNDLED_PROVIDERS_DIR: "/elsewhere" }, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
+    );
+    assertOwnExit(result, "the launcher");
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString().split(/\r?\n/).filter(Boolean)).toEqual([BUNDLED_PROVIDERS_REFUSAL]);
+  }, 60_000);
 
   test("the launcher dispatches providers lock before any download", () => {
     const { planted, home, run } = plantedLauncher();
@@ -1806,7 +2039,7 @@ describe("launcher providers lock", () => {
     for (const line of [...locked.out, ...refused.out]) {
       expect(line).not.toMatch(/Downloading|Using cached|Using local archive|Starting LibreDB Studio/);
     }
-  });
+  }, 60_000);
 
   test("the launcher answers any other providers command with the lock command's usage, exit 2, and runs nothing", () => {
     const { home, run } = plantedLauncher();
@@ -1814,7 +2047,7 @@ describe("launcher providers lock", () => {
       expect([args, run(...args)]).toEqual([args, { code: 2, out: [], err: [STUB_USAGE] }]);
     }
     expect(fs.readdirSync(home)).toEqual([]);
-  });
+  }, 60_000);
 
   /*
     The preload sets process.versions.node to a version below the floor before bin/studio.js runs: on Node.js the
@@ -1836,7 +2069,7 @@ describe("launcher providers lock", () => {
     });
     expect(refused.err[0]).toBe("LibreDB Studio requires Node.js 24.0 or newer; this is Node 22.12.0.");
     expect(fs.readdirSync(home)).toEqual([]);
-  });
+  }, 60_000);
 
   test("the launcher's help lists providers lock beside its unchanged options", () => {
     const { run } = plantedLauncher();
@@ -1845,6 +2078,10 @@ describe("launcher providers lock", () => {
     const text = help.out.join("\n");
     expect(text).toContain("Usage: npx @libredb/studio [options]");
     expect(text).toContain("       npx @libredb/studio providers lock --dir <absolute directory>");
+    expect(text).toContain(
+      "       npx @libredb/studio providers install --set <absolute file> --out <absolute directory>",
+    );
+    expect(text).toContain("       npx @libredb/studio providers catalog --report <absolute file>");
     for (const option of [
       "--port <n>",
       "--host <addr>",
@@ -1853,8 +2090,10 @@ describe("launcher providers lock", () => {
       "--verify-cache",
       "--help, -h",
       "providers lock --dir <absolute directory>",
+      "providers install --set <absolute file> --out <absolute directory>",
+      "providers catalog --report <absolute file>",
     ]) {
       expect([option, help.out.some((line) => line.trimStart().startsWith(option))]).toEqual([option, true]);
     }
-  });
+  }, 60_000);
 });

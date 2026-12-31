@@ -20,7 +20,7 @@ const EXPECTED_TIMEOUTS: Record<string, Record<string, number>> = {
   "integration-check.yml": { "integration-rules": 10 },
   // Both jobs call reusable workflows, whose own jobs carry their timeouts.
   "macos-daily.yml": {},
-  "npm-publish.yml": { validate: 25, publish: 15, "tag-next": 5, "dispatch-smoke": 5 },
+  "npm-publish.yml": { validate: 45, publish: 15, "tag-next": 5, "dispatch-smoke": 5 },
   "npx-engine-smoke.yml": { "npx-smoke": 55 },
   "operator-release.yml": { "build-and-push": 30, "submit-catalogs": 30 },
   "package-rehearsal.yml": {
@@ -51,7 +51,6 @@ const EXPECTED_TIMEOUTS: Record<string, Record<string, number>> = {
     winget: 15,
     aur: 30,
   },
-  "update-sponsors.yml": { "update-sponsors": 5 },
   "vscode-extension.yml": { "vscode-extension": 35, "vscode-extension-smoke": 25 },
   "vscode-extension-insiders.yml": { insiders: 30, coexistence: 20, upgrade: 30 },
   // Its gates job calls vscode-extension.yml, whose own jobs carry their timeouts.

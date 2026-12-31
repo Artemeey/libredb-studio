@@ -18,8 +18,8 @@ import {
   saveMaskingConfig,
   getPreviewMasked,
   DEFAULT_MASKING_CONFIG,
-  MASKING_CONFIG_KEY,
 } from "@/lib/data-masking";
+import { getKey } from "@/lib/storage/local-storage";
 import { uniqueFieldNames } from "@/lib/db/utils/result-fields";
 import type { MaskingPattern, MaskingConfig, MaskType } from "@/lib/data-masking";
 import {
@@ -31,6 +31,9 @@ import {
 } from "../../fixtures/masking-configs";
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+/** The localStorage key the storage facade keeps the masking config under. */
+const MASKING_CONFIG_KEY = getKey("masking_config");
 
 function makePattern(maskType: MaskType, customMask?: string): MaskingPattern {
   return {
@@ -144,6 +147,21 @@ describe("maskByType", () => {
 
     expect(result).toEqual([{ id: 1, api_key: "a*******i", email: "***@***.***" }]);
     expect(rows).toEqual(originalRows);
+  });
+
+  test("a row without a masked column called constructor stays without it", () => {
+    const fields = ["id", "constructor"];
+    const sensitiveColumns = new Map([["constructor", makePattern("partial")]]);
+
+    const result = applyMaskingToRows([{ id: 1, constructor: "abcdefghi" }, { id: 2 }], fields, sensitiveColumns);
+
+    expect(result.map((row) => Object.entries(row))).toEqual([
+      [
+        ["id", 1],
+        ["constructor", "a*******i"],
+      ],
+      [["id", 2]],
+    ]);
   });
 
   test("masks IP address", () => {

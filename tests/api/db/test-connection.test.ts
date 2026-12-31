@@ -5,7 +5,6 @@ import { createMockRequest, parseResponseJSON } from "../../helpers/mock-next";
 import { createMockProvider } from "../../helpers/mock-provider";
 import { ConnectionError, DatabaseConfigError } from "@/lib/db/errors";
 import { withheldErrorMessage } from "@/lib/db/operations/provider-text";
-import { TransportError } from "@/lib/db/http/node-transport";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { logger } from "@/lib/logger";
 import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
@@ -61,9 +60,10 @@ const mockSingleWriterFileHolder = mock((): { readonly allowExternalFileAccess: 
 /** The connect budget the resolved record states while a case sets one, else the record's own. */
 let budgetOverride: number | undefined;
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 // ─── Mock auth + seed resolution BEFORE importing route ─────────────────────
 mock.module("@/lib/auth", () => ({
@@ -165,7 +165,7 @@ const validConnection = {
 };
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
-describe("POST /api/db/test-connection", () => {
+describe("control 3.43: POST /api/db/test-connection", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockOpenDouble.mockClear();
@@ -179,9 +179,10 @@ describe("POST /api/db/test-connection", () => {
 
     // Reset implementations to defaults
     mockGetSession.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockOpenDouble.mockImplementation(async () => mockProvider);
     (mockProvider.connect as ReturnType<typeof mock>).mockImplementation(async () => {});
     (mockProvider.disconnect as ReturnType<typeof mock>).mockImplementation(async () => {});
@@ -314,7 +315,7 @@ describe("POST /api/db/test-connection", () => {
       const sentence =
         "No answer from 10.255.255.1:6443 after 10 seconds: check the address, the port and the network path.";
       (mockProvider.connect as ReturnType<typeof mock>).mockImplementation(async () => {
-        throw new TransportError("unreachable", sentence);
+        throw new ConnectionError(sentence);
       });
       const { res, data } = await post();
       expect(res.status).toBe(503);
@@ -542,7 +543,7 @@ describe("POST /api/db/test-connection", () => {
 
   // ─── Single-writer files (#498) ───────────────────────────────────────────
   // The single-writer borrow (#498) was the legacy factory's (`findOpenSingleWriterProvider`):
-  // a package keeps its own handles per file (LibreDB's package, packages/provider-libredb/src/handles.ts, held by its
+  // a package keeps its own handles per file (LibreDB's package, libredb-studio-plugins/providers/libredb/src/handles.ts, held by its
   // tests/integration/single-writer.test.ts), and a package session is never lent, so the six borrow cases left with
   // LibreDB's move into its provider package (#3182); the borrow went with the legacy machinery in M18a (#3204).
 });

@@ -33,6 +33,7 @@ const sets = (...pairs: string[]) => pairs.flatMap((pair) => ["--set", pair]);
 /** A governance install as the installer writes it, without its secret values. */
 const GOVERNED_VALUES = [
   "governance.enabled=true",
+  "governance.allowedEngines=postgres\\,mysql",
   "authProvider=oidc",
   "config.oidcIssuer=https://auth.example.com/realms/libredb",
   "config.oidcRoleClaim=libredb_roles",
@@ -87,7 +88,7 @@ interface Manifest {
   };
 }
 
-function helmTemplate(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function helmTemplate(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const run = Bun.spawnSync(["helm", "template", RELEASE, CHART_DIR, ...JWT, ...args], {
     stdout: "pipe",
     stderr: "pipe",
@@ -177,7 +178,7 @@ describe("an older values set", () => {
 
 describe("helm lint --strict", () => {
   /** Lints the chart with `values` as a values file, which --strict checks against values.schema.json. */
-  function lint(values: string): { exitCode: number; output: string } {
+  function lint(values: string): { exitCode: number | null; output: string } {
     const dir = mkdtempSync(join(tmpdir(), "helm-chart-governance-"));
     try {
       const file = join(dir, "values.yaml");
@@ -198,6 +199,7 @@ describe("helm lint --strict", () => {
         "authProvider: oidc",
         "governance:",
         "  enabled: true",
+        "  allowedEngines: postgres,mysql",
         "  refreshMs: 15000",
         "config:",
         '  authBootstrap: "off"',
@@ -263,7 +265,7 @@ describe("governance.enabled", () => {
     // Optional values stay unset, so the app keeps its own defaults.
     expect(configMap.GOVERNANCE_REFRESH_MS).toBeUndefined();
     expect(configMap.GOVERNANCE_MAX_STALENESS_MS).toBeUndefined();
-    expect(configMap.GOVERNANCE_ALLOWED_ENGINES).toBeUndefined();
+    expect(configMap.GOVERNANCE_ALLOWED_ENGINES).toBe("postgres,mysql");
 
     expect(envNamed(env, "GOVERNANCE_POSTGRES_URL")).toEqual({
       name: "GOVERNANCE_POSTGRES_URL",
@@ -441,6 +443,9 @@ describe("the governance render guards", () => {
   });
 
   test.each([
+    ["governance.allowedEngines", ["--set", "governance.allowedEngines="]],
+    ["governance.allowedEngines", ["--set", "governance.allowedEngines=null"]],
+    ["governance.allowedEngines", ["--set-string", "governance.allowedEngines= \\, \\,"]],
     ["config.oidcRoleClaim", ["--set", "config.oidcRoleClaim="]],
     ["config.oidcUserRoles", ["--set", "config.oidcUserRoles="]],
     ["config.storagePostgresSchema", ["--set", "config.storagePostgresSchema="]],

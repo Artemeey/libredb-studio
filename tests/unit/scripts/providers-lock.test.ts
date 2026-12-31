@@ -7,10 +7,10 @@
  * that `bun run` adds no line of its own to what the command prints, except the cases that plant a file system failure
  * by a spy on node:fs, which run `main` in this process (see the describe "an unwritable providers directory").
  */
-import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import path from "node:path";
-import { LEGACY_KEY, registerRefusals } from "@libredb/grant-register/parse";
+import { LEGACY_KEY, registerRefusals } from "@/lib/grant-register/parse";
 import * as lockFormat from "@/lib/provider-host/providers-lock-format";
 import {
   LOCK_BYTE_CAP,
@@ -31,12 +31,15 @@ import {
 } from "../../helpers/provider-artifacts";
 import { packageRow } from "../../helpers/package-catalog";
 import { describeIf } from "../../helpers/posix-tools";
-import { main, moduleImports } from "../../../scripts/providers-lock";
+import { main, moduleImports, parsedModule, writeLockWithSources } from "../../../scripts/providers-lock";
+import { assertOwnExit } from "../../helpers/spawn-outcome";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const USAGE = [
   "Usage: libredb-studio providers lock --dir <absolute directory> [--grants <absolute file>]",
-  "       (in a checkout of Studio: bun run providers:lock -- --dir <absolute directory> [--grants <absolute file>])",
+  "       libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>] [--previous <absolute directory>] [--sigstore-trusted-root <absolute file>] [--owned-out] [--trial] [--report <absolute file>]",
+  "       libredb-studio providers catalog --report <absolute file> [--sigstore-trusted-root <absolute file>]",
+  "       (in a checkout of Studio: bun run providers:lock -- with the lock's arguments, bun run providers:install -- with the install's, or bun run providers:catalog -- with the catalog's)",
 ].join("\n");
 const scratch = scratchDirectory("libredb-providers-lock-command-");
 let counter = 0;
@@ -51,6 +54,12 @@ interface NodeRun {
 /**
  * The command's `main` run under Node in a bounded child, over the providers directory its case names: the lines it
  * prints are collected from `console.log` and `console.error`, which are restored after the run.
+ *
+ * The two children's budgets are measured 2026-12-22 on linux-x64 (node 24.24.0, bun 1.5.0), from just before the case
+ * runs to just after it answers. Alone on one core (`taskset -c 0`), three runs of this file: a command case took at
+ * most 370 ms and the rule's case at most 810 ms. Four copies of this file at once under coverage on that one core,
+ * three times: at most 2.3 s and 4.2 s. The budgets, 15 s and 30 s, are about seven times that, since these cases are
+ * not measured on Windows, where a loaded runner has been far slower.
  */
 const nodeCommand = boundedChild({
   label: "providers-lock-node",
@@ -69,7 +78,7 @@ const nodeCommand = boundedChild({
     }
   },
   heapLimitMiB: 512,
-  timeoutMs: 60_000,
+  caseBudgetMs: 15_000,
 });
 
 /**
@@ -95,8 +104,11 @@ const ruleChild = boundedChild({
     return { count: loads.length, last: loads.at(-1)?.line ?? null };
   },
   heapLimitMiB: 512,
-  timeoutMs: 30_000,
+  caseBudgetMs: 30_000,
 });
+
+/** Many tests of this file run the lock command, a bun process that may run for 30 s, so its bound is above that. */
+setDefaultTimeout(60_000);
 
 beforeAll(async () => {
   await Promise.all([nodeCommand.build(), ruleChild.build()]);
@@ -122,8 +134,9 @@ function runCommand(...args: string[]): { exitCode: number | null; stdout: strin
     cwd: REPOSITORY_ROOT,
     stdout: "pipe",
     stderr: "pipe",
-    timeout: 60_000,
+    timeout: 30_000,
   });
+  assertOwnExit(run, "bun run providers:lock");
   return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
 }
 
@@ -339,7 +352,9 @@ describe("the lock command", () => {
       expect([args, run.exitCode, run.stdout, run.stderr]).toEqual([args, 2, "", `${USAGE}\n`]);
     }
     expect(fs.existsSync(path.join(providers, LOCK_FILE_NAME))).toBe(false);
-  });
+    // Thirteen spawns: 2.3 s alone; 7.7 s with four copies on one core (taskset -c 0) in a built checkout, where the
+    // default 5 s timed out the full gate (measured 2026-12-14).
+  }, 60_000);
 
   test("the command writes nothing and exits 1 when an artifact is refused, printing every refusal", () => {
     const providers = freshProviders();
@@ -905,9 +920,9 @@ describe("the lock command", () => {
   });
 
   test("the lock's rule judges a module of 200,000 runtime loads within its time", async () => {
-    // Each line is found once, so the work grows with the module's length; the child's 30 s timeout is about a hundred
-    // times what the rule needs over this 1.8 MB module, and a line count that walks the text from its start for every
-    // load needs minutes.
+    // Each line is found once, so the work grows with the module's length; the case's 30 s budget is over 35 times
+    // what the rule took alone over this 1.8 MB module (see nodeCommand), and a line count that walks the text from its
+    // start for every load needs minutes.
     expect(await ruleChild.run<{ count: number; last: number | null }>("200000")).toEqual({
       count: 200_000,
       last: 200_000,
@@ -978,6 +993,94 @@ describe("the lock command", () => {
         `providers:lock: ${refusedFile}: ${sentence}\nproviders:lock wrote nothing\n`,
       ]);
       expect(fs.readdirSync(providers).sort()).toEqual(["@acme", "acme-foo"]);
+    }
+  });
+
+  test("writeLockWithSources writes a registry source with its integrity for each package it names, and refuses a source naming no package of the directory", () => {
+    const providers = freshProviders();
+    writeArtifact(providers, FOO);
+    writeArtifact(providers, BAR);
+    const foo = lockEntryOf(providers, FOO);
+    const integrity = `sha512-${Buffer.alloc(64, 0x5a).toString("base64")}`;
+    const lock = path.join(providers, LOCK_FILE_NAME);
+    const grants = grantsFile([packageRow(foo, "acmefoob", { exposable: true })]);
+    const run = (sources: Parameters<typeof writeLockWithSources>[2], grantsPath: string | null = null) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const log = spyOn(console, "log").mockImplementation((line: string) => {
+        out.push(line);
+      });
+      const error = spyOn(console, "error").mockImplementation((line: string) => {
+        err.push(line);
+      });
+      try {
+        return { code: writeLockWithSources(providers, grantsPath, sources), out, err };
+      } finally {
+        log.mockRestore();
+        error.mockRestore();
+      }
+    };
+
+    // The package a source names is a registry entry with its integrity; the other stays local, and the grants file
+    // is read as the command reads it.
+    expect(run([{ name: FOO.name, version: FOO.version, integrity }], grants)).toEqual({
+      code: 0,
+      out: [
+        `Wrote ${lock}`,
+        `@acme/bar ${BAR.version} ${lockEntryOf(providers, BAR).digest}`,
+        `acme-foo 1.0.0 ${foo.digest}`,
+      ],
+      err: [],
+    });
+    const read = readProvidersLock(providers, []);
+    if (!read.read) throw new Error(read.refusal.sentence);
+    expect(read.packages.map((pkg) => [pkg.name, pkg.verified, pkg.source])).toEqual([
+      ["@acme/bar", true, "local"],
+      ["acme-foo", true, "registry"],
+    ]);
+    const written = JSON.parse(fs.readFileSync(lock, "utf8"));
+    expect(
+      written.entries.map((entry: Record<string, unknown>) => [entry.integrity, Object.hasOwn(entry, "grants")]),
+    ).toEqual([
+      [undefined, false],
+      [integrity, true],
+    ]);
+    // With no source it writes what the command writes.
+    const bytes = fs.readFileSync(lock, "utf8");
+    expect(run([], grants).code).toBe(0);
+    expect(fs.readFileSync(lock, "utf8")).toBe(
+      bytes.replace(`"source": "registry",\n      "integrity": "${integrity}",`, '"source": "local",'),
+    );
+    fs.rmSync(lock);
+
+    const refusals: readonly [Parameters<typeof writeLockWithSources>[2], string][] = [
+      [
+        [{ name: "acme-absent", version: "1.0.0", integrity }],
+        "source 0 names acme-absent 1.0.0, a package the directory does not hold",
+      ],
+      [
+        [{ name: FOO.name, version: "1.0.1", integrity }],
+        "source 0 names acme-foo 1.0.1, and the directory holds acme-foo at version 1.0.0",
+      ],
+      [
+        [
+          { name: FOO.name, version: FOO.version, integrity },
+          { name: FOO.name, version: FOO.version, integrity },
+        ],
+        "source 1 names acme-foo 1.0.0 a second time",
+      ],
+      [
+        [{ name: FOO.name, version: FOO.version, integrity: `sha256-${integrity.slice("sha512-".length)}` }],
+        "source 0 of acme-foo 1.0.0 has an integrity that is not sha512- and the base64 of 64 bytes",
+      ],
+    ];
+    for (const [sources, sentence] of refusals) {
+      expect(run(sources)).toEqual({
+        code: 1,
+        out: [],
+        err: [`providers:lock: ${sentence}`, "providers:lock wrote nothing"],
+      });
+      expect(fs.existsSync(lock)).toBe(false);
     }
   });
 
@@ -1075,6 +1178,42 @@ function mainInProcess(directory: string): { code: number; err: string[] } {
   platforms. Each spy hands every call it does not plant to the function captured before the spy, never to the
   namespace, which would reach the spy itself.
 */
+describe("a module file is read a second time only where a top-level await can change its tree (#3536)", () => {
+  /** The count of readings `parsedModule` keeps of `text`, and whether two kept readings differ. */
+  function readings(text: string): { count: number; differ: boolean } {
+    const parsed = parsedModule(Buffer.from(text));
+    if (parsed === null) throw new Error(`${text} does not parse`);
+    const [first, second] = parsed.programs.map((program) => JSON.stringify(program));
+    return { count: parsed.programs.length, differ: second !== undefined && first !== second };
+  }
+
+  test.each([
+    "import a from 'a'; async function f() { await a(); }",
+    "const f = async () => await g();",
+    "function f() { return await; }",
+    "var await = 1;",
+    "class A { x = await; }",
+    "aw\\u0061it (x);",
+    "({ await: 1 }); x.await(1);",
+  ])("%p has no await outside a function, so one reading serves for both", (text) => {
+    expect(readings(text)).toEqual({ count: 1, differ: false });
+  });
+
+  test.each(["await (load);", "if (a) await (b);", "label: { await (x) }"])(
+    "%p reads as an await and as a call of a function named await, so both readings are kept",
+    (text) => {
+      expect(readings(text)).toEqual({ count: 2, differ: true });
+    },
+  );
+
+  test.each(["await load();", "for await (const a of b) {}", "var await = 1; await;"])(
+    "%p parses one way only, and that one reading is kept",
+    (text) => {
+      expect(readings(text)).toEqual({ count: 1, differ: false });
+    },
+  );
+});
+
 describe("an unwritable providers directory", () => {
   describeIf(NO_UNWRITABLE_DIRECTORY, "a directory of mode 0o555", () => {
     test("an unwritable providers directory is named by one sentence, writing nothing, exit 1", async () => {

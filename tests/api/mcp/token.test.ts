@@ -7,19 +7,27 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spy
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SignJWT } from "jose";
+import { decodeJwt, SignJWT } from "jose";
 import type { SeedEntry } from "../../helpers/mcp-fixtures";
+import type { UserPayload } from "@/lib/auth";
+import { unknownSettingSentence } from "@/lib/settings/unknown";
+import { NOTHING_FOR_MCP, settingsChecks, useStoredSettings } from "../../helpers/stored-settings";
 
 let cookieStore: Record<string, { value: string } | undefined> = {};
 let requestHeaders = new Headers();
 mock.module("next/headers", () => ({
-  cookies: async () => ({ get: (name: string) => cookieStore[name] }),
+  cookies: async () => ({
+    get: (name: string) => cookieStore[name],
+    set: (name: string, value: string) => {
+      cookieStore[name] = { value };
+    },
+  }),
   headers: async () => requestHeaders,
 }));
 
 const { GET, POST } = await import("@/app/api/mcp/token/route");
 const mcpRoute = await import("@/app/api/mcp/route");
-const { getSession, signJWT, verifyJWT } = await import("@/lib/auth");
+const { getSession, renewSession, signJWT, verifyJWT } = await import("@/lib/auth");
 const { getJwtSecret } = await import("@/lib/config/auth-env");
 const { clearRateLimitState } = await import("@/lib/api/rate-limit");
 const { logger } = await import("@/lib/logger");
@@ -27,13 +35,16 @@ const { verifyMcpToken } = await import("@/lib/mcp/token");
 const { resetCache } = await import("@/lib/seed");
 const fixtures = await import("../../helpers/mcp-fixtures");
 const harness = await import("../../helpers/mcp-harness");
-const { useMcpChannel } = await import("../../helpers/mcp-token");
+const { useMcpChannel, useStoredMcpChannel } = await import("../../helpers/mcp-token");
 const bearerProvider = await import("../../helpers/oidc-bearer-provider");
 const { resetBearerKeys } = await import("@/lib/oidc-bearer");
 const { forgetServerCatalog } = await import("@/lib/db/server-catalog");
 const { createHostCore } = await import("@/lib/provider-host/core/host-core");
 const { forgetHostCore, installHostCore } = await import("@/lib/provider-host/instance");
 const { plantMcpSqlSeeds } = await import("../../helpers/mcp-planted-sql-seed");
+const { closeStorageProvider, getStorageProvider } = await import("@/lib/storage/factory");
+const { forgetStorageLocation } = await import("@/lib/data-dir");
+const { resetStorageEncryptionKey } = await import("@/lib/storage/encryption");
 const { removeScratch, scratchDirectory } = await import("../../helpers/provider-artifacts");
 
 const dir = mkdtempSync(join(tmpdir(), "libredb-mcp-token-route-"));
@@ -41,24 +52,21 @@ const NOT_ISSUED = "MCP tokens cannot be issued on this server";
 const AUDIT_FAILED = "The token was not issued because its audit record could not be written.";
 const SEED_UNREADABLE =
   "The seed connection file could not be read, so the connections an MCP token reaches are unknown; the server log names the cause";
+const OWN_UNREADABLE =
+  "The connections you keep in Studio's storage could not be read, so the connections an MCP token reaches are unknown; the server log names the cause";
 let restoreChannel: () => void = () => {};
 
-async function signIn(username: string, role: "admin" | "user", claimRoles?: string[]): Promise<void> {
+/** The cookie of a session signed in `secondsAgo` and issued then, with the claims login() writes. */
+async function signIn(
+  username: string,
+  role: "admin" | "user",
+  claims: Partial<UserPayload> = {},
+  secondsAgo = 0,
+): Promise<void> {
+  const signedInAt = Math.floor(Date.now() / 1000) - secondsAgo;
   cookieStore = {
-    "auth-token": {
-      value: await signJWT({ username, role, ...(claimRoles ? { claimRoles } : {}) }),
-    },
+    "auth-token": { value: await signJWT({ username, role, signedInAt, ...claims }, 86_400, signedInAt) },
   };
-}
-
-async function signInSecondsAgo(seconds: number): Promise<void> {
-  const issuedAt = Math.floor(Date.now() / 1000) - seconds;
-  const token = await new SignJWT({ username: "bob", role: "admin" })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuedAt(issuedAt)
-    .setExpirationTime(issuedAt + 86_400)
-    .sign(getJwtSecret());
-  cookieStore = { "auth-token": { value: token } };
 }
 
 const RECENT_SIGN_IN_REQUIRED =
@@ -131,6 +139,21 @@ describe("GET /api/mcp/token", () => {
     });
   });
 
+  test("has the stored settings checked after the session, before it reads the channel", async () => {
+    const remove = useStoredSettings(NOTHING_FOR_MCP, () => {
+      process.env.LIBREDB_MCP_ENABLED = "false";
+    });
+    try {
+      expect((await GET()).status).toBe(401);
+      expect(settingsChecks()).toBe(0);
+      await signIn("bob", "user");
+      expect((await (await GET()).json()).state).not.toBe("ready");
+      expect(settingsChecks()).toBe(1);
+    } finally {
+      remove();
+    }
+  });
+
   test("counts the admin-only connection for an admin", async () => {
     await signIn("alice", "admin");
     expect((await (await GET()).json()).visibleConnections).toBe(2);
@@ -140,6 +163,105 @@ describe("GET /api/mcp/token", () => {
     fixtures.writeSeedFile(dir, [seed("admins", { roles: ["admin"] }), seed("silent", { mcp: null })]);
     await signIn("bob", "user");
     expect((await (await GET()).json()).visibleConnections).toBe(0);
+  });
+
+  describe("with Agent, Plan and MCP on the caller's own stored connections (#3632)", () => {
+    const KEYS = [
+      "LIBREDB_AI_ON_USER_CONNECTIONS",
+      "NEXT_PUBLIC_AUTH_PROVIDER",
+      "STORAGE_PROVIDER",
+      "STORAGE_SQLITE_PATH",
+    ];
+    const saved = new Map<string, string | undefined>();
+    let storeDir = "";
+
+    beforeEach(() => {
+      for (const key of KEYS) saved.set(key, process.env[key]);
+      storeDir = mkdtempSync(join(tmpdir(), "libredb-mcp-token-own-"));
+      process.env.LIBREDB_AI_ON_USER_CONNECTIONS = "true";
+      process.env.NEXT_PUBLIC_AUTH_PROVIDER = "local";
+      process.env.STORAGE_PROVIDER = "sqlite";
+      process.env.STORAGE_SQLITE_PATH = join(storeDir, "store.db");
+      forgetStorageLocation();
+      resetStorageEncryptionKey();
+    });
+
+    afterEach(async () => {
+      await closeStorageProvider();
+      for (const key of KEYS) {
+        const value = saved.get(key);
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      forgetStorageLocation();
+      resetStorageEncryptionKey();
+      rmSync(storeDir, { recursive: true, force: true });
+    });
+
+    /** Bob's stored account, which a local session is read against, and his connections: one ticked, one not. */
+    async function storeBobs(): Promise<void> {
+      const store = (await getStorageProvider())!;
+      const now = new Date().toISOString();
+      await store.insertAccount({
+        email: "bob",
+        passwordHash: "not-a-hash",
+        role: "user",
+        totpSecret: null,
+        totpPending: null,
+        disabled: false,
+        sessionVersion: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const record = (id: string, mcp?: true) => ({
+        id,
+        name: id,
+        type: sql,
+        host: "bob-db",
+        createdAt: new Date(),
+        mcp,
+      });
+      await store.setCollection("bob", "connections", [record("c1", true), record("c2")]);
+    }
+
+    test("the count includes the caller's own ticked connections", async () => {
+      await storeBobs();
+      await signIn("bob", "user", { sessionVersion: 1 });
+
+      expect((await (await GET()).json()).visibleConnections).toBe(2);
+    });
+
+    test("the count reads the session's identity provider subject, which owns no local account's row", async () => {
+      await storeBobs();
+      await signIn("bob", "user", {
+        sessionVersion: 1,
+        idpSubject: "sub-bob",
+        idpIssuer: "https://issuer.example.test",
+      });
+
+      expect((await (await GET()).json()).visibleConnections).toBe(1);
+    });
+
+    test("a store that cannot be read is named as the read that failed, never the seed file", async () => {
+      await storeBobs();
+      await signIn("bob", "user", { sessionVersion: 1 });
+      const store = (await getStorageProvider())!;
+      const read = spyOn(store, "readConnections").mockRejectedValue(new Error("the disk at /var/data is gone"));
+      const errorLog = spyOn(logger, "error").mockImplementation(() => {});
+      try {
+        const body = await (await GET()).json();
+        expect(body.visibleConnections).toBeNull();
+        expect(body.problems).toContain(OWN_UNREADABLE);
+        expect(body.problems).not.toContain(SEED_UNREADABLE);
+        expect(JSON.stringify(body)).not.toContain("/var/data");
+        expect(errorLog.mock.calls.map(([message]) => message)).toContain(
+          "Could not read the caller's own stored connections for MCP",
+        );
+      } finally {
+        read.mockRestore();
+        errorLog.mockRestore();
+      }
+    });
   });
 
   test("names everything enabling it needs when it is off", async () => {
@@ -170,6 +292,8 @@ describe("GET /api/mcp/token", () => {
       const body = await (await GET()).json();
       expect(body.visibleConnections).toBeNull();
       expect(body.problems).toContain(SEED_UNREADABLE);
+      expect(body.problems).not.toContain(OWN_UNREADABLE);
+      expect(errorLog.mock.calls.map(([message]) => message)).toEqual(["Could not load managed connections for MCP"]);
     } finally {
       errorLog.mockRestore();
     }
@@ -220,6 +344,66 @@ describe("a token signed with JWT_SECRET that is not a session", () => {
   });
 });
 
+const MCP_NAMES = [
+  "LIBREDB_MCP_ENABLED",
+  "LIBREDB_MCP_URL",
+  "LIBREDB_MCP_TOKEN_LABEL",
+  "LIBREDB_MCP_TOKEN_TTL_DAYS",
+] as const;
+
+describe("with the MCP settings in the store", () => {
+  test("GET answers a ready channel, and POST a token for the stored address", async () => {
+    restoreChannel();
+    restoreChannel = useStoredMcpChannel({ LIBREDB_MCP_TOKEN_TTL_DAYS: "7" });
+    await signIn("bob", "user");
+    const status = await GET();
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({
+      state: "ready",
+      problems: [],
+      url: harness.MCP_TEST_URL,
+      tokenTtlDays: 7,
+    });
+    const mint = await POST(mintRequest());
+    expect(mint.status).toBe(200);
+    const { token, url } = (await mint.json()) as { token: string; url: string };
+    expect(url).toBe(harness.MCP_TEST_URL);
+    expect(await verifyMcpToken(token)).toMatchObject({ sub: "bob", role: "user", aud: harness.MCP_TEST_URL });
+  });
+
+  test("GET says of a setting that could not be read that nobody has to fix it", async () => {
+    restoreChannel();
+    restoreChannel = useStoredMcpChannel("unread", {});
+    await signIn("bob", "user");
+    expect(await (await GET()).json()).toMatchObject({ state: "misconfigured", isUnread: true });
+    restoreChannel();
+    restoreChannel = useStoredMcpChannel("refused", {});
+    expect(await (await GET()).json()).not.toHaveProperty("isUnread");
+  });
+
+  // The lifetime is asked only here: the address, the label and the switch are in the environment of the second case.
+  test.each([
+    ["everything in a record that is not in force", { url: null, label: null, enabled: null }, [...MCP_NAMES]],
+    ["only the lifetime in a record that is not in force", {}, ["LIBREDB_MCP_TOKEN_TTL_DAYS" as const]],
+  ])("with %s, GET names each setting and POST answers 409 and signs nothing", async (_name, environment, names) => {
+    restoreChannel();
+    restoreChannel = useStoredMcpChannel("refused", environment);
+    await signIn("alice", "admin");
+    const status = (await (await GET()).json()) as { state: string; problems: string[] };
+    expect(status.state).not.toBe("ready");
+    expect(status.problems).toEqual([unknownSettingSentence(names, "refused")]);
+    const signs = spyOn(SignJWT.prototype, "sign");
+    try {
+      const mint = await POST(mintRequest());
+      expect(mint.status).toBe(409);
+      expect(await mint.json()).toEqual({ error: NOT_ISSUED, problems: status.problems });
+      expect(signs).not.toHaveBeenCalled();
+    } finally {
+      signs.mockRestore();
+    }
+  });
+});
+
 describe("a URL that carries credentials", () => {
   test("is named by its rule in both answers, and no part of it is repeated", async () => {
     restoreChannel();
@@ -237,7 +421,7 @@ describe("a URL that carries credentials", () => {
   });
 });
 
-describe("POST /api/mcp/token", () => {
+describe("control 1.11: POST /api/mcp/token", () => {
   test("answers guardRoute's 401 without a session", async () => {
     const response = await POST(mintRequest());
     expect(response.status).toBe(401);
@@ -268,8 +452,8 @@ describe("POST /api/mcp/token", () => {
     expect((await POST(mintRequest({ authorization: `Bearer ${token}` }))).status).toBe(401);
   });
 
-  // An access token is refreshed every few minutes, so its iat always looks like a fresh sign-in, and the native client
-  // that holds it never signed in to Studio at all (src/lib/oidc-bearer.ts).
+  // The native client that holds an access token never signed in to Studio, however new the token is
+  // (src/lib/oidc-bearer.ts).
   test("a bearer access token cannot mint, and nothing is signed", async () => {
     const fetchSpy = bearerProvider.stubIdentityProvider();
     bearerProvider.useBearerEnv();
@@ -319,8 +503,10 @@ describe("POST /api/mcp/token", () => {
         seed("billing", { roles: ["team-billing"], mcp: true }),
         seed("analytics", { roles: ["team-analytics"], mcp: true }),
       ]);
-      await signIn("carol", "user", ["team-billing"]);
+      const identity = { idpSubject: "subject-carol", idpIssuer: "https://sso.example.com" };
+      await signIn("carol", "user", { claimRoles: ["team-billing"], ...identity });
       const { token } = (await (await POST(mintRequest())).json()) as { token: string };
+      expect(decodeJwt(token)).toMatchObject({ sub: "carol", ...identity });
       const session = await harness.connectClient(harness.routeServe(mcpRoute), { token });
       try {
         const result = await session.client.callTool({ name: "list_connections", arguments: {} });
@@ -369,8 +555,8 @@ describe("POST /api/mcp/token", () => {
     },
   );
 
-  test("refuses a session signed more than ten minutes ago and signs nothing, so a rotated label is not re-minted on an old session", async () => {
-    await signInSecondsAgo(601);
+  test("refuses a session signed in more than ten minutes ago and signs nothing, so a rotated label is not re-minted on an old session", async () => {
+    await signIn("bob", "admin", {}, 601);
     const signs = spyOn(SignJWT.prototype, "sign");
     const sink = spyOn(console, "log").mockImplementation(() => {});
     try {
@@ -387,22 +573,25 @@ describe("POST /api/mcp/token", () => {
     }
   });
 
-  test("mints on a session signed nine minutes ago", async () => {
-    await signInSecondsAgo(540);
+  test("mints on a session signed in nine minutes ago", async () => {
+    await signIn("bob", "admin", {}, 540);
     const response = await POST(mintRequest());
     expect(response.status).toBe(200);
     expect(await verifyMcpToken(((await response.json()) as { token: string }).token)).toMatchObject({ sub: "bob" });
   });
 
-  test("refuses a session that carries no issue time", async () => {
-    cookieStore = {
-      "auth-token": {
-        value: await new SignJWT({ username: "bob", role: "admin" })
-          .setProtectedHeader({ alg: "HS256" })
-          .setExpirationTime("1h")
-          .sign(getJwtSecret()),
-      },
-    };
+  test("refuses a session issued again two hours after its sign-in, which is no sign-in", async () => {
+    await signIn("bob", "admin", {}, 7200);
+    const session = await getSession();
+    if (session === null) throw new Error("the session does not verify");
+    await renewSession(session, "admin", 1);
+    const response = await POST(mintRequest());
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: RECENT_SIGN_IN_REQUIRED });
+  });
+
+  test("refuses a session that does not say when it was signed in", async () => {
+    await signIn("bob", "admin", { signedInAt: undefined });
     const response = await POST(mintRequest());
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ error: RECENT_SIGN_IN_REQUIRED });

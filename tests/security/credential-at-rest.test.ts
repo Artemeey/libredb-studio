@@ -99,19 +99,12 @@ class CaptureProvider implements SealableStorageProvider {
   ): Promise<void> {
     this.rows.set(collection, data);
   }
-  async mergeData(_userId: string, data: Partial<StorageData>): Promise<void> {
-    for (const [key, value] of Object.entries(data)) this.rows.set(key, value);
-  }
   async mergeOverStoredConnections(
-    userId: string,
-    data: Omit<Partial<StorageData>, "connections">,
+    _userId: string,
     connections: (stored: string | null) => DatabaseConnection[],
   ): Promise<void> {
     const stored = this.rows.get("connections");
-    await this.mergeData(userId, {
-      ...data,
-      connections: connections(stored === undefined ? null : JSON.stringify(stored)),
-    });
+    this.rows.set("connections", connections(stored === undefined ? null : JSON.stringify(stored)));
   }
 
   async listAccounts() {
@@ -149,6 +142,89 @@ class CaptureProvider implements SealableStorageProvider {
   }
   async rewriteStoredCredentials(): Promise<never> {
     throw new Error("CaptureProvider does not model the re-seal; tests/unit/lib/storage/reseal.test.ts does");
+  }
+  // The provider set tables hold no credential; tests/unit/lib/storage/providers/sqlite-provider-set.test.ts covers them.
+  private noProviderSet(method: string): never {
+    throw new Error(`CaptureProvider does not model the provider set (${method})`);
+  }
+  readDesiredProviderSet(): never {
+    return this.noProviderSet("readDesiredProviderSet");
+  }
+  listProviderSetVersions(): never {
+    return this.noProviderSet("listProviderSetVersions");
+  }
+  readProviderSetVersion(): never {
+    return this.noProviderSet("readProviderSetVersion");
+  }
+  writeProviderPlan(): never {
+    return this.noProviderSet("writeProviderPlan");
+  }
+  readProviderPlan(): never {
+    return this.noProviderSet("readProviderPlan");
+  }
+  applyProviderPlan(): never {
+    return this.noProviderSet("applyProviderPlan");
+  }
+  reportReplica(): never {
+    return this.noProviderSet("reportReplica");
+  }
+  listReplicas(): never {
+    return this.noProviderSet("listReplicas");
+  }
+  pruneReplicas(): never {
+    return this.noProviderSet("pruneReplicas");
+  }
+  listConnectionEngines(): never {
+    return this.noProviderSet("listConnectionEngines");
+  }
+  // The settings reach the store signed and sealed by their caller; tests/unit/lib/storage/providers/sqlite-settings.test.ts
+  // covers them.
+  private noSettings(method: string): never {
+    throw new Error(`CaptureProvider does not model the settings (${method})`);
+  }
+  readNewestSettings(): never {
+    return this.noSettings("readNewestSettings");
+  }
+  listSettingsVersions(): never {
+    return this.noSettings("listSettingsVersions");
+  }
+  readSettingsVersion(): never {
+    return this.noSettings("readSettingsVersion");
+  }
+  saveSettings(): never {
+    return this.noSettings("saveSettings");
+  }
+  storeRoleIsSuperuser(): never {
+    return this.noSettings("storeRoleIsSuperuser");
+  }
+  // The owner claims hold no credential; tests/unit/lib/storage/providers/sqlite-owner-claims.test.ts covers them, and
+  // the credentials a move seals again.
+  private noOwnerClaims(method: string): never {
+    throw new Error(`CaptureProvider does not model the owner claims (${method})`);
+  }
+  listOwnerKeys(): never {
+    return this.noOwnerClaims("listOwnerKeys");
+  }
+  hasOwnerRows(): never {
+    return this.noOwnerClaims("hasOwnerRows");
+  }
+  recordOwnerClaims(): never {
+    return this.noOwnerClaims("recordOwnerClaims");
+  }
+  listOwnerClaims(): never {
+    return this.noOwnerClaims("listOwnerClaims");
+  }
+  readOwnerClaims(): never {
+    return this.noOwnerClaims("readOwnerClaims");
+  }
+  refuseOwnerClaim(): never {
+    return this.noOwnerClaims("refuseOwnerClaim");
+  }
+  deleteOwnerRows(): never {
+    return this.noOwnerClaims("deleteOwnerRows");
+  }
+  moveResealedOwnerRows(): never {
+    return this.noOwnerClaims("moveResealedOwnerRows");
   }
 
   /** Everything this store holds, as the bytes a dump would contain. */
@@ -192,22 +268,10 @@ async function initialized(inner: CaptureProvider) {
   return provider;
 }
 
-describe("no plaintext credential reaches the server store", () => {
+describe("control 3.1: no plaintext credential reaches the server store", () => {
   test("through a single-collection write, the path the sync hook uses on every change", async () => {
     const inner = new CaptureProvider();
     await (await initialized(inner)).setCollection("u@example.org", "connections", [connectionWithEverySecret()]);
-
-    for (const canary of CANARIES) {
-      expect({ canary, inTheStore: inner.persisted().includes(canary) }).toEqual({ canary, inTheStore: false });
-    }
-  });
-
-  test("through the migration write, the path that carries a whole localStorage dump at once", async () => {
-    const inner = new CaptureProvider();
-    await (await initialized(inner)).mergeData("u@example.org", {
-      connections: [connectionWithEverySecret()],
-      history: [],
-    });
 
     for (const canary of CANARIES) {
       expect({ canary, inTheStore: inner.persisted().includes(canary) }).toEqual({ canary, inTheStore: false });
@@ -258,7 +322,7 @@ describe("no plaintext credential reaches the server store", () => {
   });
 });
 
-describe("a key the store cannot be opened with", () => {
+describe("control 3.1: a key the store cannot be opened with", () => {
   test("returns the connection without its secrets instead of failing the whole read", async () => {
     const inner = new CaptureProvider();
     await (await initialized(inner)).setCollection("u@example.org", "connections", [connectionWithEverySecret()]);
@@ -285,7 +349,7 @@ describe("a key the store cannot be opened with", () => {
  * SQLite store resolve their directory through the SAME function - getDataDir() - reading the SAME
  * STORAGE_SQLITE_PATH. The Helm chart then mounts that one directory as a single /app/data volume
  * (charts/libredb-studio/templates/deployment.yaml). A snapshot of it therefore contains the
- * ciphertext and the key that opens it side by side; docs/SECURITY.md and docs/STORAGE.md scope
+ * ciphertext and the key that opens it side by side; docs/SECURITY_CONTROLS.md and docs/STORAGE.md scope
  * their "protects a backup or volume snapshot" claim to exclude this case for exactly that reason.
  *
  * This test pins the fact the caveat depends on, not the prose. If a future change gives the
@@ -314,8 +378,8 @@ describe("the SQLite default-key backup boundary the docs carve out", () => {
  * served by its package as boot admits it. Elasticsearch's API key pair is a credential, so neither half reaches the
  * store, and every connection reads back as written.
  */
-describe("no plaintext API key reaches the server store, for the engines that state a field alone", () => {
-  test("neither half of Elasticsearch's API key pair is in the bytes handed to the store, through either write, and each of the nine engines' connections reads back as written", async () => {
+describe("control 3.1: no plaintext API key reaches the server store, for the engines that state a field alone", () => {
+  test("neither half of Elasticsearch's API key pair is in the bytes handed to the store, and each of the nine engines' connections reads back as written", async () => {
     installServerCatalog(servingSingleEnginePackages());
     try {
       const connections = SINGLE_ENGINE_TYPES.map((type) => singleEngineConnection(type));
@@ -325,17 +389,12 @@ describe("no plaintext API key reaches the server store, for the engines that st
       >;
       const halves = [keys.apiKeyId, keys.apiKeySecret] as string[];
       const passwords = connections.map((connection) => connection.password as string);
-      for (const write of ["setCollection", "mergeData"] as const) {
-        const inner = new CaptureProvider();
-        const provider = withCredentialEncryption(inner);
-        await provider.initialize();
-        if (write === "setCollection") await provider.setCollection("u@example.org", "connections", connections);
-        else await provider.mergeData("u@example.org", { connections, history: [] });
-        for (const value of [...halves, ...passwords]) {
-          expect({ write, inTheStore: inner.persisted().includes(value) }).toEqual({ write, inTheStore: false });
-        }
-        expect(await provider.getCollection("u@example.org", "connections")).toEqual(connections);
-      }
+      const inner = new CaptureProvider();
+      const provider = withCredentialEncryption(inner);
+      await provider.initialize();
+      await provider.setCollection("u@example.org", "connections", connections);
+      for (const value of [...halves, ...passwords]) expect(inner.persisted().includes(value)).toBe(false);
+      expect(await provider.getCollection("u@example.org", "connections")).toEqual(connections);
     } finally {
       forgetServerCatalog();
     }
@@ -348,21 +407,13 @@ describe("no plaintext API key reaches the server store, for the engines that st
     const keyed = { ...(singleEngineConnection("elasticsearch") as unknown as Record<string, string>) };
     delete keyed.password;
     const halves = [keyed.apiKeyId, keyed.apiKeySecret] as string[];
-    for (const write of ["setCollection", "mergeData"] as const) {
-      const inner = new CaptureProvider();
-      const provider = withCredentialEncryption(inner);
-      await provider.initialize();
-      const connections = [keyed as unknown as DatabaseConnection];
-      const writing =
-        write === "setCollection"
-          ? provider.setCollection("u@example.org", "connections", connections)
-          : provider.mergeData("u@example.org", { connections, history: [] });
-      await expect(writing).rejects.toThrow(
-        "connections[0] cannot be stored: its engine elasticsearch is not served here, so which of its fields are secret cannot be known, and apiKeyId, apiKeySecret hold text that is neither sealed nor the value the store holds there.",
-      );
-      for (const value of halves) {
-        expect({ write, inTheStore: inner.persisted().includes(value) }).toEqual({ write, inTheStore: false });
-      }
-    }
+    const inner = new CaptureProvider();
+    const provider = withCredentialEncryption(inner);
+    await provider.initialize();
+    const writing = provider.setCollection("u@example.org", "connections", [keyed as unknown as DatabaseConnection]);
+    await expect(writing).rejects.toThrow(
+      "connections[0] cannot be stored: its engine elasticsearch is not served here, so which of its fields are secret cannot be known, and apiKeyId, apiKeySecret hold text that is neither sealed nor the value the store holds there.",
+    );
+    for (const value of halves) expect(inner.persisted().includes(value)).toBe(false);
   });
 });

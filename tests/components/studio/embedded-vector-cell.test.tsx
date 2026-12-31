@@ -20,7 +20,7 @@ setupFramerMotionMock();
  * `contextmenu` event the grid listens for).
  */
 mock.module("@monaco-editor/react", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   return {
     default: () => React.createElement("div", { "data-testid": "monaco" }),
@@ -30,13 +30,13 @@ mock.module("@monaco-editor/react", () => {
 });
 
 mock.module("@/components/QueryEditor", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   return { QueryEditor: () => React.createElement("div", { "data-testid": "query-editor" }) };
 });
 
 mock.module("@/components/ui/resizable", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   return {
     ResizablePanelGroup: ({ children }: Record<string, unknown>) => React.createElement("div", null, children),
@@ -56,7 +56,7 @@ mock.module("@tanstack/react-virtual", () => ({
 }));
 
 mock.module("@/components/ui/context-menu", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   const MenuContext = React.createContext(null);
   return {
@@ -168,10 +168,14 @@ async function runTheTable(): Promise<HTMLElement> {
 }
 
 async function copyCell(grid: HTMLElement, text: string): Promise<void> {
-  const cell = await within(grid).findByText(text);
-  fireEvent.contextMenu(cell);
+  await within(grid).findByText(text);
+  // The grid draws a cell's content again whenever it rebuilds its columns, since the cell renderer is a function of
+  // them, and that can happen after the value first shows. So the cell is read again here, with no await before the
+  // event, because an event on the element that was replaced reaches no handler. The row's menu is not redrawn.
+  const cell = within(grid).getByText(text);
   const menu = cell.closest<HTMLElement>('[data-testid="result-context-menu"]');
   if (menu === null) throw new Error(`no copy menu around ${text.slice(0, 40)}`);
+  fireEvent.contextMenu(cell);
   fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy Cell" }));
 }
 

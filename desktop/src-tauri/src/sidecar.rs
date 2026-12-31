@@ -6,7 +6,7 @@
 //! `providers` directory it points at.
 
 use std::collections::VecDeque;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -34,6 +34,9 @@ pub const BUNDLED_PROVIDERS_VARIABLE: &str = "LIBREDB_BUNDLED_PROVIDERS_DIR";
 /// tests/unit/packaging-bundled-providers-dir.test.ts.
 pub const BUNDLED_PROVIDERS_REFUSAL: &str = "libredb-studio: LIBREDB_BUNDLED_PROVIDERS_DIR is set in the environment this launcher runs in, and only Studio sets it: this launcher sets it to the providers directory of its payload, so unset it (docs/DISTRIBUTION.md#bundled-providers-directory).";
 
+/// The variable that names the directory of the agent's run history.
+const RUN_HISTORY_VARIABLE: &str = "WORKFLOW_LOCAL_DATA_DIR";
+
 /// Lines of sidecar output kept for the failure dialog.
 const LOG_TAIL_LINES: usize = 200;
 
@@ -44,7 +47,8 @@ const LOG_TAIL_LINES: usize = 200;
 /// reads the password the server persisted in `auth-bootstrap.json`, which only
 /// happens when the server generates it itself (`src/lib/auth-bootstrap.ts`).
 /// The storage vars are cleared so a developer's `.envrc` cannot silently point
-/// the desktop app at a Postgres storage backend.
+/// the desktop app at a Postgres storage backend. `NODE_OPTIONS` is not listed:
+/// [`sidecar_env`] sets it, which replaces an inherited value.
 pub const CLEARED_VARS: &[&str] = &[
     "ADMIN_PASSWORD",
     "ADMIN_EMAIL",
@@ -53,7 +57,6 @@ pub const CLEARED_VARS: &[&str] = &[
     "USER_PASSWORD",
     "USER_EMAIL",
     "STORAGE_POSTGRES_URL",
-    "NODE_OPTIONS",
 ];
 
 /// The environment the sidecar is started with.
@@ -76,6 +79,9 @@ pub fn sidecar_env(
         ("HOSTNAME".to_string(), "127.0.0.1".to_string()),
         ("PORT".to_string(), port.to_string()),
         ("STORAGE_PROVIDER".to_string(), "sqlite".to_string()),
+        // The one user of the app owns the files a statement would reach; the server's own default
+        // keeps an administrator to the connection's own database.
+        ("LIBREDB_ADMIN_FILE_ACCESS".to_string(), "full".to_string()),
         ("STORAGE_SQLITE_PATH".to_string(), storage_db.display().to_string()),
         // The server binds to loopback only, so kubectl proxy (plain HTTP to this machine) may be reached.
         ("KUBERNETES_ALLOW_LOOPBACK_PLAINTEXT".to_string(), "true".to_string()),
@@ -88,7 +94,22 @@ pub fn sidecar_env(
         // The sidecar runs on the bundled Node.js, so Studio's shutdown handler
         // ends it (docs/DISTRIBUTION.md, "Stopping the server").
         ("NEXT_MANUAL_SIG_HANDLE".to_string(), "true".to_string()),
+        // V8's young generation capped at 8 MB semi-spaces: V8 otherwise grows
+        // it to 64 MB or more at start-up and after bursts of requests and
+        // keeps it resident (#3532). The value replaces any NODE_OPTIONS the
+        // shell inherited, so a developer's own options never reach the sidecar.
+        ("NODE_OPTIONS".to_string(), "--max-semi-space-size=8".to_string()),
     ]
+}
+
+/// Where the server keeps the agent's run history: beside the storage database, unless the shell
+/// inherited a directory of the user's own. The server's own default lies in the payload, which an
+/// AppImage and an installed package keep read-only, and the agent would stay off.
+fn run_history_dir(inherited: Option<&OsStr>, storage_db: &Path) -> OsString {
+    match inherited {
+        Some(directory) if !directory.is_empty() => directory.to_owned(),
+        _ => storage_db.with_file_name("workflow-data").into_os_string(),
+    }
 }
 
 /// Build the sidecar command without running it (kept separate so tests can
@@ -105,6 +126,10 @@ pub fn build_command(layout: &Layout, port: u16, storage_db: &Path) -> Command {
         command.env_remove(name);
     }
     command.envs(sidecar_env(port, storage_db, &layout.payload_dir.join(BUNDLED_PROVIDERS)));
+    command.env(
+        RUN_HISTORY_VARIABLE,
+        run_history_dir(std::env::var_os(RUN_HISTORY_VARIABLE).as_deref(), storage_db),
+    );
     // A SIGKILLed (or SIGTERMed) shell never runs its exit handler, so the
     // kernel-level parent-death signal is the only thing that stops the server
     // from outliving the window and holding the storage database open.
@@ -292,6 +317,7 @@ mod tests {
         assert_eq!(lookup("PORT"), Some("41234"));
         assert_eq!(lookup("HOSTNAME"), Some("127.0.0.1"));
         assert_eq!(lookup("STORAGE_PROVIDER"), Some("sqlite"));
+        assert_eq!(lookup("LIBREDB_ADMIN_FILE_ACCESS"), Some("full"));
         assert_eq!(lookup("STORAGE_SQLITE_PATH"), Some("/data/libredb-storage.db"));
         assert_eq!(lookup("NODE_ENV"), Some("production"));
         assert_eq!(lookup("KUBERNETES_ALLOW_LOOPBACK_PLAINTEXT"), Some("true"));
@@ -310,6 +336,37 @@ mod tests {
                 .map(|(_, value)| value.as_str())
         };
         assert_eq!(lookup("NEXT_MANUAL_SIG_HANDLE"), Some("true"));
+    }
+
+    #[test]
+    fn command_caps_the_young_generation_and_drops_inherited_node_options() {
+        let command = build_command(&layout(), 3210, Path::new("/data/libredb-storage.db"));
+        let node_options: Vec<_> = command
+            .get_envs()
+            .filter(|(name, _)| *name == OsStr::new("NODE_OPTIONS"))
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(node_options, vec![Some(OsStr::new("--max-semi-space-size=8"))]);
+    }
+
+    #[test]
+    fn the_run_history_lies_beside_the_storage_unless_the_shell_names_a_directory() {
+        let storage_db = Path::new("/data/libredb-storage.db");
+        for unset in [None, Some(OsStr::new(""))] {
+            assert_eq!(run_history_dir(unset, storage_db), OsStr::new("/data/workflow-data"));
+        }
+        let own = OsStr::new("/srv/agent-runs");
+        assert_eq!(run_history_dir(Some(own), storage_db), own);
+    }
+
+    #[test]
+    fn command_names_the_run_history_directory() {
+        let command = build_command(&layout(), 3210, Path::new("/data/libredb-storage.db"));
+        let run_history = command
+            .get_envs()
+            .find(|(name, _)| *name == OsStr::new(RUN_HISTORY_VARIABLE))
+            .and_then(|(_, value)| value);
+        assert!(run_history.is_some_and(|directory| !directory.is_empty()));
     }
 
     #[test]

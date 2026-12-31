@@ -1,6 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { generateText, streamText, stepCountIs, tool, LoadAPIKeyError } from "ai";
 import { z } from "zod";
+import { randomUUID } from "node:crypto";
 import {
   type AgentModel,
   agentProviderOptions,
@@ -8,20 +9,32 @@ import {
   createAgentModel,
   mapAgentModelError,
   refusedEffortError,
+  untakenEffortError,
 } from "@/lib/agent/model-adapter";
 import type { AgentFetch } from "@/lib/agent/provider-registry";
 import * as providerRegistry from "@/lib/agent/provider-registry";
-import { classifyAgentWorkflow } from "@/lib/agent/workflow-classifier";
-import { logger } from "@/lib/logger";
 import {
   type LLMConfig,
   type LLMModelEffort,
+  isRetryableError,
   LLMAuthError,
   LLMConfigError,
+  LLMContextLengthError,
   LLMError,
   LLMRateLimitError,
   LLMStreamError,
 } from "@/lib/llm/types";
+import {
+  OPENAI_RESPONSE_FAILED_FRAME,
+  OTHER_REFUSALS,
+  OVERFLOW_ANSWERS,
+  type OverflowAnswer,
+} from "../fixtures/llm/context-overflow";
+import {
+  GOOGLE_COMPATIBLE_KEY_REFUSED,
+  GOOGLE_KEY_REFUSED,
+  GOOGLE_KEY_REFUSED_STATUS,
+} from "../fixtures/llm/refused-key";
 
 /**
  * T4's bar in one sentence: the agent's model instances are built from the
@@ -45,7 +58,14 @@ import {
 // ─── environment isolation ──────────────────────────────────────────────────
 
 /** The existing settings surface — the only variables the adapter may honour. */
-const LLM_ENV_KEYS = ["LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL", "LLM_API_URL", "LLM_MODEL_EFFORT"] as const;
+const LLM_ENV_KEYS = [
+  "LLM_PROVIDER",
+  "LLM_API_KEY",
+  "LLM_MODEL",
+  "LLM_API_URL",
+  "LLM_MODEL_EFFORT",
+  "LLM_CONTEXT_WINDOW",
+] as const;
 
 /** Vendor fallbacks the ratified packages read when a setting is left undefined. */
 const VENDOR_ENV_KEYS = [
@@ -278,6 +298,32 @@ describe("createAgentModel reads the existing LLM settings surface", () => {
     expect(request.headers.authorization).toBe("Bearer sk-configured");
   });
 
+  test("a configuration that is resolved already is taken as it is, and no setting is read again", async () => {
+    process.env.LLM_PROVIDER = "openai";
+    process.env.LLM_API_KEY = "sk-from-env";
+    process.env.LLM_MODEL_EFFORT = "low";
+    const recording = recordingFetch(chatCompletion({ role: "assistant", content: "pong" }));
+    // No key: an override would leave the one of the environment in its place.
+    const resolved: LLMConfig = { provider: "custom", model: "mixtral", apiUrl: "https://llm.internal/v1" };
+
+    const read = await recordEnvReads(async () => {
+      const { model } = await createAgentModel({ resolved, fetch: recording.fetch });
+      await generateText({ model, prompt: "ping", maxRetries: 0 });
+    });
+
+    expect([...read].filter((key) => key.startsWith("LLM_"))).toEqual([]);
+    expect(recording.requests[0]?.url).toBe("https://llm.internal/v1/chat/completions");
+    expect(recording.requests[0]?.headers.authorization).toBeUndefined();
+    expect(recording.requests[0]?.body.model).toBe("mixtral");
+  });
+
+  test("the model carries the address it is asked at, and none where the configuration resolves to none", async () => {
+    const resolved: LLMConfig = { provider: "custom", model: "mixtral", apiUrl: "https://llm.internal/v1" };
+    expect((await createAgentModel({ resolved })).apiUrl).toBe("https://llm.internal/v1");
+    const gemini = await createAgentModel({ config: { provider: "gemini", apiKey: randomUUID() } });
+    expect("apiUrl" in gemini).toBe(false);
+  });
+
   test("defaults to Gemini — the repository's default provider — and calls Google's endpoint", async () => {
     process.env.LLM_API_KEY = "gemini-key";
 
@@ -451,7 +497,8 @@ describe("createAgentModel refuses a configuration the chat surface would also r
 
   test("a failure while the SDK prepares the effort check is a configuration error, not a raw SDK error", async () => {
     // Unreachable with the options built here today; stubbed so the @throws contract covers the
-    // effort check as it covers the provider's construction.
+    // effort check as it covers the provider's construction. The check raises it itself, so a
+    // turn and the probe, which run the same check, raise the same sentence.
     const prepare = spyOn(providerRegistry, "openAIResponsesRequestWarnings").mockRejectedValue(
       new TypeError("prepareRequest broke"),
     );
@@ -459,7 +506,9 @@ describe("createAgentModel refuses a configuration the chat surface would also r
       const failure = createAgentModel({ config: { ...OPENAI_CONFIG, model: "gpt-6-luna", modelEffort: "low" } });
 
       await expect(failure).rejects.toBeInstanceOf(LLMConfigError);
-      await expect(failure).rejects.toThrow("Cannot build the openai model: prepareRequest broke");
+      await expect(failure).rejects.toThrow(
+        'Cannot check the reasoning effort for the model "gpt-6-luna" (openai): prepareRequest broke',
+      );
     } finally {
       prepare.mockRestore();
     }
@@ -667,6 +716,176 @@ describe("mapAgentModelError maps SDK failures onto src/lib/llm's error classes"
   });
 });
 
+/** The failure of one streamed turn, as `takeTurn` reads it, against a server that answers over HTTP. */
+async function streamedFailure(provider: LLMConfig["provider"], answer: () => Response): Promise<unknown> {
+  const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: answer });
+  try {
+    const { model } = await createAgentModel({
+      config: { provider, model: "test-model", apiKey: randomUUID(), apiUrl: `http://127.0.0.1:${server.port}/v1` },
+    });
+    let failure: unknown;
+    const stream = streamText({ model, prompt: "ping", maxRetries: 0, onError: () => {} });
+    for await (const part of stream.fullStream) if (part.type === "error") failure ??= part.error;
+    return failure;
+  } finally {
+    await server.stop(true);
+  }
+}
+
+function eventStream(...frames: unknown[]): Response {
+  const body = frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("");
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+
+describe("a request larger than the model's window, through the real adapter over HTTP", () => {
+  const expectOverflow = (mapped: LLMError, answer: Pick<OverflowAnswer, "limit" | "requested">) => {
+    expect(mapped).toBeInstanceOf(LLMContextLengthError);
+    const { limit, requested } = mapped as LLMContextLengthError;
+    expect({ limit, requested }).toEqual({ limit: answer.limit, requested: answer.requested });
+  };
+
+  // Every kind meets every body: a gateway can stand behind any of them.
+  const kinds = ["custom", "ollama", "openai", "gemini"] as const;
+  const cases = kinds.flatMap((kind) => OVERFLOW_ANSWERS.map((answer) => [kind, answer.server, answer] as const));
+
+  test.each(cases)("%s, answered by %s: an overflow with the numbers it states", async (kind, _server, answer) => {
+    const failure = await streamedFailure(kind, () => jsonResponse(answer.body, answer.status));
+    const mapped = mapAgentModelError(failure, kind);
+
+    expectOverflow(mapped, answer);
+    expect(mapped.provider).toBe(kind);
+  });
+
+  test("the Responses API's failure frame, before and after the answer started", async () => {
+    const started = { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, delta: "Looking" };
+    const item = {
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
+    };
+    for (const before of [[], [item, started]]) {
+      const failure = await streamedFailure("openai", () => eventStream(...before, OPENAI_RESPONSE_FAILED_FRAME));
+      expectOverflow(mapAgentModelError(failure, "openai"), {});
+    }
+  });
+
+  const chunk = {
+    id: "chatcmpl-1",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "test-model",
+    choices: [{ index: 0, delta: { role: "assistant", content: "Looking" }, finish_reason: null }],
+  };
+
+  test.each(OVERFLOW_ANSWERS.map((answer) => [answer.server, answer] as const))(
+    "%s, sent as an error frame inside a stream",
+    async (_server, answer) => {
+      // Inside a stream every server nests its error, also one whose plain answer does not (read from SGLang 0.5.23).
+      const nested = Array.isArray(answer.body) || Object.hasOwn(answer.body as object, "error");
+      const frame = nested ? answer.body : { error: answer.body };
+      for (const before of [[], [chunk]]) {
+        const failure = await streamedFailure("custom", () => eventStream(...before, frame));
+        expectOverflow(mapAgentModelError(failure, "custom"), answer);
+      }
+    },
+  );
+
+  test("an error frame that only its code names, before and after the answer started", async () => {
+    const frame = { error: { message: "The request was refused.", code: "context_length_exceeded" } };
+    for (const before of [[], [chunk]]) {
+      const failure = await streamedFailure("custom", () => eventStream(...before, frame));
+      expectOverflow(mapAgentModelError(failure, "custom"), {});
+    }
+  });
+
+  test("a frame the SDK cannot read is a broken frame, although it quotes a model that speaks of an overflow", async () => {
+    const broken = { ...chunk, choices: [{ index: "x", delta: { content: "the prompt is too long" } }] };
+    const mapped = mapAgentModelError(await streamedFailure("custom", () => eventStream(chunk, broken)), "custom");
+
+    expect(mapped.message).toContain("the prompt is too long");
+    expect(mapped).not.toBeInstanceOf(LLMContextLengthError);
+    expect(isRetryableError(mapped)).toBe(true);
+  });
+
+  test("the error keeps the server's own sentence for the log, also where the SDK drops it", async () => {
+    const lmStudio = OVERFLOW_ANSWERS.find((answer) => answer.server === "LM Studio");
+    if (lmStudio === undefined) throw new Error("the fixture has no LM Studio row");
+    const failure = await streamedFailure("custom", () => jsonResponse(lmStudio.body, lmStudio.status));
+
+    expect((failure as Error).message).toBe("Bad Request");
+    expect(mapAgentModelError(failure, "custom").message).toContain("Trying to keep the first 40012 tokens");
+  });
+
+  test.each(OTHER_REFUSALS.map((refusal) => [refusal.name, refusal] as const))(
+    "%s is not an overflow",
+    async (_name, refusal) => {
+      const failure = await streamedFailure("custom", () => jsonResponse(refusal.body, refusal.status));
+      const mapped = mapAgentModelError(failure, "custom");
+
+      expect(mapped).not.toBeInstanceOf(LLMContextLengthError);
+      if (refusal.status === 429) expect(mapped).toBeInstanceOf(LLMRateLimitError);
+      if (refusal.status === 500) expect(isRetryableError(mapped)).toBe(true);
+    },
+  );
+});
+
+describe("Google's answer to a key it does not know, through the real adapter over HTTP", () => {
+  // Every kind meets it: a proxy in front of Google is configured as `custom`.
+  const kinds = ["gemini", "custom", "ollama", "openai"] as const;
+
+  test.each(kinds)("%s: the answer to the request is a refused key, with what the server said", async (kind) => {
+    const failure = await streamedFailure(kind, () => jsonResponse(GOOGLE_KEY_REFUSED, GOOGLE_KEY_REFUSED_STATUS));
+    const mapped = mapAgentModelError(failure, kind);
+
+    expect(mapped).toBeInstanceOf(LLMAuthError);
+    expect(mapped.provider).toBe(kind);
+    expect(mapped.stated).toEqual({
+      status: GOOGLE_KEY_REFUSED_STATUS,
+      code: "INVALID_ARGUMENT",
+      message: GOOGLE_KEY_REFUSED.error.message,
+    });
+    expect(isRetryableError(mapped)).toBe(false);
+  });
+
+  test("the same body in an array, as Google's compatible endpoint wraps its errors", async () => {
+    const failure = await streamedFailure("custom", () => jsonResponse([GOOGLE_KEY_REFUSED], 400));
+
+    expect(mapAgentModelError(failure, "custom")).toBeInstanceOf(LLMAuthError);
+  });
+
+  test("with status 429 it stays a rate limit", async () => {
+    const failure = await streamedFailure("gemini", () => jsonResponse(GOOGLE_KEY_REFUSED, 429));
+
+    expect(mapAgentModelError(failure, "gemini")).toBeInstanceOf(LLMRateLimitError);
+  });
+
+  test("an error frame inside a stream", async () => {
+    const failure = await streamedFailure("gemini", () => eventStream(GOOGLE_KEY_REFUSED));
+
+    expect(mapAgentModelError(failure, "gemini")).toBeInstanceOf(LLMAuthError);
+  });
+
+  test("a frame the SDK's schema refused, which keeps the body as its value", async () => {
+    // The compatible schema takes a text or a number as `code`, so a list there is a frame it cannot read.
+    const frame = { error: { ...GOOGLE_KEY_REFUSED.error, code: [400] } };
+    const failure = await streamedFailure("custom", () => eventStream(frame));
+
+    expect((failure as { value?: unknown }).value).toEqual(frame);
+    expect(mapAgentModelError(failure, "custom")).toBeInstanceOf(LLMAuthError);
+  });
+
+  test.each([
+    ["the sentence without the reason", GOOGLE_COMPATIBLE_KEY_REFUSED],
+    ["another reason", { error: { message: "Bad field.", details: [{ reason: "BAD_FIELD" }, null, "x"] } }],
+    ["details that are no list", { error: { message: "Bad field.", details: { reason: "API_KEY_INVALID" } } }],
+    ["the reason only inside the sentence", { error: { message: "API_KEY_INVALID" } }],
+  ])("a 400 with %s stays a stream error", async (_, body) => {
+    const failure = await streamedFailure("custom", () => jsonResponse(body, 400));
+
+    expect(mapAgentModelError(failure, "custom")).toBeInstanceOf(LLMStreamError);
+  });
+});
+
 // ─── the openai kind speaks the Responses API, statelessly ──────────────────
 
 /** Builds the kind from `config` and sends one prompt with the options every agent call sends. */
@@ -775,50 +994,6 @@ describe("the openai kind calls the Responses API with store: false", () => {
   });
 });
 
-describe("the workflow classifier sends a run's options too", () => {
-  test("its one call is a stateless Responses request at the configured effort", async () => {
-    process.env.LLM_PROVIDER = "openai";
-    process.env.LLM_API_KEY = "sk-configured";
-    process.env.LLM_MODEL = "gpt-6-luna";
-    process.env.LLM_MODEL_EFFORT = "low";
-    const recording = recordingFetch(responsesCompletion("operations"));
-
-    const classification = await classifyAgentWorkflow("vacuum the orders table", { fetch: recording.fetch });
-
-    expect(classification).toEqual({ workflowType: "operations", outcome: "classified" });
-    expect(recording.requests[0]?.url).toBe("https://api.openai.com/v1/responses");
-    expect(recording.requests[0]?.body.store).toBe(false);
-    expect(recording.requests[0]?.body.reasoning).toEqual({ effort: "low" });
-    // The Responses API counts reasoning against this cap, so the field on the wire is the fix.
-    expect(recording.requests[0]?.body.max_output_tokens).toBe(1024);
-  });
-
-  test("an effort the model refuses leaves the run unclassified, and no request goes out", async () => {
-    process.env.LLM_PROVIDER = "openai";
-    process.env.LLM_API_KEY = "sk-configured";
-    process.env.LLM_MODEL = "gpt-6.1-sol";
-    process.env.LLM_MODEL_EFFORT = "none";
-    const recording = recordingFetch(responsesCompletion("operations"));
-    const warn = spyOn(logger, "warn");
-
-    try {
-      const classification = await classifyAgentWorkflow("vacuum the orders table", { fetch: recording.fetch });
-
-      expect(classification).toEqual({ workflowType: "investigation", outcome: "unclassified" });
-      // Why it fell back: the model was refused when it was built, so there was nothing to ask.
-      // The start that follows answers the same configuration error with its sentence, and the
-      // log says the effort was refused rather than that no model is configured.
-      expect(recording.requests).toHaveLength(0);
-      expect(warn).toHaveBeenCalledWith(
-        "The configured LLM_MODEL_EFFORT was refused for the model, so the objective was not classified; the run opens as an unclassified investigation",
-        { route: "agent/workflow-classifier", error: "LLMConfigError" },
-      );
-    } finally {
-      warn.mockRestore();
-    }
-  });
-});
-
 describe("ollama and custom stay on Chat Completions, with the options they had", () => {
   const CASES: readonly { label: string; config: Partial<LLMConfig>; url: string }[] = [
     { label: "ollama", config: { provider: "ollama", model: "qwen3:8b" }, url: "http://localhost:11434/v1" },
@@ -846,7 +1021,7 @@ describe("ollama and custom stay on Chat Completions, with the options they had"
   });
 });
 
-describe("a reasoning effort the SDK drops is raised, not sent at another effort", () => {
+describe("a reasoning effort the model does not take is raised, never sent", () => {
   const SOL: Partial<LLMConfig> = { provider: "openai", apiKey: "sk", model: "gpt-6.1-sol" };
 
   /**
@@ -862,23 +1037,49 @@ describe("a reasoning effort the SDK drops is raised, not sent at another effort
     return { ...(await createAgentModel({ config, fetch: fetchImpl })), effort };
   }
 
-  test("the SDK's own refusal names the effort, the model and the efforts it takes", async () => {
+  test("the SDK sends an effort the model does not take as it is, so Studio refuses it before the call", async () => {
     const recording = recordingFetch(responsesCompletion("pong"));
     const agentModel = await builtPastTheCheck(SOL, "none", recording.fetch);
-    const result = await generateText({
-      model: agentModel.model,
-      prompt: "ping",
-      maxRetries: 0,
-      providerOptions: agentProviderOptions(agentModel),
-    });
+    const providerOptions = agentProviderOptions(agentModel);
+    const result = await generateText({ model: agentModel.model, prompt: "ping", maxRetries: 0, providerOptions });
 
-    // The request went out without the effort, which is exactly what must not pass in silence.
-    expect(Object.keys(recording.requests[0]?.body ?? {})).not.toContain("reasoning");
-    const error = refusedEffortError(result.warnings, agentModel);
+    // Why the check exists: since @ai-sdk/openai 4.0.105 the effort reaches the wire unchanged and
+    // the call warns about nothing, so only OpenAI's own 400 would have said no.
+    expect(recording.requests[0]?.body.reasoning).toEqual({ effort: "none" });
+    expect(refusedEffortError(result.warnings, agentModel)).toBeUndefined();
+    const error = await untakenEffortError(agentModel);
     expect(error).toBeInstanceOf(LLMConfigError);
     expect(error?.provider).toBe("openai");
+    expect(error?.reason).toBe("effort_refused");
     expect(error?.message).toBe(
-      'LLM_MODEL_EFFORT "none" was refused for the model "gpt-6.1-sol" (openai): gpt-6.1-sol only supports the following reasoning efforts: low, medium, high, xhigh, max. Change LLM_MODEL_EFFORT or unset it.',
+      'LLM_MODEL_EFFORT "none" was refused for the model "gpt-6.1-sol" (openai): the model takes the reasoning efforts low, medium, high, xhigh, max. Change LLM_MODEL_EFFORT or unset it.',
+    );
+  });
+
+  test("an effort the model takes, or no effort, is not refused", async () => {
+    const taken = { provider: "openai", modelId: "gpt-6.1-sol", effort: "low" } as const;
+    const unset = { provider: "openai", modelId: "gpt-6.1-sol" } as const;
+
+    expect(await untakenEffortError(taken)).toBeUndefined();
+    expect(await untakenEffortError(unset)).toBeUndefined();
+  });
+
+  test("only the openai kind is asked: the other kinds' endpoints answer for themselves", async () => {
+    const prepare = spyOn(providerRegistry, "openAIResponsesRequestWarnings");
+    try {
+      const ollama = { provider: "ollama", modelId: "qwen3:8b" } as const;
+      expect(await untakenEffortError(ollama, true)).toBeUndefined();
+      expect(prepare).not.toHaveBeenCalled();
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
+  test("a profile's quiet switch the model does not take is named as the profile's, with its effort", async () => {
+    const model = { provider: "openai", modelId: "gpt-5.2-pro" } as const;
+
+    expect((await untakenEffortError(model, true))?.message).toBe(
+      'The reasoning effort "none" this model\'s profile asks for was refused for the model "gpt-5.2-pro" (openai): the model takes the reasoning efforts medium, high, xhigh.',
     );
   });
 
@@ -902,7 +1103,7 @@ describe("a reasoning effort the SDK drops is raised, not sent at another effort
     const error = refusedEffortError([{ type: "unsupported", feature: "reasoningEffort" }], agentModel);
 
     expect(error?.message).toBe(
-      'The reasoning effort this model\'s profile asks for was refused for the model "gpt-4o" (openai).',
+      'The reasoning effort "none" this model\'s profile asks for was refused for the model "gpt-4o" (openai).',
     );
   });
 
@@ -937,28 +1138,17 @@ describe("an effort the model refuses is refused when the model is built, before
     expect((error as LLMConfigError).provider).toBe("openai");
     expect((error as LLMConfigError).reason).toBe("effort_refused");
     expect((error as LLMConfigError).message).toBe(
-      'LLM_MODEL_EFFORT "none" was refused for the model "gpt-6.1-sol" (openai): gpt-6.1-sol only supports the following reasoning efforts: low, medium, high, xhigh, max. Change LLM_MODEL_EFFORT or unset it.',
+      'LLM_MODEL_EFFORT "none" was refused for the model "gpt-6.1-sol" (openai): the model takes the reasoning efforts low, medium, high, xhigh, max. Change LLM_MODEL_EFFORT or unset it.',
     );
     // The point of refusing here: no paid request at an effort nobody configured.
     expect(requests).toHaveLength(0);
   });
 
-  test("the build check and a real request read the SDK's one table, so they say the same sentence", async () => {
-    // The check prepares the request the SDK would send and reads its warnings; a turn reads the
-    // warnings of the request it did send. Two readings of one table, pinned to agree.
-    const recording = recordingFetch(responsesCompletion("pong"));
-    const built = await createAgentModel({ config: SOL_MODEL, fetch: recording.fetch });
+  test("the build check and a turn's check are one question to the SDK, so they say the same sentence", async () => {
+    const built = await createAgentModel({ config: SOL_MODEL, fetch: recordingFetch().fetch });
     const agentModel: AgentModel = { ...built, effort: "none" };
-    const result = await generateText({
-      model: agentModel.model,
-      prompt: "ping",
-      maxRetries: 0,
-      providerOptions: agentProviderOptions(agentModel),
-    });
 
-    expect(refusedEffortError(result.warnings, agentModel)?.message).toBe(
-      ((await buildFailure(SOL)).error as Error).message,
-    );
+    expect((await untakenEffortError(agentModel))?.message).toBe(((await buildFailure(SOL)).error as Error).message);
   });
 
   test("a non-reasoning model is refused any effort at build time too", async () => {
@@ -972,8 +1162,8 @@ describe("an effort the model refuses is refused when the model is built, before
   test.each([
     ["gpt-6-luna", "none"],
     ["gpt-6.1-sol", "low"],
-    // The SDK has no effort table for GPT-5.x and passes any effort through; measured on
-    // 2026-10-19, gpt-5.4-mini takes "none" on the Responses API.
+    // Measured on 2026-10-19, gpt-5.4-mini takes "none" on the Responses API; the SDK's table
+    // agrees, as measured on @ai-sdk/openai 4.0.134.
     ["gpt-5.4-mini", "none"],
   ] as const)("%s takes %s, and building it sends nothing", async (model, modelEffort) => {
     const recording = recordingFetch();
@@ -987,18 +1177,21 @@ describe("an effort the model refuses is refused when the model is built, before
     expect(recording.requests).toHaveLength(0);
   });
 
-  test("a model outside the SDK's table is built at an effort OpenAI refuses, so the refusal is OpenAI's", async () => {
-    // The limit docs/llms/setup.md and .env.example state. Measured on 2026-10-19: gpt-5.4-mini
-    // answers "minimal" with a 400 naming the efforts it takes, which the build cannot know.
-    const recording = recordingFetch();
-
-    const agentModel = await createAgentModel({
-      config: { provider: "openai", apiKey: "sk", model: "gpt-5.4-mini", modelEffort: "minimal" },
-      fetch: recording.fetch,
+  test("a GPT-5.x model is refused an effort OpenAI refuses, now that the SDK's table holds it", async () => {
+    // Measured on 2026-10-19: gpt-5.4-mini answers "minimal" with a 400 naming the efforts it
+    // takes. On @ai-sdk/openai 4.0.96 the SDK had no row for it and the 400 was the refusal.
+    const { error, requests } = await buildFailure({
+      provider: "openai",
+      apiKey: "sk",
+      model: "gpt-5.4-mini",
+      modelEffort: "minimal",
     });
 
-    expect(agentModel.effort).toBe("minimal");
-    expect(recording.requests).toHaveLength(0);
+    expect((error as LLMConfigError).reason).toBe("effort_refused");
+    expect((error as Error).message).toBe(
+      'LLM_MODEL_EFFORT "minimal" was refused for the model "gpt-5.4-mini" (openai): the model takes the reasoning efforts none, low, medium, high, xhigh. Change LLM_MODEL_EFFORT or unset it.',
+    );
+    expect(requests).toHaveLength(0);
   });
 });
 
@@ -1091,8 +1284,9 @@ describe("agentSamplingFor keeps only the sampling the openai kind's SDK would s
   });
 
   // Future gpt-5.x names are not copied into any table here: the SDK is asked, so each keeps
-  // sampling at `none` (minor >= 1) and drops it at the model's default effort.
-  for (const modelId of ["gpt-5.1", "gpt-5.2-pro", "gpt-5.4-nano", "gpt-5.6-luna"] as const) {
+  // sampling at `none` (minor >= 1) and drops it at the model's default effort. gpt-5.2-pro is
+  // not among them: the SDK's table gives it no `none`, so that effort is refused before a call.
+  for (const modelId of ["gpt-5.1", "gpt-5.4-nano", "gpt-5.6-luna"] as const) {
     test(`${modelId} drops both without effort and keeps both at none`, async () => {
       const noEffort = { provider: "openai", modelId } as const;
       const atNone = { provider: "openai", modelId, effort: "none" } as const;
@@ -1275,8 +1469,7 @@ describe("the openai kind's wire sends no sampling the SDK would drop", () => {
     });
 
     const generationConfig = recording.requests[0]?.body.generationConfig as
-      | { temperature?: number; topP?: number }
-      | undefined;
+      { temperature?: number; topP?: number } | undefined;
     expect(generationConfig?.temperature).toBe(0);
     expect(generationConfig?.topP).toBe(1);
   });

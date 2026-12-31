@@ -18,6 +18,7 @@ import { parseResponseJSON } from "../../../helpers/mock-next";
 import { admitSessionPackages, hooksKey, type SessionHooks } from "../../../helpers/package-session-fixture";
 import { removeScratch, scratchDirectory } from "../../../helpers/provider-artifacts";
 import {
+  DATABASE_SERVER_LEVEL,
   isServerOpen,
   openedDatabase,
   openedField,
@@ -81,6 +82,10 @@ const SERVICE_LEVEL = Object.freeze({
   label: "Pluggable database",
   labelPlural: "Pluggable databases",
 });
+/** An engine whose server level Studio grants, its database named by `database` or by `serviceName`. */
+const EITHER = "acmeservereither";
+/** The level of an engine whose database a second field, `serviceName`, names too. */
+const EITHER_LEVEL = Object.freeze({ ...DATABASE_SERVER_LEVEL, alsoNamedBy: Object.freeze(["serviceName"] as const) });
 const DATABASES = ["crm", "shop"];
 const DATABASE_LEVEL = { id: "catalog", label: "Database", labelPlural: "Databases" };
 /** `SCHEMA_MODEL` as the declared session holds it and provider-meta answers it: composed at its absent readings. */
@@ -89,6 +94,7 @@ const providers = scratchDirectory("studio-server-level-catalogs-");
 let served: EngineRecord;
 let routed: EngineRecord;
 let service: EngineRecord;
+let either: EngineRecord;
 
 /** An administrator's execution context: the planted rows grant no confined file access, so only an administrator opens. */
 const ADMIN = Object.freeze({ allowExternalFileAccess: true });
@@ -102,12 +108,19 @@ beforeAll(async () => {
       serverLevelPackage("acme-server-withheld", WITHHELD),
       routedServerPackage("acme-server-routed", ROUTED),
       serverLevelPackage("acme-server-service", SERVICE, SERVICE_LEVEL),
+      serverLevelPackage("acme-server-either", EITHER, EITHER_LEVEL),
     ],
-    { [SERVED]: SERVER_LEVEL_ROW, [ROUTED]: SERVER_LEVEL_ROW, [SERVICE]: SERVER_LEVEL_ROW },
+    {
+      [SERVED]: SERVER_LEVEL_ROW,
+      [ROUTED]: SERVER_LEVEL_ROW,
+      [SERVICE]: SERVER_LEVEL_ROW,
+      [EITHER]: SERVER_LEVEL_ROW,
+    },
   );
   served = engines.get(SERVED) as EngineRecord;
   routed = engines.get(ROUTED) as EngineRecord;
   service = engines.get(SERVICE) as EngineRecord;
+  either = engines.get(EITHER) as EngineRecord;
 });
 afterAll(async () => {
   await factory.clearProviderCache();
@@ -156,6 +169,12 @@ describe("provider-meta on a server-level connection", () => {
     }
   });
 
+  test("a blank is handed on as written where the grant withholds the server level", async () => {
+    const opens = serverLevelHooks(WITHHELD, DATABASES);
+    await post("objects/containers", { connection: serverConnection(WITHHELD, { database: " " }) });
+    expect(opens.map(openedDatabase)).toEqual([" "]);
+  });
+
   test("an engine whose grant withholds the server level answers the declared model", async () => {
     const answer = await meta(serverConnection(WITHHELD));
     expect(answer.status).toBe(200);
@@ -174,7 +193,8 @@ describe("the sessions of a server-level connection", () => {
       '"other" is not a database this connection can open',
     );
     const entry = await factory.getOrCreateCatalogSession(connection, served, ADMIN, "shop");
-    expect(entry.scope).toEqual({ kind: "catalog", catalog: "shop" });
+    // The entry carries the server level its session was opened at, the record's grant, for every reader of it.
+    expect(entry.scope).toEqual({ kind: "catalog", catalog: "shop", level: DATABASE_SERVER_LEVEL });
     // The server session was opened with the server level and no database, the catalog's with its database alone.
     expect(opens.map((open) => [isServerOpen(open), openedDatabase(open), open.ctx.serverLevel])).toEqual([
       [true, undefined, true],
@@ -215,10 +235,38 @@ describe("a server-level engine that selects its database by a field of its own"
       '"other" is not a database this connection can open',
     );
     const entry = await factory.getOrCreateCatalogSession(connection, service, ADMIN, "shop");
-    expect(entry.scope).toEqual({ kind: "catalog", catalog: "shop" });
+    expect(entry.scope).toEqual({ kind: "catalog", catalog: "shop", level: SERVICE_LEVEL });
     expect(opens.map((open) => [isServerOpen(open), openedField(open, "serviceName"), openedDatabase(open)])).toEqual([
       [true, undefined, "orders"],
       [false, "shop", "orders"],
+    ]);
+  });
+});
+
+describe("a server level whose database another field names too", () => {
+  test("a connection that sets either field keeps its own database and serves no catalog session", async () => {
+    for (const fields of [{ database: "shop" }, { serviceName: "shop" }, { database: " ", serviceName: "shop" }]) {
+      const answer = await meta(serverConnection(EITHER, fields));
+      expect([fields, answer.status, answer.body.capabilities.catalogSessions]).toEqual([fields, 200, undefined]);
+      expect(answer.body.objectModel).toEqual(SERVED_MODEL);
+      const opens = serverLevelHooks(EITHER, DATABASES);
+      const connection = serverConnection(EITHER, fields) as unknown as EngineConnection;
+      await expect(factory.getOrCreateCatalogSession(connection, either, ADMIN, "crm")).rejects.toThrow(
+        "it names its own database",
+      );
+      expect(opens).toEqual([]);
+    }
+  });
+
+  test("a blank in either field names nothing: the server is reached, and no session is handed the blank", async () => {
+    const blank = { database: " ", serviceName: "\t" };
+    const connection = serverConnection(EITHER, blank);
+    expect((await meta(connection)).body.capabilities.catalogSessions).toBe(true);
+    const opens = serverLevelHooks(EITHER, DATABASES);
+    await factory.getOrCreateCatalogSession(connection as unknown as EngineConnection, either, ADMIN, "shop");
+    expect(opens.map((open) => [isServerOpen(open), openedDatabase(open), openedField(open, "serviceName")])).toEqual([
+      [true, undefined, undefined],
+      [false, "shop", undefined],
     ]);
   });
 });
@@ -329,7 +377,30 @@ describe("the object routes on a server-level connection", () => {
     ]);
   });
 
-  test("a catalog the server session does not list is refused before any session opens in it", async () => {
+  test("a database whose name is only white space is refused before any session opens for it, by one sentence in a path and in a body", async () => {
+    const { opens } = routedServerHooks(ROUTED, [" ", ...DATABASES]);
+    const connection = serverConnection(ROUTED);
+    const text = { kind: "item", partId: "definition", text: "SELECT 2" };
+    for (const [route, body] of [
+      ["objects/containers", { connection, parent: [" "] }],
+      ["objects/list", { connection, container: [" ", "public"], kind: "item" }],
+      ["objects/edit-plan", { connection, path: [" ", "public", "thing"], ...text }],
+      ["query", { connection, catalog: " ", sql: "SELECT 1" }],
+      ["health", { connection, catalog: " " }],
+    ] as [string, Record<string, unknown>][]) {
+      const answer = await post(route, body);
+      expect([route, answer.status]).toEqual([route, 400]);
+      expect(answer.body).toMatchObject({
+        error:
+          'Studio reads " " as no database name, since it is empty or only white space, so it opens no session in that database',
+        code: "CONFIG_ERROR",
+        outcome: "not-sent",
+      });
+    }
+    expect(opened(opens).filter(([server]) => server === false)).toEqual([]);
+  });
+
+  test("a catalog the server session does not list, and a read below the top level that names no database, are refused before any session opens in it", async () => {
     const { opens } = routedServerHooks(ROUTED, DATABASES);
     const connection = serverConnection(ROUTED);
     const refused = await post("objects/containers", { connection, parent: ["template1"] });
@@ -339,6 +410,17 @@ describe("the object routes on a server-level connection", () => {
     // An address that names no database below the top level is refused before any read.
     const unnamed = await post("objects/counts", { connection, container: [] });
     expect(unnamed.status).toBe(400);
+    // A containers read whose parent is empty asks below the top level and names no database: refused not-sent, by
+    // Studio's sentence, before any session opens.
+    const parentless = await post("objects/containers", { connection, parent: [] });
+    expect(parentless).toEqual({
+      status: 400,
+      body: expect.objectContaining({
+        error:
+          "This connection reaches every database on its server, so a request below its databases names the database first.",
+        outcome: "not-sent",
+      }),
+    });
     expect(opened(opens)).toEqual([[true, undefined]]);
   });
 

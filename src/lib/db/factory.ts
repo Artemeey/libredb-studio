@@ -16,7 +16,8 @@
  * the record offers one (`openCachedSession`). The sweep, a removal, the close of the caches and
  * `getProviderCacheStats` read every entry alike; an entry is closed under a cleanup context with no rollback step
  * (`teardownContractSession` in @/lib/provider-host/core/contract-session), under the teardown's deadlines.
- * `openEngineOnce` is the same open without the cache, for Test Connection and the published library.
+ * `openEngineOnce` is the same open without the cache, for Test Connection, the listing of a typed connection's names
+ * and the published library.
  * `getOrCreateMetadataSession` is the metadata cache's open of any record in the same way, with the metadata session's
  * pool. The execution-profile cache holds the read-only statement sessions
  * `getOrCreateReadOnlyStatementSession` opens and the read-only metadata sessions
@@ -25,7 +26,7 @@
  */
 
 import type { EditorExecutionContext, ProviderExecutionContext } from "./types";
-import { deadlineSignal } from "@libredb/provider-sdk/calls";
+import type { ServerLevel } from "@libredb/provider-sdk/manifest";
 import {
   buildPhase,
   ConnectionError,
@@ -88,6 +89,7 @@ import {
   type OpenWait,
 } from "@/lib/provider-host/core/open-once";
 import { settleWithin, TEARDOWN_CLOSE_MS } from "@/lib/provider-host/core/teardown";
+import { callDeadline } from "@/lib/provider-host/core/call-deadline";
 import * as path from "path";
 
 // ============================================================================
@@ -214,17 +216,18 @@ async function releaseTunnelOfUnopenedProvider(
  * Run `run` against a connection reachable through its SSH tunnel, then close the
  * tunnel unconditionally.
  *
- * This is the transport for a caller that opens a session outside the caches: Test Connection (`testConnection` in src/lib/api/test-connection.ts,
- * which `POST /api/db/test-connection` and the VS Code extension's `connection/test` share),
- * through the one-shot open (`openEngineOnce`) where the engine's record offers a tunnel.
- * Before #457 it connected to the raw database host, so a tunnelled connection could never
- * be tested and therefore never be saved at all (the dialog gates its only save button on a
+ * This is the transport for a caller that opens a session outside the caches: Test Connection, which
+ * `POST /api/db/test-connection` and the VS Code extension's `connection/test` share, and the listing of a typed
+ * connection's names (`POST /api/db/connection-containers`), each inside `withOneShotSession`
+ * (src/lib/api/one-shot-session.ts), through the one-shot open (`openEngineOnce`) where the engine's record offers a
+ * tunnel. Before #457 Test Connection connected to the raw database host, so a tunnelled connection
+ * could never be tested and therefore never be saved at all (the dialog gates its only save button on a
  * passing test).
  *
- * The tunnel is deliberately NOT pooled, unlike a cached session's (`openCachedSession`). That caller
- * caches nothing, so nothing would ever evict a pooled tunnel: `removeProvider` and the
+ * The tunnel is deliberately NOT pooled, unlike a cached session's (`openCachedSession`). These callers
+ * cache nothing, so nothing would ever evict a pooled tunnel: `removeProvider` and the
  * idle sweep close the tunnel of a CACHED session, and the connection dialog mints a
- * fresh id for every unsaved build - so each test click would strand an SSH client and
+ * fresh id for every unsaved build - so each test or list click would strand an SSH client and
  * a listening local server for the life of the process. Ownership sits with this scope
  * instead, which is why `run` is a callback rather than a returned endpoint: the close
  * cannot be forgotten.
@@ -244,7 +247,8 @@ async function releaseTunnelOfUnopenedProvider(
  * is read first, and one that names no engine, or an unavailable one, is
  * refused by name. A package engine's connection is tunnelled for the published library's session-backed provider,
  * whose open hands the package the tunnel's local end and far end (src/lib/provider-host/session-backed-provider.ts).
- * Test Connection runs the same scope over any engine's record through `withEngineOneShotTunnel`.
+ * Test Connection and the listing of a typed connection's names run the same scope over any engine's record through
+ * `withEngineOneShotTunnel`.
  */
 export async function withOneShotTunnel<T>(
   connection: DatabaseConnection,
@@ -258,8 +262,8 @@ export async function withOneShotTunnel<T>(
 }
 
 /**
- * `withOneShotTunnel`'s scope over `engine`, the record of `connection`'s engine as the server catalog serves it: Test
- * Connection's tunnel (`testConnection` in src/lib/api/test-connection.ts)
+ * `withOneShotTunnel`'s scope over `engine`, the record of `connection`'s engine as the server catalog serves it: the
+ * tunnel of a one-shot run (`withOneShotSession` in src/lib/api/one-shot-session.ts)
  * for a record that offers one. A package's session, opened by `run` over the tunnelled copy, is handed the tunnel's
  * local end and its far end (`packageOpenContext` in src/lib/provider-host/open-context.ts), and is closed inside `run`
  * before this scope closes the tunnel. A failure to close the tunnel is logged through `scrub`, the caller's scrub of
@@ -325,7 +329,7 @@ export async function withEngineOneShotTunnel<C extends EngineConnection, T>(
  * `openCachedSession` for a session that may write, of an engine granted a single-writer file, `null` on every other
  * one, and absent on a session no cache holds (the published library's own,
  * src/lib/provider-host/session-backed-provider.ts). A read-only session is no writer, so it records none. The posture
- * is what Test Connection beside the session opens under (`singleWriterFileHolder`). A package's session renders no
+ * is what a one-shot run beside the session opens under (`singleWriterFileHolder`). A package's session renders no
  * text through a scrub: its failures are logged by kind and code.
  */
 type HeldSession = OpenedPackageSession & {
@@ -373,9 +377,18 @@ export interface CachedSession {
    * Which part of a server-level connection the entry serves, in the editor cache: its server session
    * (`PACKAGE_SERVER_PLACE`) or the session of one of its catalogs (`getOrCreateCatalogSession`); absent on every other
    * entry, the connection's own sessions, so `findCachedEditorEntry` reads only those. The server session lists the
-   * server's databases; the session of `catalog` serves every request naming that database.
+   * server's databases; the session of `catalog` serves every request naming that database, opened at the server
+   * level `level` the connection serves catalog sessions at (`assertCatalogServed` in ./catalog-scope), which a reader
+   * of the entry names the catalog's connection with (`catalogSessionConnection`).
    */
-  readonly scope?: { readonly kind: "server" } | { readonly kind: "catalog"; readonly catalog: string };
+  readonly scope?: { readonly kind: "server" } | CatalogScope;
+}
+
+/** The part of a server-level connection a catalog's session serves: the catalog, and the level it was opened at. */
+interface CatalogScope {
+  readonly kind: "catalog";
+  readonly catalog: string;
+  readonly level: ServerLevel;
 }
 
 const providerCache = new Map<string, CachedSession>();
@@ -433,7 +446,7 @@ function openExpired(flight: Flight<OpenMeta>): StudioTimeoutRefusal {
  * (`openCachedSession`).
  */
 const OPEN_DEADLINE: OpenDeadline<OpenMeta> = {
-  signal: (meta) => deadlineSignal(Date.now() + meta.budget),
+  arm: (meta) => callDeadline(Date.now() + meta.budget),
   expired: openExpired,
 };
 
@@ -527,10 +540,10 @@ function fileIdentity(connection: EngineConnection): string | null {
  * file through one read-write handle per process (one such package shares one database per file and configuration and
  * refuses an open under another configuration while a session holds the file; its engine's former legacy provider kept
  * a second handle's own copy of the catalog and checkpointed it over the file when it closed, which lost the other
- * handle's committed rows on Linux and macOS and was refused outright on Windows). Test Connection opens its own
- * session under the holder's posture (`src/lib/api/test-connection.ts`), which a package of a single-writer file serves
+ * handle's committed rows on Linux and macOS and was refused outright on Windows). A one-shot run opens its own
+ * session under the holder's posture (`src/lib/api/one-shot-session.ts`), which a package of a single-writer file serves
  * from the database of the session that holds the file; a read-only open beside a writer is refused on some platforms
- * (Windows, for one such package), so the test asks for none.
+ * (Windows, for one such package), so the run asks for none.
  */
 export function singleWriterFileHolder(
   connection: EngineConnection,
@@ -663,12 +676,53 @@ async function teardownEntry(cache: Map<string, CachedSession>, key: string, ent
 
 let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
+/** A connection whose SSH tunnel the idle sweep could not close, with what its close raised. */
+interface UnclosedTunnel {
+  readonly connectionId: string;
+  readonly error: unknown;
+}
+
+/**
+ * What the idle sweep raises when the SSH tunnel of a connection it evicted did not close: its message, Studio's own,
+ * names how many sessions were evicted and each such connection, `connectionIds` are those connections, and its
+ * `errors` are what each close raised, in the same order, for a caller that holds the connection to render through
+ * its scrub.
+ */
+export class IdleSweepTunnelError extends AggregateError {
+  readonly connectionIds: readonly string[];
+
+  constructor(evicted: number, unclosed: readonly UnclosedTunnel[]) {
+    const connectionIds = unclosed.map(({ connectionId }) => sanitize(connectionId));
+    super(
+      unclosed.map(({ error }) => error),
+      `The idle sweep evicted ${evicted} session(s) and could not close the SSH tunnel of ${unclosed.length} connection(s): ${connectionIds.join(", ")}`,
+    );
+    this.name = "IdleSweepTunnelError";
+    this.connectionIds = connectionIds;
+  }
+}
+
+/**
+ * Logs a sweep that raised, for the sweep timer, which has no caller to raise to: the sweep's own error by its
+ * sentence and its connections, and any other value by its kind and code. Never a text of what was raised or of what
+ * a tunnel's close raised: a cache entry holds no scrub of its connection, so the factory logs such a failure as it
+ * logs a session's, by what it knows itself (`logUnclaimedOpen`, `teardownSession`); exported for the tests.
+ */
+export function logIdleSweepFailure(raised: unknown): void {
+  if (raised instanceof IdleSweepTunnelError) {
+    logger.warn(`[DB] ${raised.message}`, { connectionIds: raised.connectionIds });
+    return;
+  }
+  logger.warn("[DB] The idle sweep raised", { kind: errorKind(raised), code: errorCode(raised) });
+}
+
 /**
  * Evicts the entries of `cache` idle for at least `maxIdleMs` at `now`, and answers how many it evicted. An entry with a
  * call running on it (`running`) is kept for the next sweep. Every evicted entry is torn down (`teardownEntry`), its
  * close cut at its deadline. The connection's SSH tunnel is closed once nothing serves the connection
- * (`connectionStillServed`), since it is shared per connection id by every cache. Each line names the entry by `noun`,
- * with its idle minutes when `showsIdleMinutes`.
+ * (`connectionStillServed`), since it is shared per connection id by every cache; a tunnel whose close raises is
+ * recorded in `unclosed` and the sweep goes on, so one failure strands no other entry, and `evictIdleProviders`
+ * raises what was recorded. Each line names the entry by `noun`, with its idle minutes when `showsIdleMinutes`.
  */
 async function evictIdleEntries(
   cache: Map<string, CachedSession>,
@@ -676,6 +730,7 @@ async function evictIdleEntries(
   showsIdleMinutes: boolean,
   now: number,
   maxIdleMs: number,
+  unclosed: UnclosedTunnel[],
 ): Promise<number> {
   let evicted = 0;
   for (const [key, entry] of cache) {
@@ -697,8 +752,8 @@ async function evictIdleEntries(
       try {
         // oxlint-disable-next-line no-await-in-loop -- the sweep closes one session and tunnel at a time, not a burst.
         await closeSSHTunnel(id);
-      } catch {
-        /* ignore */
+      } catch (error) {
+        unclosed.push({ connectionId: id, error });
       }
     }
     evicted++;
@@ -712,12 +767,15 @@ async function evictIdleEntries(
  * Called by the periodic sweep timer, but also exported for direct testing.
  *
  * @returns number of evicted providers
+ * @throws {IdleSweepTunnelError} After every cache was swept and the timer settled, when the SSH tunnel of an evicted
+ * entry's connection did not close.
  */
 export async function evictIdleProviders(maxIdleMs: number = IDLE_TIMEOUT_MS): Promise<number> {
   const now = Date.now();
-  const editors = await evictIdleEntries(providerCache, "provider", true, now, maxIdleMs);
-  const profiled = await evictIdleEntries(profiledProviderCache, "profiled provider", false, now, maxIdleMs);
-  const metadata = await evictIdleEntries(metadataProviderCache, "metadata provider", true, now, maxIdleMs);
+  const unclosed: UnclosedTunnel[] = [];
+  const editors = await evictIdleEntries(providerCache, "provider", true, now, maxIdleMs, unclosed);
+  const profiled = await evictIdleEntries(profiledProviderCache, "profiled provider", false, now, maxIdleMs, unclosed);
+  const metadata = await evictIdleEntries(metadataProviderCache, "metadata provider", true, now, maxIdleMs, unclosed);
 
   // Stop sweeping once every cache is empty
   if (providerCache.size === 0 && profiledProviderCache.size === 0 && metadataProviderCache.size === 0 && sweepTimer) {
@@ -725,13 +783,17 @@ export async function evictIdleProviders(maxIdleMs: number = IDLE_TIMEOUT_MS): P
     sweepTimer = null;
   }
 
-  return editors + profiled + metadata;
+  const evicted = editors + profiled + metadata;
+  if (unclosed.length > 0) throw new IdleSweepTunnelError(evicted, unclosed);
+  return evicted;
 }
 
 function startIdleSweep(): void {
   if (sweepTimer) return;
   sweepTimer = setInterval(() => {
-    void evictIdleProviders();
+    // The timer has no caller to raise to, so a sweep that raised is logged; a direct caller of
+    // `evictIdleProviders` is raised to.
+    evictIdleProviders().catch(logIdleSweepFailure);
   }, SWEEP_INTERVAL_MS);
   // Allow process to exit even if timer is running
   if (sweepTimer && typeof sweepTimer === "object" && "unref" in sweepTimer) {
@@ -751,7 +813,7 @@ function startIdleSweep(): void {
  * editor entry {@link findCachedEditorEntry} answers for the connection and the recorded key
  * (docs/GOVERNANCE.md#per-user-providers). And without
  * governance the disconnect route removes only the entries the caller's own record names, its editor entry and its
- * execution-profile entries, by the key scope of `removeProvider` (docs/SECURITY.md, note 0.9). And provider-meta reads
+ * execution-profile entries, by the key scope of `removeProvider` (docs/SECURITY_CONTROLS.md, control 0.9). And provider-meta reads
  * the run controls of the caller's own open editor session (`cachedSessionRunControls` in
  * src/lib/api/session-run-controls.ts). The package does not re-export it.
  */
@@ -766,6 +828,7 @@ export async function editorCacheKey(
     connection,
     execution.allowExternalFileAccess === true,
     providerOwner(connection, execution.owner),
+    execution.confinedAdministrator,
   );
 }
 
@@ -777,9 +840,8 @@ export async function editorCacheKey(
  * At most one entry matches. A frame frames the connection's type first (`connectionFingerprint` in
  * ./connection-fingerprint), a type names one record, and an editor entry's key is its package's name and its frame,
  * so one connection id and one frame name one key. The server and catalog sessions of a server-level connection share
- * that frame under keys of their own and state a `scope`, so they are never the entry answered without `catalog`;
- * with `catalog`, the entry answered is that catalog's session (`getOrCreateCatalogSession`), one per catalog under
- * the frame. For
+ * that frame under keys of their own and state a `scope`, so they are never the entry answered; a catalog's session is
+ * found by `findCachedCatalogEntries`. For
  * `cachedEditorConsoleTarget` in src/lib/api/editor-provider.ts, on which the transaction route rolls
  * back a transaction whose owner's credential changed (docs/GOVERNANCE.md#per-user-providers), and for the published
  * library's cached session-backed provider (`cachedSessionBackedProvider` in
@@ -787,33 +849,32 @@ export async function editorCacheKey(
  * before every member, and for `cachedSessionRunControls` in src/lib/api/session-run-controls.ts, on which provider-meta
  * answers an open editor session's run controls; the package does not re-export it.
  */
-export function findCachedEditorEntry(connectionId: string, frame: string, catalog?: string): CachedSession | null {
+export function findCachedEditorEntry(connectionId: string, frame: string): CachedSession | null {
   for (const entry of providerCache.values()) {
-    if (entry.connectionId !== connectionId || entry.frame !== frame) continue;
-    const { scope } = entry;
-    if (catalog === undefined ? scope === undefined : scope?.kind === "catalog" && scope.catalog === catalog) {
-      return entry;
-    }
+    if (entry.connectionId === connectionId && entry.frame === frame && entry.scope === undefined) return entry;
   }
   return null;
 }
 
 /**
  * The editor cache's catalog sessions (`getOrCreateCatalogSession`) whose connection is `connectionId` and whose frame
- * is `frame`, which {@link editorCacheKey} answers, each with the catalog it serves; none for a connection that serves
- * no catalog session. The frame frames the owner, so another owner's sessions of the same connection are never
- * answered. A lookup, as `findCachedEditorEntry` is: it opens nothing and leaves each entry's idle clock alone. For
- * `editorCancelTargets` in src/lib/api/editor-provider.ts and the extension's `query/cancel`, which send a cancel to
- * every session the caller's runs of the record may run on; the package does not re-export it.
+ * is `frame`, which {@link editorCacheKey} answers, each with the catalog it serves and the server level it was opened
+ * at (`CachedSession.scope`), which names the catalog's connection (`catalogSessionConnection` in ./catalog-scope);
+ * none for a connection that serves no catalog session. The frame frames the owner, so another owner's sessions of the
+ * same connection are never answered. A lookup, as `findCachedEditorEntry` is: it opens nothing and leaves each
+ * entry's idle clock alone. For `editorCancelTargets` in src/lib/api/editor-provider.ts and the extension's
+ * `query/cancel`, which send a cancel to every session the caller's runs of the record may run on, and for
+ * `cachedEditorConsoleTarget` there, which finds the one catalog a transaction ran in; the package does not re-export
+ * it.
  */
 export function findCachedCatalogEntries(
   connectionId: string,
   frame: string,
-): { readonly catalog: string; readonly entry: CachedSession }[] {
-  const found: { readonly catalog: string; readonly entry: CachedSession }[] = [];
+): { readonly catalog: string; readonly level: ServerLevel; readonly entry: CachedSession }[] {
+  const found: { readonly catalog: string; readonly level: ServerLevel; readonly entry: CachedSession }[] = [];
   for (const entry of providerCache.values()) {
     if (entry.connectionId !== connectionId || entry.frame !== frame || entry.scope?.kind !== "catalog") continue;
-    found.push({ catalog: entry.scope.catalog, entry });
+    found.push({ catalog: entry.scope.catalog, level: entry.scope.level, entry });
   }
   return found;
 }
@@ -878,6 +939,29 @@ export async function getOrCreateMetadataSession(
   if (packageSessionCapacity(connection) === "one")
     return getOrCreateEditorSession(connection, engine, execution, wait);
   return openPackageEntry(connection, engine, execution, wait, PACKAGE_METADATA_PLACE);
+}
+
+/**
+ * The metadata session `getOrCreateMetadataSession` would answer for `connection` of `engine` under `execution` when the
+ * cache already holds it, opened under the connection's statement timeout; null otherwise. A lookup, as
+ * `findCachedEditorEntry` is: it opens nothing and leaves the entry's idle clock alone, so a reader that only looks
+ * (fleet health's auto-refresh, src/app/api/admin/fleet-health/route.ts) never keeps a session from the idle sweep
+ * (#3534).
+ *
+ * @throws As `getOrCreateMetadataSession` throws for a connection with no id or one whose statement timeout is
+ *   malformed.
+ */
+export async function findCachedMetadataEntry(
+  connection: EngineConnection,
+  engine: EngineRecord,
+  execution: EditorExecutionContext,
+): Promise<CachedSession | null> {
+  if (!connection.id) throw refused("Connection ID is required");
+  const statementTimeoutMs = connectionStatementTimeout(connection);
+  const place = packageSessionCapacity(connection) === "one" ? PACKAGE_EDITOR_PLACE : PACKAGE_METADATA_PLACE;
+  const { editorKey } = await packageEditorKey(connection, engine, execution);
+  const entry = place.cache.get(place.key(editorKey));
+  return entry !== undefined && entry.statementTimeoutMs === statementTimeoutMs ? entry : null;
 }
 
 /** The route a late failure of a catalog admission's listing is logged under. */
@@ -991,7 +1075,8 @@ function catalogSessionToClose(editorKey: string): [string, CachedSession] | und
  * every request naming that database runs on, opened with the connection naming it (`catalogSessionConnection` in
  * ./catalog-scope), under a key derived from the record's editor key, with the record's frame and a pool of at most
  * `CATALOG_SESSION_POOL_MAX` that opens none until a call asks. In order:
- * 1. a catalog on a connection that serves no catalog session is refused (`assertCatalogServed`), not-sent;
+ * 1. a catalog on a connection that serves no catalog session is refused (`assertCatalogServed`), not-sent, and on
+ *    one that serves them the server level it answers is the one the session opens at (`packageCatalogPlace`);
  * 2. a session held under the catalog's key, cached or opening, is answered through `openPackageEntry`, which runs
  *    every check of an open and joins the open in flight;
  * 3. otherwise the catalog is admitted on the server session's listing (`admitCatalog`);
@@ -1012,9 +1097,9 @@ export async function getOrCreateCatalogSession(
   catalog: string,
   wait?: OpenWait,
 ): Promise<CachedSession> {
-  assertCatalogServed(engine, connection, catalog);
+  const level = assertCatalogServed(engine, connection, catalog);
   if (!connection.id) throw refused("Connection ID is required");
-  const place = packageCatalogPlace(catalog);
+  const place = packageCatalogPlace(level, catalog);
   const { editorKey } = await packageEditorKey(connection, engine, execution);
   const key = place.key(editorKey);
   if (catalogKeyHeld(key)) return openPackageEntry(connection, engine, execution, wait, place);
@@ -1126,15 +1211,15 @@ const PACKAGE_SERVER_PLACE: PackagePlace = {
   scope: { kind: "server" },
 };
 
-/** The session of `catalog` of a server-level connection's record. */
-function packageCatalogPlace(catalog: string): PackagePlace {
+/** The session of `catalog` of a server-level connection's record, served at the server level `level`. */
+function packageCatalogPlace(level: ServerLevel, catalog: string): PackagePlace {
   return {
     cache: providerCache,
     flights: editorFlights,
     key: (editorKey) => `${editorKey}${CATALOG_KEY_INFIX}${catalog}`,
     pool: { min: 0, max: CATALOG_SESSION_POOL_MAX },
     execution: {},
-    scope: { kind: "catalog", catalog },
+    scope: { kind: "catalog", catalog, level },
   };
 }
 
@@ -1315,7 +1400,8 @@ async function openPackageEntry(
   if (!connection.id) throw refused("Connection ID is required");
   // A catalog's session opens in its catalog, keyed as the record it serves.
   const scope = place.scope;
-  const inPlace = scope?.kind === "catalog" ? catalogSessionConnection(engine, connection, scope.catalog) : connection;
+  const inPlace =
+    scope?.kind === "catalog" ? catalogSessionConnection(scope.level, connection, scope.catalog) : connection;
   // Derived from the policy itself, so no place of this cache can state a read-only policy and open as the connection's
   // own login; the library's one-shot open (`openEngineOnce`) is no place and hands the connection as given.
   const opensAs = place.execution.readOnly === true ? agentSessionConnection(engine, inPlace) : inPlace;
@@ -1347,6 +1433,7 @@ async function openPackageEntry(
   // statement session, the read-only policy for a read-only metadata session, and nothing for any other.
   const opened: ProviderExecutionContext = {
     allowExternalFileAccess,
+    ...(execution.confinedAdministrator === true && { confinedAdministrator: true }),
     ...(owner !== undefined && { owner, ownerPoolMax: execution.ownerPoolMax }),
     ...place.execution,
   };
@@ -1383,6 +1470,7 @@ async function packageEditorKey(
     declaredKeyFields: engine.connection.cacheKeyFields,
     fingerprintFields: engine.connection.fingerprintFields,
     allowExternalFileAccess: execution.allowExternalFileAccess === true,
+    confinedAdministrator: execution.confinedAdministrator,
     owner,
   });
   return { owner, frame, editorKey: `package\u0000${servedPackage(engine).name}\u0000${frame}` };
@@ -1462,7 +1550,7 @@ async function openCachedSession(
   // engine's former legacy provider, given a second read-write handle, checkpointed its own catalog over the file when
   // it closed and lost the first handle's committed rows. The session state on a closed handle (temporary tables, SET
   // values) goes with it. A read-only session is no writer and does neither. The record keeps the posture the session
-  // opens under, which Test Connection beside it opens under (`singleWriterFileHolder`), so the package serves the test
+  // opens under, which a one-shot run beside it opens under (`singleWriterFileHolder`), so the package serves that run
   // from this session's database.
   const identity =
     engine.grants.singleWriterFile && place.execution.readOnly !== true ? fileIdentity(connection) : null;
@@ -1534,13 +1622,15 @@ async function openCachedSession(
 }
 
 /**
- * Opens `engine` for `connection` once, never cached, for Test Connection and the published library's own session
+ * Opens `engine` for `connection` once, never cached, for the runs of `withOneShotSession`, Test Connection and the
+ * listing of a typed connection's names, and for the published library's own session
  * (`sessionBackedProvider` in src/lib/provider-host/session-backed-provider.ts): the one open function, which runs the
  * one ordered open check first, with the open's deadline and the signal that stops it, `within`, the caller's own, and
- * the statement timeout the caller states, `statementTimeoutMs` (`EngineOpen.statementTimeoutMs`): Test Connection's
- * own, the library's the connection's. It answers the package's connected session, its open handed that statement
- * timeout, and a session the package answers after the stop is closed by the host core. Every failure is marked
- * not-sent (`buildPhase`): nothing was sent.
+ * the statement timeout the caller states, `statementTimeoutMs` (`EngineOpen.statementTimeoutMs`): those runs'
+ * own, the library's the connection's. `serverLevel` (`EngineOpen.serverLevel`) is stated only by a run of
+ * `withOneShotSession` (src/lib/api/one-shot-session.ts) that opens the server's own session. It answers the package's
+ * connected session, its open handed that statement timeout, and a session the package answers after the stop is
+ * closed by the host core. Every failure is marked not-sent (`buildPhase`): nothing was sent.
  *
  * @throws {DatabaseConfigError} Not-sent, when the open check refuses the connection, or when it names a local file
  *   core does not admit (`packageOpenContext` in src/lib/provider-host/open-context.ts).
@@ -1552,6 +1642,7 @@ export async function openEngineOnce(
   execution: ProviderExecutionContext,
   within: { readonly deadline: number; readonly signal: AbortSignal },
   statementTimeoutMs?: number,
+  serverLevel?: true,
 ): Promise<OpenedPackageSession> {
   return await buildPhase(() =>
     openEngine(engine, {
@@ -1560,6 +1651,7 @@ export async function openEngineOnce(
       purpose: "connect",
       within,
       ...(statementTimeoutMs !== undefined && { statementTimeoutMs }),
+      ...(serverLevel === true && { serverLevel }),
     }),
   );
 }
@@ -1723,7 +1815,7 @@ function assertAgentCredentialFieldsDeclared(
  * `connection` itself where it states no agent credential, else a copy whose `password`,
  * and `user` where the credential holds one, are the seed's agent credential in place of the connection's own. Read by
  * `openPackageEntry` for every place whose policy is read-only, the read-only statement session and the read-only
- * metadata session, and for no other, so the editor's sessions and Test Connection open as the connection's own login.
+ * metadata session, and for no other, so the editor's sessions and the one-shot runs open as the connection's own login.
  * The library's one-shot open (`openEngineOnce`, which `createDatabaseProvider` of src/exports/providers.ts reaches
  * through the session-backed provider) reads none of it: an embedder's connection is handed as given under whatever
  * policy the embedder states.
@@ -1797,7 +1889,7 @@ function sameUser(agentUser: string | undefined, user: string | undefined): bool
  *   holds under that key with the metadata frame, the record's own metadata session.
  *   No other entry goes: one opened with another record of the same id, or under another file-access
  *   posture, is cached under another key. Without governance every caller of a connection shares its provider, so a disconnect may remove only
- *   what the caller's own record names (docs/SECURITY.md, note 0.9). The key frames the server and the credentials, so
+ *   what the caller's own record names (docs/SECURITY_CONTROLS.md, control 0.9). The key frames the server and the credentials, so
  *   naming a connection id reaches nothing.
  *
  * The SSH tunnel serves every entry of the connection, so a scoped removal closes it only once no entry of any cache

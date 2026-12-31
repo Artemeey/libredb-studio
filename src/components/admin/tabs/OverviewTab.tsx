@@ -1,7 +1,7 @@
 "use client";
 
 import { appFetch, withBasePath } from "@/lib/config/base-path";
-import { adminSectionPath } from "@/lib/admin-sections";
+import { AdminLink } from "@/components/admin/AdminLink";
 import { useEffect, useMemo, useState, useCallback } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,7 +35,6 @@ import {
   Gauge,
 } from "lucide-react";
 import { motion, AnimatePresence, type Variants } from "framer-motion";
-import Link from "next/link";
 import type { FleetHealthItem } from "@/app/api/admin/fleet-health/route";
 import type { AuditEvent } from "@/lib/audit";
 import { useEffectiveTheme } from "@/hooks/use-effective-theme";
@@ -201,7 +200,16 @@ export function OverviewTab({ user }: OverviewTabProps) {
   const [fleetHealth, setFleetHealth] = useState<FleetHealthItem[]>([]);
   const [fleetLoading, setFleetLoading] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
-  const [refreshCount, setRefreshCount] = useState(0);
+  // Each refresh with how it reads (#3534): the first load and the Refresh button open what is not open (`open`); the
+  // 60 s auto-refresh reads only sessions already open and leaves their idle clocks alone (`open-only`), so a page left
+  // open never keeps a session from the server's idle sweep.
+  const [refresh, setRefresh] = useState<{
+    readonly count: number;
+    readonly mode: "open" | "open-only";
+  }>({
+    count: 0,
+    mode: "open",
+  });
 
   // Read straight from the hook rather than mirroring it into local state: mirroring cost
   // an extra render in which `connections` was still stale and the empty state flashed.
@@ -216,16 +224,20 @@ export function OverviewTab({ user }: OverviewTabProps) {
   }, []);
 
   // Refreshing is an event, not an effect: it only asks for a new synchronization.
-  const refreshFleetHealth = useCallback(() => setRefreshCount((c) => c + 1), []);
+  const refreshFleetHealth = useCallback(() => setRefresh((r) => ({ count: r.count + 1, mode: "open" })), []);
+  const autoRefreshFleetHealth = useCallback(() => setRefresh((r) => ({ count: r.count + 1, mode: "open-only" })), []);
 
   // The descriptor bundles what to ask for with which request this is. Bundling matters:
   // a bare refresh token is never read inside the effect, so it cannot honestly be an
   // effect dependency — as part of the descriptor it is the value the effect synchronizes
   // against, and `targets` is what the effect actually sends.
-  const fleetRequest = useMemo(() => ({ connections, refreshCount }), [connections, refreshCount]);
+  const fleetRequest = useMemo(() => ({ connections, refresh }), [connections, refresh]);
 
   useEffect(() => {
-    const { connections: targets } = fleetRequest;
+    const {
+      connections: targets,
+      refresh: { mode },
+    } = fleetRequest;
     if (targets.length === 0) return;
     // A response that lost the race (unmount, a changed connection list, or a newer
     // refresh) must win nothing: it may neither overwrite the newer request's snapshot
@@ -239,7 +251,7 @@ export function OverviewTab({ user }: OverviewTabProps) {
         const res = await appFetch("/api/admin/fleet-health", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ connections: targets }),
+          body: JSON.stringify({ connections: targets, mode }),
         });
         const data = await res.json();
         if (!ignore && data.results) setFleetHealth(data.results);
@@ -260,9 +272,9 @@ export function OverviewTab({ user }: OverviewTabProps) {
   // refresh does not restart the countdown.
   useEffect(() => {
     if (connections.length === 0) return;
-    const interval = setInterval(refreshFleetHealth, 60000);
+    const interval = setInterval(autoRefreshFleetHealth, 60000);
     return () => clearInterval(interval);
-  }, [connections, refreshFleetHealth]);
+  }, [connections, autoRefreshFleetHealth]);
 
   const queryStats = useMemo(() => {
     const total = history.length;
@@ -290,7 +302,8 @@ export function OverviewTab({ user }: OverviewTabProps) {
     return { total, successful, failed, successRate, avgTime, byDay };
   }, [history, now]);
 
-  // A `not-checked` row was sent nothing (its provider resumes billed compute), so it is neither
+  // A `not-checked` row was sent nothing (its provider resumes billed compute, or an auto-refresh found no open
+  // session for it), so it is neither
   // healthy nor unhealthy and stays out of the score's denominator. A fleet of only such rows has
   // no score: null, read as N/A, since 0% would rate it critical.
   const healthScore = useMemo(() => {
@@ -821,7 +834,9 @@ function FleetHealthSection({
                       {item.status === "error"
                         ? "timeout"
                         : item.status === "not-checked"
-                          ? "not checked"
+                          ? item.reason === "no-open-session"
+                            ? "no open session"
+                            : "not checked"
                           : `${item.latencyMs}ms`}
                     </span>
                   ) : (
@@ -1078,14 +1093,14 @@ function AnalyticsSection({
             </h3>
             {/* Unconditional: the preview cannot show proxy-recorded boundary denials, so the
                 Audit tab's scope disclosure must stay one click away in every feed state. */}
-            <Link
-              href={adminSectionPath("audit")}
+            <AdminLink
+              to="audit"
               data-testid="overview-audit-link"
               className="inline-flex items-center gap-1 text-xs text-fg-subtle hover:text-fg-tertiary transition-colors"
             >
               Audit
               <ArrowRight className="h-3 w-3" aria-hidden="true" />
-            </Link>
+            </AdminLink>
           </div>
           {activityFeed.length === 0 ? (
             <div
@@ -1325,7 +1340,7 @@ function EmptyState() {
             asChild
             className="bg-brand-solid hover:bg-brand-solid-hover text-white px-6 py-2.5 shadow-[0_0_30px_rgba(59,130,246,0.3)] hover:shadow-[0_0_40px_rgba(59,130,246,0.4)] transition-all"
           >
-            <Link href="/">Connect Your First Database</Link>
+            <AdminLink to="editor">Connect Your First Database</AdminLink>
           </Button>
         </motion.div>
       </motion.div>

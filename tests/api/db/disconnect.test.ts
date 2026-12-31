@@ -23,6 +23,7 @@ function editorKey(connection: DatabaseConnection, execution: EditorExecutionCon
     connection,
     execution.allowExternalFileAccess === true,
     providerOwner(connection, execution.owner),
+    execution.confinedAdministrator,
   );
 }
 
@@ -48,7 +49,7 @@ mock.module("@/lib/logger", () => ({
 }));
 
 /** A session as `getSession` answers it; under governance it carries the identity provider subject too. */
-type MockSession = { role: string; username: string; idpSubject?: string };
+type MockSession = { role: string; username: string; idpSubject?: string; idpIssuer?: string };
 
 const mockGetSession = mock(async (): Promise<MockSession | null> => ({ role: "admin", username: "admin" }));
 
@@ -138,7 +139,7 @@ describe("POST /api/db/disconnect", () => {
   });
 });
 
-// ─── Caller-scoped disconnect without governance (docs/SECURITY.md, note 0.9) ───
+// ─── Caller-scoped disconnect without governance (docs/SECURITY_CONTROLS.md, control 0.9) ───
 //
 // Without governance every caller of a connection shares its provider, so the route cannot scope a disconnect by owner.
 // It resolves the caller's own record through resolveServedConnection, for any engine, and removes only the cache entries
@@ -159,7 +160,11 @@ describe("POST /api/db/disconnect without governance", () => {
 
   /** The key the factory caches `connection`'s editor provider under for `session`, as the query routes open it. */
   function keyOf(connection: DatabaseConnection, session: MockSession): Promise<string> {
-    return editorKey(connection, { allowExternalFileAccess: session.role === "admin" });
+    // The server's default: an administrator is denied other files as a user is, and keeps a session of their own.
+    return editorKey(connection, {
+      allowExternalFileAccess: false,
+      ...(session.role === "admin" && { confinedAdministrator: true as const }),
+    });
   }
 
   /**
@@ -308,8 +313,8 @@ describe("POST /api/db/disconnect without governance", () => {
 //
 // Under governance every user of a connection has providers of their own, so a disconnect removes only the caller's:
 // the route names the session's identity provider subject as the owner. Without the scope, any signed-in user could
-// tear down every other user's providers of a connection by naming its id (docs/SECURITY.md, note 0.9).
-describe("POST /api/db/disconnect under governance", () => {
+// tear down every other user's providers of a connection by naming its id (docs/SECURITY_CONTROLS.md, control 0.9).
+describe("control 0.9: POST /api/db/disconnect under governance", () => {
   let savedSource: string | undefined;
 
   beforeEach(() => {
@@ -358,7 +363,7 @@ describe("POST /api/db/disconnect under governance", () => {
       { connectionId: "seed:orders", owner: "bob-subject" },
       { connectionId: "seed:billing", owner: "bob-subject" },
     ]);
-    as({ role: "user", username: "bob@example.com", idpSubject: "bob-subject" });
+    as({ role: "user", username: "bob@example.com", idpSubject: "bob-subject", idpIssuer: "https://idp.example.test" });
 
     const res = await disconnect("seed:orders");
 
@@ -382,7 +387,12 @@ describe("POST /api/db/disconnect under governance", () => {
       { connectionId: "seed:orders", owner: "alice-subject" },
       { connectionId: "seed:orders", owner: "admin-subject" },
     ]);
-    as({ role: "admin", username: "admin@example.com", idpSubject: "admin-subject" });
+    as({
+      role: "admin",
+      username: "admin@example.com",
+      idpSubject: "admin-subject",
+      idpIssuer: "https://idp.example.test",
+    });
 
     expect((await disconnect("seed:orders")).status).toBe(200);
 

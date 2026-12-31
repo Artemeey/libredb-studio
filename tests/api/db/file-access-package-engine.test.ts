@@ -10,13 +10,13 @@
  * `ctx.policy.allowExternalFileAccess` on the handle it answers, and its execute answers that value as a row, so a case
  * reads the posture its route opened with from the route's own answer. What the engine does with a denied posture (a
  * file read refused by the engine) is the engine's, and is held by its package's tests
- * (packages/provider-duckdb/tests/integration/file-access.test.ts for DuckDB's).
+ * (libredb-studio-plugins/providers/duckdb/tests/integration/file-access.test.ts for DuckDB's).
  *
  * This file was DuckDB's end-to-end reproduction of non-admin file access through its legacy provider. Its cases that
  * held DuckDB's single writer per file in Studio's legacy factory (two roles' requests on one handle, the stale handle
  * of a seed whose roles changed closed before the other posture's open, a Test Connection beside a writer leaving the
  * write-ahead log in place) moved with DuckDB into its package: the package shares one database per file in the process
- * (packages/provider-duckdb/tests/integration/single-writer.test.ts), and the changes are the parity ledger's
+ * (libredb-studio-plugins/providers/duckdb/tests/integration/single-writer.test.ts), and the changes are the parity ledger's
  * duckdb/singleWriterFile and duckdb/secondWriter rows. Here, a seed every role uses is one posture and one cache entry
  * for every role.
  *
@@ -183,9 +183,27 @@ function reachOf(body: Record<string, unknown>): unknown {
   return (body.rows as { reach: unknown }[])[0]?.reach;
 }
 
+// An administrator reaches every file where the server says so; the first case of the next describe reads its default.
+beforeEach(() => {
+  process.env.LIBREDB_ADMIN_FILE_ACCESS = "full";
+});
+afterEach(() => {
+  delete process.env.LIBREDB_ADMIN_FILE_ACCESS;
+});
+
 describe("POST /api/db/query opens a standard user's local file engine with file access denied (non-admin file access)", () => {
   test("a user's query is served by a session opened with file access denied", async () => {
     role = "user";
+    const { status, body } = await queryWith(inlineBody("SELECT 1"));
+
+    expect(status).toBe(200);
+    expect(reachOf(body)).toBe(false);
+    expect(opens).toEqual([false]);
+  });
+
+  test("the same request as an admin is served by a session opened with file access denied by default", async () => {
+    delete process.env.LIBREDB_ADMIN_FILE_ACCESS;
+    role = "admin";
     const { status, body } = await queryWith(inlineBody("SELECT 1"));
 
     expect(status).toBe(200);

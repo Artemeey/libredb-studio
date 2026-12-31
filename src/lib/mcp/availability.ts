@@ -1,8 +1,16 @@
 import { editorExecutionContext } from "@/lib/api/execution-context";
 import type { EngineGrants } from "@/lib/db/claim-grants";
+import { fileAccessRefusal } from "@/lib/db/open-check";
 import { servedEngineRecord, servedEngineRefusal } from "@/lib/db/server-catalog";
+import {
+  ownMcpAdministratorFileAccessSentence,
+  ownMcpCredentialRequiredSentence,
+  ownMcpFileAccessSentence,
+  ownMcpNotOfferedSentence,
+  ownReadRootsSentence,
+} from "@/lib/own-connections/sentences";
 import type { ManagedConnection } from "@/lib/seed";
-import type { McpCaller } from "./context";
+import type { McpCaller, OwnMcpConnection } from "./context";
 
 /**
  * Whether any MCP open of a listed connection can succeed for its caller (#2252, part 2).
@@ -18,9 +26,9 @@ import type { McpCaller } from "./context";
  * type id refusal's own sentence for a type that names no provider this Studio has (FND-1), and the sentence naming the
  * refusal codes for an engine only refused provider packages name. A served record is read by its grants,
  * never by a type-id branch:
- * - its `exposable` grant first: an engine no MCP client is offered answers `MCP_ENGINE_NOT_OFFERED_TEXT`, the open's
- *   twin of the seed loader's refusal of `mcp: true` on such an engine (`refuseMcpWhereNotOffered` in
- *   src/lib/seed/types.ts), so a provider package's engine that no register row offers to MCP is refused before any
+ * - its `exposable` grant first: an engine no MCP client is offered answers `MCP_ENGINE_NOT_OFFERED_TEXT`; the seed
+ *   loader keeps such an engine's `mcp: true` as written (`packageSeedSchema` in src/lib/seed/types.ts), so this is
+ *   where it is decided, and a provider package's engine that no register row offers to MCP is refused before any
  *   word its package wrote can reach a client;
  * - then its `deniedFileAccessRefusal` grant, so only an engine that refuses a denied handle asks for a posture.
  * Neither sentence names an engine, as `list_connections` serves every engine.
@@ -29,6 +37,10 @@ import type { McpCaller } from "./context";
 /** What `list_connections` lists and `inspect_schema` answers for a connection no MCP open can serve for its caller. */
 export const MCP_CONNECTION_UNAVAILABLE_TEXT =
   "This connection is not available to MCP: its engine opens only with full file access, which Studio grants only to an admin on a seed limited to the admin role, so an operator limits this seed's roles to admin.";
+
+/** The same, for an administrator whom only the server's setting denies that access (`LIBREDB_ADMIN_FILE_ACCESS`). */
+export const MCP_ADMINISTRATOR_FILE_ACCESS_TEXT =
+  "This connection is not available to MCP: its engine opens only with full file access, which this server does not give an administrator, so an operator sets LIBREDB_ADMIN_FILE_ACCESS=full on the server.";
 
 /** What `list_connections` lists and every tool answers for a connection of an engine no MCP client is offered. */
 export const MCP_ENGINE_NOT_OFFERED_TEXT =
@@ -44,7 +56,9 @@ export const MCP_ENGINE_NOT_OFFERED_TEXT =
 export function mcpConnectionUnavailable(
   caller: McpCaller,
   connection: ManagedConnection,
-  grantsOf: (type: string) => Pick<EngineGrants, "exposable" | "deniedFileAccessRefusal"> = (type) =>
+  grantsOf: (
+    type: string,
+  ) => Pick<EngineGrants, "exposable" | "deniedFileAccessRefusal" | "confinesDeniedFileAccess"> = (type) =>
     servedEngineRecord(type).grants,
 ): string | null {
   const refusal = servedEngineRefusal(connection.type);
@@ -52,5 +66,31 @@ export function mcpConnectionUnavailable(
   const grants = grantsOf(connection.type);
   if (!grants.exposable) return MCP_ENGINE_NOT_OFFERED_TEXT;
   if (grants.deniedFileAccessRefusal === null) return null;
-  return editorExecutionContext(caller, connection).allowExternalFileAccess ? null : MCP_CONNECTION_UNAVAILABLE_TEXT;
+  const execution = editorExecutionContext(caller, connection);
+  if (fileAccessRefusal(grants, execution) === null) return null;
+  return execution.confinedAdministrator === true
+    ? MCP_ADMINISTRATOR_FILE_ACCESS_TEXT
+    : MCP_CONNECTION_UNAVAILABLE_TEXT;
+}
+
+/**
+ * Whether any MCP open of a user's own ticked connection (#3632) that passed the stored resolve's checks can succeed
+ * for its owner, read from its engine record's grants as `mcpConnectionUnavailable` reads a seed's, and worded for the
+ * owner, who changes the connection, never for an operator: an engine no MCP client is offered; one read only beneath
+ * read roots, which only a seed declares; one read only under an agent credential, where the connection sets no agent
+ * field; and one that opens only with file access the owner's role is not granted (`editorExecutionContext`). The
+ * engine is named by its record's display name. Otherwise null.
+ */
+export function ownMcpConnectionUnavailable(caller: McpCaller, connection: OwnMcpConnection): string | null {
+  const { grants, displayName } = servedEngineRecord(connection.type);
+  if (!grants.exposable) return ownMcpNotOfferedSentence(displayName);
+  if (grants.readRootsRequired) return ownReadRootsSentence(displayName);
+  if (grants.agentCredentialRequired && connection.agentUser === undefined && connection.agentPassword === undefined)
+    return ownMcpCredentialRequiredSentence(displayName);
+  if (grants.deniedFileAccessRefusal === null) return null;
+  const execution = editorExecutionContext(caller, connection);
+  if (fileAccessRefusal(grants, execution) === null) return null;
+  return execution.confinedAdministrator === true
+    ? ownMcpAdministratorFileAccessSentence(displayName)
+    : ownMcpFileAccessSentence(displayName);
 }

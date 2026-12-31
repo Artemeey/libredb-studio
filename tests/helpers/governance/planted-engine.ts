@@ -9,7 +9,7 @@
  * databases selected by the field `database` (`governedServerLevel`), which its register row grants, so a governed row
  * without a database is SERVER_LEVEL_NOT_ALLOWED: the grants a networked engine's row states.
  */
-import type { RegisterGrants } from "@libredb/grant-register";
+import type { RegisterGrants } from "@/lib/grant-register";
 import type { ProviderFunctions } from "@libredb/provider-sdk/calls";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import type { ServerCatalog } from "@/lib/db/server-catalog";
@@ -99,13 +99,11 @@ export function governedCatalog(
     const { id, grants } = engines[index] as PlantedGovernedEngine;
     return packageRow(pkg, id, { ...GOVERNED_GRANTS, ...grants });
   });
-  const refusedPackages = refused.map(
-    (id): RefusedForCatalog => ({
-      name: `acme-refused-${id}`,
-      version: "1.0.0",
-      engines: [id],
-      code: "PROVIDER_LOAD_FAILED",
-    }),
-  );
+  const refusedPackages = refused.map((id): RefusedForCatalog => ({
+    name: `acme-refused-${id}`,
+    version: "1.0.0",
+    engines: [id],
+    code: "PROVIDER_LOAD_FAILED",
+  }));
   return composeServerCatalog(admitted, refusedPackages, STUDIO_GRANT_REGISTER.withPackageRows(rows));
 }

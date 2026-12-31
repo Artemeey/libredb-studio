@@ -17,13 +17,8 @@ import { logger } from "@/lib/logger";
 import { McpConnectionContext } from "@/lib/mcp/context";
 import { MCP_CANCELLED_TEXT, MCP_NOT_VISIBLE_TEXT } from "@/lib/mcp/output";
 import { namedList } from "@/lib/agent/engine-support";
-import {
-  RUN_READ_QUERY_ENGINES,
-  RUN_READ_QUERY_TYPES,
-  RunReadQueryInputSchema,
-  runReadQuery,
-} from "../../helpers/run-read-query";
-import { runStatement, type McpStatementInput } from "@/lib/mcp/tools/run-statement";
+import { RUN_READ_QUERY_ENGINES, RUN_READ_QUERY_TYPES, runReadQuery } from "../../helpers/run-read-query";
+import { runArmStatement } from "../../helpers/run-arm-statement";
 import { mcpStatementSurface, servingStatementArms } from "@/lib/mcp/tools/statement-arms";
 import { mcpConnectionUnavailable } from "@/lib/mcp/availability";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
@@ -32,6 +27,7 @@ import type { ManagedConnection } from "@/lib/seed";
 import {
   countMethod,
   fakeTextScrub,
+  fakeUnavailable,
   pinMcpTestEnvironment,
   resetMcpTestState,
   writeSeedFile,
@@ -124,7 +120,7 @@ function direct(
   context?: McpConnectionContext,
 ) {
   const caller = context ?? new McpConnectionContext({ username: "alice", role: "admin" });
-  return runReadQuery(RunReadQueryInputSchema.parse(args) as McpStatementInput, { context: caller, signal });
+  return runReadQuery(args, { context: caller, signal });
 }
 
 /** The connection a fake that declares catalog sessions stands for: a server-level one, which `catalogChoice` reads. */
@@ -157,6 +153,7 @@ function fakeContext(
   } as ManagedConnection;
   return {
     caller: { username: "alice", role: "admin" },
+    unavailable: fakeUnavailable({ username: "alice", role: "admin" }),
     visibleConnections: async () => [connection],
     resolve: async () => connection,
     textScrub: fakeTextScrub,
@@ -304,7 +301,7 @@ describe("a connection no MCP open can serve for the caller", () => {
           getServerAuditBuffer().clear();
           const args = { connection_id: "seed:shared", max_rows: 100, timeout_ms: 30_000, [arm.argument]: "SELECT 1" };
           // oxlint-disable-next-line no-await-in-loop -- one tool after the other, each with its own audit events
-          const answer = await runStatement(arm, args as McpStatementInput, {
+          const answer = await runArmStatement(arm, args, {
             context: new McpConnectionContext(caller),
             signal: new AbortController().signal,
           });
@@ -333,6 +330,7 @@ describe("a connection no MCP open can serve for the caller", () => {
       });
       const context = {
         caller: { username: "alice", role: "admin" },
+        unavailable: fakeUnavailable({ username: "alice", role: "admin" }),
         resolve,
         textScrub: fakeTextScrub,
         statementTarget,
@@ -418,7 +416,7 @@ describe("the deadline and the signal", () => {
   });
 });
 
-describe("the audit sequence", () => {
+describe("control 3.7: the audit sequence", () => {
   // The cases of run_read_query on the fake legacy provider left with PostgreSQL's legacy provider (#3177): the stand-in
   // is LibreDB now, which run_read_query does not serve, and no legacy engine left that it serves is free to stand in. A
   // provider package SQL engine's run_read_query is held in tests/integration/mcp/run-statement-package-engine.test.ts.
@@ -461,7 +459,7 @@ describe("the audit sequence", () => {
 // is LibreDB now, which run_read_query does not serve, and no legacy engine left that it serves is free to stand in. A
 // provider package SQL engine's run_read_query is held in tests/integration/mcp/run-statement-package-engine.test.ts.
 
-describe("who wrote a refusal", () => {
+describe("control 3.43: who wrote a refusal", () => {
   const empty = { rows: [], fields: [], rowCount: 0, executionTime: 0 };
 
   // The cases of run_read_query on the fake legacy provider left with PostgreSQL's legacy provider (#3177): the stand-in
@@ -485,7 +483,7 @@ describe("who wrote a refusal", () => {
   });
 });
 
-describe("an error answer's record", () => {
+describe("control 3.43: an error answer's record", () => {
   const empty = { rows: [], fields: [], rowCount: 0, executionTime: 0 };
 
   // The cases of run_read_query on the fake legacy provider left with PostgreSQL's legacy provider (#3177): the stand-in

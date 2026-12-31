@@ -16,8 +16,7 @@ import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { logger } from "@/lib/logger";
 import { McpConnectionContext } from "@/lib/mcp/context";
 import { InspectSchemaInputSchema, inspectSchema } from "@/lib/mcp/tools/inspect-schema";
-import { RunReadQueryInputSchema, runReadQuery } from "../helpers/run-read-query";
-import type { McpStatementInput } from "@/lib/mcp/tools/run-statement";
+import { runReadQuery } from "../helpers/run-read-query";
 import {
   countMethod,
   failNextCall,
@@ -149,7 +148,7 @@ async function callTool(name: string, args: Record<string, unknown>, id: number 
   );
 }
 
-describe("a call whose decision cannot be recorded does not run", () => {
+describe("control 3.7: a call whose decision cannot be recorded does not run", () => {
   test("run_read_query never reaches queryReadOnly, and the client reads only the fixed sentence", async () => {
     failAuditLines("audit sink unavailable at the log volume");
     const reads = countMethod(FakePackageProvider.prototype, "queryReadOnly");
@@ -180,7 +179,7 @@ describe("a call whose decision cannot be recorded does not run", () => {
   });
 });
 
-describe("every refusal exit writes one event with its reason", () => {
+describe("control 3.7: every refusal exit writes one event with its reason", () => {
   test.each([
     [
       "a connection that is not visible",
@@ -220,13 +219,7 @@ describe("every refusal exit writes one event with its reason", () => {
     const controller = new AbortController();
     controller.abort();
     const context = new McpConnectionContext({ username: "alice", role: "admin" });
-    await runReadQuery(
-      RunReadQueryInputSchema.parse({ connection_id: "seed:shop", sql: "SELECT 1" }) as McpStatementInput,
-      {
-        context,
-        signal: controller.signal,
-      },
-    );
+    await runReadQuery({ connection_id: "seed:shop", sql: "SELECT 1" }, { context, signal: controller.signal });
     expect(mcpLines()).toEqual([expect.objectContaining({ route: "mcp/decision", reason: "mcp_cancelled" })]);
   });
 
@@ -256,7 +249,7 @@ describe("every refusal exit writes one event with its reason", () => {
   });
 });
 
-describe("the SDK's argument refusals are recorded by the route", () => {
+describe("control 3.7: the SDK's argument refusals are recorded by the route", () => {
   test.each([
     ["run_read_query", { connection_id: "seed:shop", sql: "SELECT 1", max_rows: 999 }],
     ["inspect_schema", {}],
@@ -288,7 +281,7 @@ describe("the SDK's argument refusals are recorded by the route", () => {
   });
 });
 
-describe("what the trail records", () => {
+describe("control 3.7: what the trail records", () => {
   test.each(["seed:shop\nFORGED AUDIT LINE", "https://evil.example/seed:shop", `seed:${"x".repeat(10_000)}`])(
     "a connection id holding %# appears in no audit line",
     async (connectionId) => {

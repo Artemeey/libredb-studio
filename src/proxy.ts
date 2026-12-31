@@ -2,17 +2,18 @@ import { WORKSPACE_OWNER_HEADER, getBasePath, withBasePath } from "@/lib/config/
 import { ApiErrorCode } from "@/lib/api/error-codes";
 import { NextRequest, NextResponse } from "next/server";
 import { jwtVerify } from "jose";
-import { AGENT_DRIVE_HEADER, AGENT_DRIVE_PATH, verifyAgentDriveToken } from "@/lib/agent/drive-token";
 import { clientAddress } from "@/lib/api/client-address";
 import { checkOrigin } from "@/lib/api/origin-check";
 import { SESSION_COOKIE, cookieScope, secureCookieDecision } from "@/lib/auth-cookies";
 import { consumeRateLimit } from "@/lib/api/rate-limit";
+import { type SessionIdentity, sessionPrincipal } from "@/lib/session-principal";
 import { emitAuditEvent, MAX_AUDIT_FIELD_LENGTH } from "@/lib/audit";
 import { readLaunchConfig } from "@/lib/launch/config";
 import { logger } from "@/lib/logger";
 import { auditMcpDenial, authenticateMcpRequest } from "@/lib/mcp/bearer";
-import { MCP_PATH } from "@/lib/mcp/config";
-import { mcpOriginHostRefusal } from "@/lib/mcp/origin-policy";
+import { MCP_ROUTE_METHODS, mcpSetInEnvironment } from "@/lib/mcp/config";
+import { MCP_PATH } from "@/lib/mcp/setting-rules";
+import { mcpOriginHostRefusal, mcpOriginRefusal } from "@/lib/mcp/origin-policy";
 import { authenticateBearer, type BearerAuthentication } from "@/lib/oidc-bearer";
 import { getJwtSecret } from "@/lib/config/auth-env";
 import { readOidcAutoRedirect } from "@/lib/config/oidc-auto-redirect";
@@ -146,8 +147,8 @@ export async function proxy(request: NextRequest) {
   // The MCP endpoint (#246). Matched before the cookie is read, so the session cookie is never
   // consulted on this path: an MCP client authenticates with a scoped bearer token of its own,
   // and a browser cannot attach one on its own. The exact match keeps /api/mcp/token, which mints
-  // those tokens for a signed-in user, on the ordinary session path below. The route verifies all
-  // of this again: middleware is an optimisation, not the authorization boundary.
+  // those tokens for a signed-in user, on the ordinary session path below. The route runs every
+  // check of mcpGate itself: middleware is an optimisation, not the authorization boundary.
   if (pathname === MCP_PATH) {
     return withSecurityHeaders(await mcpGate(request));
   }
@@ -179,18 +180,6 @@ export async function proxy(request: NextRequest) {
     // No valid token: the identity provider when OIDC_AUTO_REDIRECT asks for it, the OpenShift login route in openshift
     // sign-in mode, else the login page
     return withSecurityHeaders(oidcAutoRedirect(request) ?? openShiftAutoRedirect(request) ?? NextResponse.next());
-  }
-
-  // The agent runtime's drive callback (#329). It is deliberately NOT on the public list
-  // below: an exemption is path-shaped, so anything that can reach the port would get in.
-  // The caller presents a single-purpose, short-lived credential instead, minted by this
-  // server, naming one run and granting nothing else - so this branch can only ever ADMIT
-  // a request that already proved it holds one, never widen what an unauthenticated caller
-  // may reach. Without one the request falls through to the ordinary session handling
-  // below, and the route re-verifies the credential itself: middleware is an optimisation,
-  // not the authorization boundary (see src/lib/api/require-session.ts).
-  if (pathname === AGENT_DRIVE_PATH && (await verifyAgentDriveToken(request.headers.get(AGENT_DRIVE_HEADER)))) {
-    return withSecurityHeaders(NextResponse.next());
   }
 
   // Under governance, under OIDC, or with a broken launch configuration, no launch can sign anyone in
@@ -253,7 +242,7 @@ export async function proxy(request: NextRequest) {
     const { payload } = await jwtVerify(token, jwtSecret());
     const role = payload.role as string;
 
-    const ownerMismatch = workspaceOwnerMismatch(request, payload.username);
+    const ownerMismatch = workspaceOwnerMismatch(request, payload as unknown as SessionIdentity);
     if (ownerMismatch !== null) return withSecurityHeaders(ownerMismatch);
 
     // RBAC: /admin only for admin
@@ -262,10 +251,10 @@ export async function proxy(request: NextRequest) {
       // token this server signed bounds how many IDENTITIES reach this branch, not how many
       // requests each one makes: one session, stolen or not, can poll /admin in a loop, and every
       // line would both fill a container log volume and evict real events from the 1000-entry ring
-      // the admin UI reads. Keyed on the username, not the address, so rotating `X-Forwarded-For`
+      // the admin UI reads. Keyed on the session's principal, not the address, so rotating `X-Forwarded-For`
       // buys no extra lines. The REDIRECT stays unconditional; only its record is bounded.
       const username = (payload.username as string) || "unknown";
-      const notice = consumeRateLimit("anon", username);
+      const notice = consumeRateLimit("anon", sessionPrincipal({ ...payload, username }));
       // Isolated in its own try/catch for the same reason as every other emit here - the redirect
       // is already decided.
       if (notice.allowed || notice.tripped) {
@@ -296,11 +285,11 @@ export async function proxy(request: NextRequest) {
 /**
  * A tab that claimed the browser copy names that account on every request (docs/STORAGE.md). One that names a different
  * account than the session's is answered here, before any route runs, and the tab reloads to claim the copy again. A
- * request without the header (MCP, the agent drive callback, an external client, local mode) is not checked.
+ * request without the header (MCP, an external client, local mode) is not checked.
  */
-function workspaceOwnerMismatch(request: NextRequest, username: unknown): NextResponse | null {
+function workspaceOwnerMismatch(request: NextRequest, session: SessionIdentity): NextResponse | null {
   const claimed = request.headers.get(WORKSPACE_OWNER_HEADER);
-  if (claimed === null || decodedOwner(claimed) === username) return null;
+  if (claimed === null || decodedOwner(claimed) === sessionPrincipal(session)) return null;
   return NextResponse.json(WORKSPACE_OWNER_MISMATCH_BODY, { status: 409 });
 }
 
@@ -337,7 +326,7 @@ async function apiBearer(request: NextRequest, pathname: string): Promise<TakenB
  */
 function bearerAnswer(request: NextRequest, pathname: string, bearer: TakenBearer): NextResponse {
   if (bearer.kind === "authenticated") {
-    return workspaceOwnerMismatch(request, bearer.session.username) ?? NextResponse.next();
+    return workspaceOwnerMismatch(request, bearer.session) ?? NextResponse.next();
   }
   if (bearer.kind === "fault") {
     logger.error("Could not verify a bearer access token", bearer.error, { route: "proxy" });
@@ -426,14 +415,25 @@ function signInRequired(request: NextRequest, pathname: string, error: string): 
 
 /**
  * Origin on every method, Host on a loopback bind, then the bearer, each refusal audited by the
- * helper the route uses too. A request that passes continues to the route, as the drive path does.
+ * helper the route uses too. A request that passes continues to the route.
+ *
+ * The environment alone decides whether the proxy judges a request: it checks the Host and the
+ * bearer only while both the address and the token label are there. Otherwise the route decides,
+ * with the same answers and the same audit lines. The proxy keeps every check for a method the
+ * route does not serve, and goes by the settings in memory for it, stored ones included, without
+ * having the store checked: Next.js answers those itself, without calling the route. It also
+ * answers a request in the form of a page prefetch, a page data request or a WebSocket upgrade, and
+ * does not show the proxy that form, so such a request gets no 401 once the route decides, and
+ * reaches no handler.
  */
 async function mcpGate(request: NextRequest): Promise<NextResponse> {
-  const refusal = mcpOriginHostRefusal(request);
+  const decides = mcpSetInEnvironment() || !MCP_ROUTE_METHODS.has(request.method);
+  const refusal = decides ? mcpOriginHostRefusal(request) : mcpOriginRefusal(request);
   if (refusal !== null) {
     auditMcpDenial(request, refusal.reason);
     return asNextResponse(refusal.response);
   }
+  if (!decides) return NextResponse.next();
   const authentication = await authenticateMcpRequest(request);
   if (authentication.kind === "denied") auditMcpDenial(request, authentication.reason);
   if (authentication.kind !== "authenticated") return asNextResponse(authentication.response);

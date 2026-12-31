@@ -1,17 +1,18 @@
 /**
  * The function table slots Studio calls a package's function for:
- * every one of the forty-one slots the SDK's function table serves (`FUNCTION_TABLE_SLOTS`), the thirteen of an
- * engine's agent overlay, its statement language's request reader, the four request functions of its editor's dialect
+ * every one of the forty-four slots the SDK's function table serves (`FUNCTION_TABLE_SLOTS`), the fifteen of an
+ * engine's agent overlay, its statement language's request reader, the five request functions of its editor's dialect
  * row, the two of its SQL statement facts, its connection string's seed check, its SQL text's command redaction
  * reader, its statement language's confirmation reader, its connection import's reader, its statement language's
  * recommendation card check, its connection string's paste reader, the four SQL writing and six migration DDL
  * functions of its own a package's engine may name, its container discovery's function, its statement language's
  * inventory check, its resource discovery's function, and its plan's statement function and renderer, each of which
- * ./package-functions binds: the twelve `callPackageFunction` calls for the agent overlay's dialect, the four catalog
+ * ./package-functions binds: the fourteen `callPackageFunction` calls for the agent overlay's dialect, the four catalog
  * composers, the schema fold, the catalog read retry's match and
- * rewrite, the row mapper, the two profile shape tests, the statistics builder and the capture builder; the request
- * reader `readPackageRequest` calls; the four request functions of the editor's dialect row, the tree click's, Generate
- * Query's, a row action's and Generate Count Query's, and the two of the SQL statement facts, the tree click's and
+ * rewrite, the row mapper, the two profile shape tests, the statistics builder, the capture builder and the
+ * composer and builder of the column values; the request
+ * reader `readPackageRequest` calls; the five request functions of the editor's dialect row, the tree click's, Generate
+ * Query's, a row action's, Generate Count Query's and Generate Test Data's, and the two of the SQL statement facts, the tree click's and
  * Generate Query's, `callPackageFunction` calls for ./dialect-requests; the seed check `checkPackageSeed` calls for the
  * seed load (src/lib/seed/types.ts); the command redaction reader `readPackageKeptStatement` calls for the query event
  * log (src/lib/db/sql-grammar/statement-redaction.ts); the confirmation reader `readPackageConfirmation` calls for the
@@ -39,8 +40,8 @@
  */
 import type { AnsweredFunctionSlot } from "@libredb/provider-sdk/calls";
 
-/** The slots Studio binds, in the order of the SDK's slots; each is typed as one whose answer form the SDK states. */
-export const BOUND_FUNCTION_SLOTS: readonly AnsweredFunctionSlot[] = Object.freeze([
+/** The slots Studio binds, in the order of the SDK's slots; each is checked to be one whose answer form the SDK states. */
+export const BOUND_FUNCTION_SLOTS = Object.freeze([
   "/agent/overlay/dialect/catalogRead/compose/columns",
   "/agent/overlay/dialect/catalogRead/compose/relations",
   "/agent/overlay/dialect/catalogRead/compose/indexes",
@@ -82,4 +83,10 @@ export const BOUND_FUNCTION_SLOTS: readonly AnsweredFunctionSlot[] = Object.free
   "/editor/plan/statement",
   "/editor/plan/render",
   "/agent/overlay/dialect/planReading/summarise",
-]);
+  "/editor/dialect/requestFunctions/insert",
+  "/agent/overlay/dialect/columnValues/compose",
+  "/agent/overlay/dialect/columnValues/build",
+] as const satisfies readonly AnsweredFunctionSlot[]);
+
+/** A slot Studio binds a function at (`BOUND_FUNCTION_SLOTS`). */
+export type BoundFunctionSlot = (typeof BOUND_FUNCTION_SLOTS)[number];

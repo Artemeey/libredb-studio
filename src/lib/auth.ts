@@ -17,6 +17,7 @@ import { AuthConfigError } from "@/lib/auth-errors";
 import { storedAccountAllows } from "@/lib/local-accounts";
 import { authenticateBearer } from "@/lib/oidc-bearer";
 import { openShiftRecordCheck } from "@/lib/openshift-auth/session";
+import { type OWNER_RULE, ownerRuleMissing } from "@/lib/storage/owner-key";
 import { type CookieScope, SESSION_COOKIE, cookieDeletion, cookieScope } from "@/lib/auth-cookies";
 import { studioCookie } from "@/lib/studio-cookie";
 
@@ -29,7 +30,7 @@ export { isLoopbackHost, readCookieSecureOverride, resetCookieSecurityWarning } 
 //
 // The result is deliberately NOT memoized. The reader is stateless (auth-env.ts), a
 // TextEncoder pass is nothing next to the HMAC that follows, and the other consumers
-// (oidc.ts, drive-token.ts, storage/encryption.ts) all call it fresh. A module-level
+// (oidc.ts, storage/encryption.ts) all call it fresh. A module-level
 // cache would hold only SUCCESSFUL reads, so any earlier signature in the process
 // would answer before the guard ran — silently unobservable in production and, in a
 // shared-process test run, the reason the config-guard cases could not fail.
@@ -44,6 +45,8 @@ export interface UserPayload {
    * compared with that account's current value on every request. Env and OIDC sessions omit it.
    */
   sessionVersion?: number;
+  /** When the person signed in, in whole seconds: a session issued again without a sign-in keeps it, unlike `iat`. */
+  signedInAt?: number;
   /**
    * The ID token's `sub`, set only on sessions the OIDC callback mints; password, passkey and
    * launch sessions omit it. A private name, because the registered `sub` already holds the
@@ -52,6 +55,11 @@ export interface UserPayload {
   idpSubject?: string;
   /** The ID token's `iss`, set together with `idpSubject`. */
   idpIssuer?: string;
+  /**
+   * Set only on sessions the OIDC callback mints after it offered the earlier storage keys the ID token names
+   * (src/lib/storage/legacy-owner.ts). Where those offers are kept, a cookie session without it signs in once more.
+   */
+  ownerRule?: typeof OWNER_RULE;
   /**
    * Set only on sessions openshift sign-in mints (src/lib/openshift-auth/), where `idpSubject` is the user's uid and
    * `idpIssuer` the OAuth issuer: the random key of the server-side record that holds the user's access token. Never
@@ -70,9 +78,16 @@ export interface UserPayload {
   claimRoles?: string[];
 }
 
-export async function signJWT(payload: UserPayload, lifetimeSeconds = sessionTtlSeconds()) {
-  // One clock reading for both claims, so exp minus iat is exactly the lifetime.
-  const issuedAt = Math.floor(Date.now() / 1000);
+function nowSeconds(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+/** One clock reading, `issuedAt`, sets both `iat` and `exp`, so exp minus iat is exactly the lifetime. */
+export async function signJWT(
+  payload: UserPayload,
+  lifetimeSeconds = sessionTtlSeconds(),
+  issuedAt: number = nowSeconds(),
+) {
   return await new SignJWT({ ...payload })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt(issuedAt)
@@ -141,9 +156,9 @@ export async function readSession(): Promise<SessionReading> {
   const session = await verifyJWT(token);
   if (!session) return { kind: "anonymous" };
   // The token is valid for 24 hours whatever happens to the account, so a stored account is read
-  // again here: disabled, deleted, demoted or password-reset means this session is over. A registry
-  // that cannot be read reports an outage (store_unavailable) rather than refusing a valid session
-  // or clearing its cookie (#1942).
+  // again here: disabled, deleted, given another role, password-reset or with a passkey removed
+  // means this session is over. A registry that cannot be read reports an outage (store_unavailable)
+  // rather than refusing a valid session or clearing its cookie (#1942).
   let allowed: boolean;
   try {
     allowed = await storedAccountAllows(session);
@@ -171,6 +186,13 @@ async function sessionWithRecord(
   if (authProvider() === "openshift") return openShiftSessionWithRole(cookieStore, session, marker);
   // A session openshift sign-in minted reads as signed out in every other mode: no marker, the cookie cleared.
   if (session.sessionHandle !== undefined) return null;
+  // In oidc mode the identity provider is the only sign-in, so a session without its subject, such as one minted in
+  // local mode before a switch to oidc, reads as signed out. Checked here, on the cookie, and not in
+  // storedAccountAllows(), which also answers for MCP tokens (src/lib/mcp/account-check.ts), and those carry no subject.
+  if (authProvider() === "oidc" && !session.idpSubject) return null;
+  // Minted before the callback offered this user's earlier storage keys, so it signs in once more, whatever its age.
+  // Checked here for the same reason; a bearer session reaches neither check and is filed under its subject as it is.
+  if (ownerRuleMissing(session)) return null;
   if (!accessReviewEnabled()) return session;
   // With the Kubernetes access review on, no review runs without the groups record of the session's subject, which
   // only this process's memory holds: a session that lost it signs in again, and one without a subject has none
@@ -276,24 +298,9 @@ function retryMarkerCookie(): Promise<CookieScope> {
   return studioCookie(ACCESS_REVIEW_RETRY_COOKIE, getBasePath() || "/");
 }
 
-export async function login(
-  role: Role,
-  username?: string,
-  sessionVersion?: number,
-  identity?: { subject: string; issuer: string; sessionHandle?: string },
-  claimRoles?: string[],
-  lifetimeSeconds?: number,
-) {
-  // Only the OIDC and OpenShift callbacks pass an identity, so every other sign-in signs exactly the claims it did
-  // before; only the OpenShift callback passes a session handle and a lifetime (the token's expiry caps it).
-  const idp = identity ? { idpSubject: identity.subject, idpIssuer: identity.issuer } : {};
-  const handle = identity?.sessionHandle === undefined ? {} : { sessionHandle: identity.sessionHandle };
-  const claims = claimRoles && claimRoles.length > 0 ? { claimRoles } : {};
-  const lifetime = lifetimeSeconds ?? sessionTtlSeconds();
-  const token = await signJWT(
-    { role, username: username || role, sessionVersion, ...idp, ...handle, ...claims },
-    lifetime,
-  );
+/** Signs the session and sets its cookie, both for `lifetime` seconds from `issuedAt`. */
+async function issueSession(payload: UserPayload, lifetime: number, issuedAt: number): Promise<void> {
+  const token = await signJWT(payload, lifetime, issuedAt);
   const cookieStore = await cookies();
   const scope = await sessionCookie();
   cookieStore.set(scope.name, token, {
@@ -308,6 +315,45 @@ export async function login(
     path: scope.path,
   });
   deletePlainSessionCookie(cookieStore, scope);
+}
+
+/** Issues the session of someone who has just signed in. After any other event the session is renewed (renewSession). */
+export async function login(
+  role: Role,
+  username?: string,
+  sessionVersion?: number,
+  identity?: { subject: string; issuer: string; sessionHandle?: string; ownerRule?: typeof OWNER_RULE },
+  claimRoles?: string[],
+  lifetimeSeconds?: number,
+) {
+  // Only the OIDC and OpenShift callbacks pass an identity, so every other sign-in signs none of its claims; only the
+  // OpenShift callback passes a session handle and a lifetime (the token's expiry caps it).
+  const idp = identity ? { idpSubject: identity.subject, idpIssuer: identity.issuer } : {};
+  const handle = identity?.sessionHandle === undefined ? {} : { sessionHandle: identity.sessionHandle };
+  const rule = identity?.ownerRule === undefined ? {} : { ownerRule: identity.ownerRule };
+  const claims = claimRoles && claimRoles.length > 0 ? { claimRoles } : {};
+  const lifetime = lifetimeSeconds ?? sessionTtlSeconds();
+  const signedInAt = nowSeconds();
+  await issueSession(
+    { role, username: username || role, sessionVersion, signedInAt, ...idp, ...handle, ...rule, ...claims },
+    lifetime,
+    signedInAt,
+  );
+}
+
+/**
+ * Issues the caller's own session again after a change of their account ended the others. That is no sign-in, so the
+ * new session keeps the time of the sign-in, when the old one names it, and the old one's end.
+ */
+export async function renewSession(
+  session: UserPayload & { readonly exp?: number },
+  role: Role,
+  sessionVersion: number,
+): Promise<void> {
+  const { username, signedInAt, exp } = session;
+  if (typeof exp !== "number") throw new Error("The session carries no end, so it cannot be issued again");
+  const issuedAt = nowSeconds();
+  await issueSession({ role, username, sessionVersion, signedInAt }, exp - issuedAt, issuedAt);
 }
 
 export async function logout() {

@@ -42,6 +42,11 @@
       "minimum": 1,
       "description": "Number of replicas"
     },
+    "maxOldSpaceSizeMiB": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "V8's old-space limit in MiB (--max-old-space-size), set with resources.limits.memory from docs/HELM_CHART.md, \"15. Heap limit\""
+    },
     "image": {
       "type": "object",
       "properties": {
@@ -169,8 +174,8 @@
         },
         "storageProvider": {
           "type": "string",
-          "enum": ["local", "sqlite", "postgres"],
-          "description": "Storage provider"
+          "enum": ["local", "sqlite", "libredb", "postgres"],
+          "description": "Storage provider. libredb runs one replica only and needs an application image after 2.7.0; 2.7.0 does not know it"
         },
         "authBootstrap": {
           "type": "string",
@@ -183,11 +188,15 @@
         },
         "passkeyOrigin": {
           "type": "string",
-          "description": "PASSKEY_ORIGIN for the app: the public origin people open Studio at (scheme, host and optional port, no path), such as https://studio.example.com. Empty (default) writes nothing and passkeys stay off. Needs storageProvider sqlite or postgres, local auth, and an application image that includes passkey sign-in (#785); appVersion 0.17.0 does not read it. The app validates the value"
+          "description": "PASSKEY_ORIGIN for the app: the public origin people open Studio at (scheme, host and optional port, no path), such as https://studio.example.com. Empty (default) writes nothing and passkeys stay off. Needs storageProvider sqlite, libredb or postgres, local auth, and an application image that includes passkey sign-in (#785); appVersion 0.17.0 does not read it. The app validates the value"
         },
         "storageSqlitePath": {
           "type": "string",
           "description": "SQLite database file path"
+        },
+        "storageLibredbPath": {
+          "type": "string",
+          "description": "LibreDB database file path, written to STORAGE_LIBREDB_PATH only with storageProvider libredb"
         },
         "llmProvider": {
           "type": "string",
@@ -207,9 +216,20 @@
           "enum": ["", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
           "description": "LLM_MODEL_EFFORT, the reasoning effort for llmProvider openai only. Empty (default) writes nothing and the model keeps its own default. Which values a model takes is the model's own (GPT-6.1 Sol has no none), and the app refuses the variable with any other provider. Needs an application image after 1.0.0; 1.0.0 does not read it"
         },
+        "llmContextWindow": {
+          "oneOf": [
+            { "type": "string", "pattern": "^([1-9][0-9]*)?$" },
+            { "type": "integer", "minimum": 1 }
+          ],
+          "description": "LLM_CONTEXT_WINDOW, how many tokens the agent may count on. Empty (default) writes nothing and the agent uses the window the model server states. It lowers a served window and never raises one"
+        },
         "oidcIssuer": {
           "type": "string",
           "description": "OIDC issuer URL"
+        },
+        "oidcPublicUrl": {
+          "type": "string",
+          "description": "OIDC_PUBLIC_URL: the browser-facing http(s) URL with config.basePath as its path and no credentials, query or fragment; empty writes nothing and the origin comes from the request"
         },
         "oidcScope": {
           "type": "string",
@@ -252,6 +272,11 @@
           "type": ["boolean", "null"],
           "description": "ALLOW_CUSTOM_CONNECTIONS: null (default) writes nothing and the app keeps custom connections on, false switches them off so only seed connections open, true writes true; governance refuses true"
         },
+        "aiOnUserConnections": {
+          "type": "boolean",
+          "default": false,
+          "description": "LIBREDB_AI_ON_USER_CONNECTIONS: false (default) writes nothing and it stays off unless an administrator turns it on under Admin, Settings, true lets Agent, Plan and MCP use a connection a user keeps in server storage, each user reaching only their own"
+        },
         "seedLiteralValues": {
           "type": "boolean",
           "default": false,
@@ -291,7 +316,7 @@
         },
         "allowedEngines": {
           "type": "string",
-          "description": "GOVERNANCE_ALLOWED_ENGINES (comma-separated engine type ids): empty (default) writes nothing and the app keeps its default list"
+          "description": "GOVERNANCE_ALLOWED_ENGINES (comma-separated engine type ids): the engines Studio admits from the governance source; required when governance.enabled=true"
         }
       }
     },
@@ -313,7 +338,7 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Serve /api/mcp: false (default) writes no LIBREDB_MCP_* variable; true writes all four as strings and requires url and tokenLabel"
+          "description": "Serve /api/mcp: false (default) writes no LIBREDB_MCP_* variable and MCP stays off unless an administrator turns it on under Admin, Settings; true writes all four as strings and requires url and tokenLabel"
         },
         "url": {
           "type": "string",
@@ -328,6 +353,66 @@
           "minimum": 1,
           "maximum": 365,
           "description": "Days a minted MCP token stays valid"
+        }
+      }
+    },
+    "providers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "install": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Install the provider set into an emptyDir from an init container before the server starts; false (default) renders nothing of this block"
+            },
+            "set": {
+              "type": "object",
+              "description": "The provider set, a libredb.provider-set/1 document; the render fails when enabled and it names no package"
+            },
+            "grants": {
+              "type": "array",
+              "items": { "type": "object" },
+              "description": "The operator's grant rows, passed to the installer as --grants; empty grants nothing"
+            },
+            "sizeLimit": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Size limit of the emptyDir the set is installed into"
+            },
+            "resources": {
+              "type": "object",
+              "description": "The install-providers init container's resources"
+            }
+          }
+        },
+        "screen": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Install provider packages from the admin screen: LIBREDB_PROVIDER_INSTALL=store, the set kept in the server store and installed into an emptyDir at every boot; false (default) renders nothing of this block"
+            },
+            "directory": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "sizeLimit": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(Ki|Mi|Gi|Ti)$",
+                  "description": "Size limit of the emptyDir the boot installs the provider set into, such as 256Mi"
+                }
+              }
+            },
+            "grants": {
+              "type": "array",
+              "items": { "type": "object" },
+              "description": "The operator's grant rows, mounted as LIBREDB_PROVIDER_GRANTS_FILE; empty grants nothing"
+            }
+          }
         }
       }
     },

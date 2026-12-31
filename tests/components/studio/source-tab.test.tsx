@@ -96,12 +96,12 @@ let capturedSourceViewProps: Record<string, unknown> = {};
 /** The ACTIVE Source tab's source state, once per viewer render, keyed by its address. */
 const sourceViewStates: Array<{ path: unknown; document: unknown; failure: unknown; readAtToken: unknown }> = [];
 mock.module("@/components/object-source", () => {
-  /* eslint-disable @typescript-eslint/no-require-imports */
+  /* oxlint-disable typescript/no-require-imports */
   const React = require("react");
   const { ObjectSourceView } = require("@/components/object-source/ObjectSourceView");
   const applier = require("@/components/object-source/source-applier");
   const reader = require("@/components/object-source/source-reader");
-  /* eslint-enable @typescript-eslint/no-require-imports */
+  /* oxlint-enable typescript/no-require-imports */
   return {
     ...applier,
     ...reader,
@@ -122,18 +122,16 @@ let capturedSidebarProps: Record<string, unknown> = {};
 let capturedPaletteProps: Record<string, unknown> = {};
 let capturedMobileHeaderProps: Record<string, unknown> = {};
 let capturedBottomPanelProps: Record<string, unknown> = {};
-let capturedAgentRailProps: Record<string, unknown> = {};
+let capturedAgentPanelProps: Record<string, unknown> = {};
 
 /*
- * The agent rail is ABSENT unless the server says the runtime is on, so round 2's finding 1
- * cannot be reached at all with the real probe hook: `useAgentCapability` starts false and
- * this suite answers `{}` to every fetch it does not recognise. The rail's two statement
- * entry points are part of the same class as the palette's, so the flag is turned on for the
- * test that drives them and left off everywhere else, which keeps every other test in this
- * file mounting the shell it was written against.
+ * The agent's panel is absent unless the server says that it answers questions, so the answer is turned on for the tests
+ * that open one of its queries and left off everywhere else.
  */
 let agentCapabilityAnswer = false;
-mock.module("@/hooks/use-agent-capability", () => ({ useAgentCapability: () => agentCapabilityAnswer }));
+mock.module("@/hooks/use-agent-capability", () => ({
+  useAgentCapability: () => ({ enabled: agentCapabilityAnswer, missing: null }),
+}));
 
 mock.module("@/hooks/use-auth", () => ({
   useAuth: () => ({ user: { username: "admin", role: "admin" }, isAdmin: true, handleLogout: () => {} }),
@@ -176,6 +174,7 @@ const pgConn = { id: "c1", type: "postgres" as const, name: "TestPG", host: "loc
 const connectionManagerAnswer = {
   connections: [pgConn],
   servedSeeds: { loaded: true, seeds: [] },
+  ownConnections: { state: "pending" },
   /*
    * Typed nullable and RESET in `beforeEach`, because one test deletes the active connection
    * out from under an open Source tab. The object identity has to stay the same across renders
@@ -206,7 +205,6 @@ mock.module("@/hooks/use-connection-manager", () => ({
 }));
 
 const mockExecuteQuery = mock(() => {});
-const mockExecuteHandedOverStatement = mock((...args: unknown[]) => args);
 
 const queryExecutionAnswer = {
   bottomPanelMode: "results",
@@ -216,12 +214,8 @@ const queryExecutionAnswer = {
   cancelQuery: () => {},
   forceExecuteQuery: () => {},
   proceedSafetyCheck: () => {},
-  executeHandedOverStatement: mockExecuteHandedOverStatement,
   safetyCheckQuery: null,
   setSafetyCheckQuery: () => {},
-  unlimitedWarningOpen: false,
-  setUnlimitedWarningOpen: () => {},
-  handleUnlimitedQuery: () => {},
   handleLoadMore: () => {},
 };
 
@@ -256,8 +250,13 @@ const storageSyncAnswer = {
   isServerMode: false,
   isSyncing: false,
   isReady: true,
+  hasServerRows: true,
   lastSyncedAt: null,
   syncError: null,
+  hold: null,
+  refusedKeys: [],
+  checkHold: async () => {},
+  flush: async () => ({ ok: true }),
 };
 mock.module("@/hooks/use-storage-sync", () => ({ useStorageSync: () => storageSyncAnswer }));
 
@@ -327,9 +326,10 @@ mock.module("@/components/SaveQueryModal", () => ({
     return null;
   },
 }));
-mock.module("@/components/agent/AgentRail", () => ({
-  AgentRail: (props: Record<string, unknown>) => {
-    capturedAgentRailProps = props;
+mock.module("@/components/agent/AgentPanel", () => ({
+  AgentNotSetUp: () => null,
+  AgentPanel: (props: Record<string, unknown>) => {
+    capturedAgentPanelProps = props;
     return null;
   },
 }));
@@ -348,7 +348,7 @@ mock.module("@/components/QueryEditor", () => {
 // ladder is one of the four things this file exists to check, and a stubbed tab bar draws no
 // icon at all: the mutation that removes the Source arm would then kill nothing.
 mock.module("@/components/studio/index", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const { StudioTabBar } = require("@/components/studio/StudioTabBar");
   return {
     StudioMobileHeader: (props: Record<string, unknown>) => {
@@ -480,6 +480,12 @@ let releaseApply: (() => void) | undefined;
 let releaseRequest: ((text: string) => void) | undefined;
 /** The bodies the shell posted to the object request route, in order. */
 let requestBodies: Record<string, unknown>[] = [];
+/** What the shell asked the content route for, in order. */
+let downloads: Record<string, unknown>[] = [];
+/** What the page asked of an object's content without taking it: whether it is an image. */
+let contentAsks: Record<string, unknown>[] = [];
+/** What the upload route was asked, a file's bytes left out. */
+let uploads: Record<string, unknown>[] = [];
 
 const realFetch = globalThis.fetch;
 
@@ -508,6 +514,21 @@ function installFetch(): void {
         releaseRequest = (answer) => resolve(Response.json({ text: answer }));
       });
     }
+    if (text.includes("/api/db/objects/content")) {
+      const { path, kind, action } = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      (action === "stat" ? contentAsks : downloads).push({ path, kind, action });
+      return Response.json({ error: "No such object." }, { status: 409 });
+    }
+    if (text.includes("/api/db/objects/upload")) {
+      const { body } = init ?? {};
+      const asked = JSON.parse(String(body instanceof FormData ? body.get("request") : body)) as Record<
+        string,
+        unknown
+      >;
+      uploads.push(asked);
+      if (asked.action === "whole") return Response.json({ size: asked.size, notices: [] });
+      return Response.json({ token: "look-1", there: null, maxBytes: 1024, partBytes: 1024 });
+    }
     if (text.includes("/api/db/objects/source")) {
       const body = JSON.parse(String(init?.body ?? "{}")) as { path?: unknown; kind?: unknown };
       sourceReads.push({ path: body.path, kind: body.kind });
@@ -535,6 +556,11 @@ function iconOf(element: HTMLElement): string {
   return [...(svg?.classList ?? [])].find((name) => name.startsWith("lucide-")) ?? "none";
 }
 
+/** The agent's "Open in new tab". */
+function openFromAgent(sql: string): void {
+  (capturedAgentPanelProps.host as { onOpenInTab: (statement: string) => void }).onOpenInTab(sql);
+}
+
 function tabNames(): string[] {
   return screen.getAllByRole("tab").map((tab) => tab.textContent ?? "");
 }
@@ -560,7 +586,7 @@ beforeEach(() => {
   capturedPaletteProps = {};
   capturedMobileHeaderProps = {};
   capturedBottomPanelProps = {};
-  capturedAgentRailProps = {};
+  capturedAgentPanelProps = {};
   capturedSourceViewProps = {};
   agentCapabilityAnswer = false;
   capabilitiesOverride = { objectKinds: KINDS };
@@ -576,12 +602,14 @@ beforeEach(() => {
   releaseApply = undefined;
   releaseRequest = undefined;
   requestBodies = [];
+  downloads = [];
+  contentAsks = [];
+  uploads = [];
   mockToast.mockClear();
   connectionManagerAnswer.activeConnection = pgConn;
   connectionManagerAnswer.activeAwaitsUse = false;
   connectionManagerAnswer.markActiveUsed.mockClear();
   mockExecuteQuery.mockClear();
-  mockExecuteHandedOverStatement.mockClear();
   installFetch();
 });
 
@@ -938,38 +966,40 @@ describe("no statement runs while the tab on screen is a definition", () => {
     expect(screen.queryByTestId("query-editor")).toBeNull();
   });
 
-  test("the agent rail's Apply and Run write into a query tab and never into a Source tab", async () => {
-    /*
-     * The rail is the one entry point in this class that both WRITES and EXECUTES: `onRunStatement`
-     * puts the statement on the active tab and then sends it to the hand-over route. Over a Source
-     * tab that is a statement running while the pane shows a read-only definition, with nothing on
-     * screen saying what ran.
-     */
+  test("a migration opened from Schema Diff adds one active query tab and runs nothing (#3592)", async () => {
+    // From a Source tab too: the migration gets a tab of its own, so the definition on screen is not written over.
+    render(<Studio />);
+    await openSourceTab();
+    fire(capturedBottomPanelProps, "onOpenMigrationInEditor", "DROP TABLE app.orders;");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("DROP TABLE app.orders;"),
+    );
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    expect(mockExecuteQuery).not.toHaveBeenCalled();
+  });
+
+  test("a query of the agent opens in a tab of its own, over a query tab and over a Source tab, changes neither and is not run", async () => {
     agentCapabilityAnswer = true;
     render(<Studio />);
-    // The control, on the ordinary tab: both reach the editor, and Run also runs.
-    fire(capturedAgentRailProps, "onApplyStatement", "SELECT 5;");
+    fire(capturedPaletteProps, "onLoadSavedQuery", "SELECT typed;");
+    await waitFor(() => expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("SELECT typed;"));
+
+    act(() => openFromAgent("SELECT 5;"));
     await waitFor(() => expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("SELECT 5;"));
-    act(() => (capturedAgentRailProps.onRunStatement as (sql: string, runId: string) => void)("SELECT 6;", "run-1"));
-    await waitFor(() => expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("SELECT 6;"));
-    expect(mockExecuteHandedOverStatement).toHaveBeenCalledTimes(1);
-    // The run's own id and the run's own statement, in the order the hand-over entry point takes.
-    expect(mockExecuteHandedOverStatement).toHaveBeenLastCalledWith("run-1", "SELECT 6;");
+    expect(tabNames()).toEqual(["Query 1", "Query 2"]);
 
     await openSourceTab();
-    fire(capturedAgentRailProps, "onApplyStatement", "DROP TABLE app.orders;");
-    expect(activeQuery()).toBe("");
+    const sourceTabName = tabNames()[2];
+    act(() => openFromAgent("SELECT 6;"));
+    await waitFor(() => expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("SELECT 6;"));
+    expect(tabNames()).toEqual(["Query 1", "Query 2", sourceTabName, "Query 4"]);
 
-    act(() =>
-      (capturedAgentRailProps.onRunStatement as (sql: string, runId: string) => void)(
-        "DROP TABLE app.customers;",
-        "run-2",
-      ),
-    );
-    expect(activeQuery()).toBe("");
-    expect(mockExecuteHandedOverStatement).toHaveBeenCalledTimes(1);
-    expect(mockExecuteHandedOverStatement).toHaveBeenLastCalledWith("run-1", "SELECT 6;");
-    expect((screen.getByTestId("source-editor") as HTMLTextAreaElement).value).toBe(DEFINITION);
+    act(() => screen.getAllByRole("tab")[2].click());
+    await waitFor(() => expect((screen.getByTestId("source-editor") as HTMLTextAreaElement).value).toBe(DEFINITION));
+    act(() => screen.getAllByRole("tab")[0].click());
+    await waitFor(() => expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("SELECT typed;"));
+    expect(mockExecuteQuery).not.toHaveBeenCalled();
   });
 
   test("switching back to the query tab makes every one of them live again", async () => {
@@ -989,24 +1019,6 @@ describe("no statement runs while the tab on screen is a definition", () => {
     fire(capturedPaletteProps, "onExecuteQuery");
     fire(capturedMobileHeaderProps, "onExecuteQuery");
     expect(mockExecuteQuery).toHaveBeenCalledTimes(2);
-  });
-
-  test("switching back makes the agent rail's two entry points live again as well", async () => {
-    // Same control as above for the rail, which needs its own render because the capability
-    // flag is read once per mount.
-    agentCapabilityAnswer = true;
-    render(<Studio />);
-    await openSourceTab();
-    act(() => {
-      screen.getAllByRole("tab")[0].click();
-    });
-    await waitFor(() => expect(screen.getByTestId("query-toolbar")).toBeTruthy());
-
-    fire(capturedAgentRailProps, "onApplyStatement", "SELECT 7;");
-    await waitFor(() => expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("SELECT 7;"));
-    act(() => (capturedAgentRailProps.onRunStatement as (sql: string, runId: string) => void)("SELECT 8;", "run-3"));
-    await waitFor(() => expect(screen.getByTestId("query-editor").getAttribute("data-value")).toBe("SELECT 8;"));
-    expect(mockExecuteHandedOverStatement).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1247,6 +1259,38 @@ describe("a row action on an engine whose package writes its requests", () => {
   });
 });
 
+describe("a tree click on an engine whose package writes its requests", () => {
+  test("posts the click's request to the shell's route and runs the text the server wrote in a new tab", async () => {
+    const dialect = plantedEditorEngine({ requests: { table: () => null, select: () => null } }).engine.client.editor
+      .dialect;
+    const catalog = craftedCatalog(defaultClientCatalog(), (crafted) => {
+      engineIn(crafted, "postgres").client.editor.dialect = dialect as never;
+    });
+    capabilitiesOverride = { objectKinds: KINDS };
+    buildMetadata();
+    mockToastError.mockClear();
+    render(<Studio />, { catalog });
+    const text = `walk ${crypto.randomUUID()}`;
+
+    act(() => activate(TABLE));
+    await waitFor(() => expect(requestBodies).toHaveLength(1));
+    expect({ form: requestBodies[0]?.form, path: requestBodies[0]?.path }).toEqual({
+      form: "table",
+      path: ["app", "orders"],
+    });
+    expect(tabNames()).toEqual(["Query 1"]);
+
+    await act(async () => {
+      releaseRequest?.(text);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(tabNames()).toHaveLength(2));
+    await waitFor(() => expect(mockExecuteQuery).toHaveBeenCalled());
+    expect((mockExecuteQuery.mock.calls[0] as unknown[])[0]).toBe(text);
+    expect(mockToastError).not.toHaveBeenCalled();
+  });
+});
+
 describe("a key activated in the key browser opens its Source tab", () => {
   beforeEach(() => {
     capabilitiesOverride = { objectKinds: [...KINDS, KEY_KIND], keyScan: ETCD_SCAN };
@@ -1263,6 +1307,94 @@ describe("a key activated in the key browser opens its Source tab", () => {
     await waitFor(() =>
       expect((screen.getByTestId("source-editor") as HTMLTextAreaElement).value).toBe('{"mode":"on"}'),
     );
+    expect(mockExecuteQuery).not.toHaveBeenCalled();
+  });
+
+  test("a kind that states content offers its download, from the pane and from the panel, and no other does", async () => {
+    render(<Studio />);
+    act(() => openKey("/app/cfg"));
+    await waitFor(() => expect(screen.getByTestId("source-editor")).toBeTruthy());
+    expect(screen.queryByTestId("object-source-download")).toBeNull();
+    expect(contentAsks).toEqual([]);
+    cleanup();
+
+    capabilitiesOverride = { objectKinds: [...KINDS, { ...KEY_KIND, hasContent: true }], keyScan: ETCD_SCAN };
+    buildMetadata();
+    render(<Studio />);
+    act(() => openKey("/app/cfg"));
+    fireEvent.click(await screen.findByTestId("object-source-download"));
+    await waitFor(() => expect(downloads).toEqual([{ path: ["/app/cfg"], kind: "key", action: "download" }]));
+    act(() =>
+      (capturedSidebarProps.onDownloadObject as (object: DatabaseObject) => void)({
+        path: ["/app/other"],
+        kind: "key",
+        name: "/app/other",
+      }),
+    );
+    await waitFor(() => expect(downloads).toHaveLength(2));
+    expect(downloads[1]).toEqual({ path: ["/app/other"], kind: "key", action: "download" });
+    // The page asked once what the object is, and the panel's download asked nothing beside itself.
+    expect(contentAsks).toEqual([{ path: ["/app/cfg"], kind: "key", action: "stat" }]);
+    // The reader asked for it, so it is their use of the connection, and it opens no tab and runs nothing.
+    expect(connectionManagerAnswer.markActiveUsed).toHaveBeenCalledTimes(2);
+    expect(tabNames()).toEqual(["Query 1", "Source: /app/cfg"]);
+    expect(mockExecuteQuery).not.toHaveBeenCalled();
+  });
+
+  test("a kind that takes a file offers to replace the object, and the tab then reads it again", async () => {
+    render(<Studio />);
+    act(() => openKey("/app/cfg"));
+    await waitFor(() => expect(screen.getByTestId("source-editor")).toBeTruthy());
+    expect(screen.queryByTestId("object-source-replace")).toBeNull();
+    cleanup();
+
+    capabilitiesOverride = {
+      objectKinds: [...KINDS, { ...KEY_KIND, takesUpload: { maxBytes: 1024 } }],
+      keyScan: ETCD_SCAN,
+    };
+    buildMetadata();
+    sourceReads = [];
+    render(<Studio />);
+    act(() => openKey("/app/cfg"));
+    fireEvent.click(await screen.findByTestId("object-source-replace"));
+    expect(connectionManagerAnswer.markActiveUsed).toHaveBeenCalledTimes(1);
+    const dialog = await screen.findByRole("dialog", { name: "Replace with a file" });
+    expect(dialog.textContent).toContain("Choose the file that takes the place of /app/cfg.");
+    fireEvent.change(screen.getByTestId("object-upload-file"), { target: { files: [new File(["{}"], "cfg.json")] } });
+    fireEvent.click(screen.getByRole("button", { name: "Upload" }));
+    await screen.findByText("Stored, 2 B.");
+    expect(uploads.map(({ action, path, kind }) => ({ action, path, kind }))).toEqual([
+      { action: "look", path: ["/app/cfg"], kind: "key" },
+      { action: "whole", path: undefined, kind: undefined },
+    ]);
+    await waitFor(() => expect(sourceReads).toHaveLength(2));
+    // The panel beside it is told which object it was, so its row says what stands there now.
+    expect(capturedSidebarProps.replacedObject).toEqual({
+      connectionId: connectionManagerAnswer.activeConnection?.id,
+      kind: "key",
+      path: ["/app/cfg"],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // From the panel the dialog is the same, and the one that asked is told the new object's name.
+    const told: string[] = [];
+    act(() =>
+      (capturedSidebarProps.onUploadObject as (upload: unknown) => void)({
+        kind: "key",
+        target: { folder: "/app/" },
+        onWritten: (name: string) => told.push(name),
+      }),
+    );
+    fireEvent.change(await screen.findByTestId("object-upload-file"), {
+      target: { files: [new File(["{}"], "new.json")] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Upload" }));
+    await screen.findByText("Stored, 2 B.");
+    expect(told).toEqual(["/app/new.json"]);
+    // The open tab shows an object that may have changed, and says so rather than reading by itself.
+    expect(sourceReads).toHaveLength(2);
+    expect(screen.getByTestId("object-source-stale")).toBeTruthy();
     expect(mockExecuteQuery).not.toHaveBeenCalled();
   });
 
@@ -1865,6 +1997,34 @@ describe("the new-tab shortcut cannot unmount an apply that is in flight", () =>
     await waitFor(() => expect(tabNames()).toEqual(["Query 1", "Source: app.order_total(integer)", "Query 3"]));
   });
 
+  test("opening a migration from Schema Diff is refused in the same window, and opens once the answer is on screen", async () => {
+    applyAnswer = { status: 200, body: CONFLICT };
+    await confirmAndHold();
+    const openMigration = () =>
+      act(() => {
+        (capturedBottomPanelProps.onOpenMigrationInEditor as (sql: string) => void)("DROP TABLE app.orders;");
+      });
+
+    openMigration();
+
+    expect(tabNamesInDom()).toEqual(["Query 1", "Source: app.order_total(integer)"]);
+    expect(screen.getByTestId("object-source-apply-dialog")).toBeTruthy();
+    expect(mockToast).toHaveBeenCalledWith({
+      title: "Waiting for the apply to answer",
+      description:
+        "Opening a tab would close this dialog before the apply reports. Try again once you have read the answer.",
+    });
+
+    await act(async () => {
+      releaseApply?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("object-source-apply-conflict")).toBeTruthy());
+
+    openMigration();
+    await waitFor(() => expect(tabNames()).toEqual(["Query 1", "Source: app.order_total(integer)", "Query 3"]));
+  });
+
   /** A table opened from the palette, addressed the way the palette addresses it (#789). */
   function openTableFromPalette(): void {
     act(() => {
@@ -2105,5 +2265,33 @@ describe("the new-tab shortcut cannot unmount an apply that is in flight", () =>
     await waitFor(() =>
       expect(tabNamesInDom()).toEqual(["Query 1", "Source: app.order_total(integer)", "Source: /app/cfg"]),
     );
+  });
+
+  test("the agent opens no tab in the same window: and the button says why", async () => {
+    agentCapabilityAnswer = true;
+    applyAnswer = { status: 200, body: CONFLICT };
+    await confirmAndHold();
+    const open = ["Query 1", "Source: app.order_total(integer)"];
+    const refusal = {
+      title: "Waiting for the apply to answer",
+      description:
+        "Opening a tab would close this dialog before the apply reports. Try again once you have read the answer.",
+    };
+
+    const press = () => act(() => openFromAgent("SELECT 5;"));
+    press();
+    expect(mockToast).toHaveBeenCalledWith(refusal);
+    expect(tabNamesInDom()).toEqual(open);
+    expect(screen.getByTestId("object-source-apply-dialog")).toBeTruthy();
+
+    await act(async () => {
+      releaseApply?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByTestId("object-source-apply-conflict")).toBeTruthy());
+
+    // The control: with the answer on screen the same button opens its tab.
+    press();
+    await waitFor(() => expect(tabNamesInDom()).toEqual([...open, "Query 3"]));
   });
 });

@@ -8,6 +8,8 @@ import { ApiErrorCode } from "@/lib/api/error-codes";
 import { emitAuditEvent } from "@/lib/audit";
 import { runtimeSetting } from "@/lib/governance/settings";
 import { sessionRequiredBody } from "@/lib/api/session-ended";
+import { sessionPrincipal } from "@/lib/session-principal";
+import { settingsUpToDate } from "@/lib/settings/values";
 import { logger } from "@/lib/logger";
 
 /**
@@ -21,7 +23,7 @@ import { logger } from "@/lib/logger";
  *
  * Callers invoke this outside their own try/catch. That is safe because readSession() cannot throw:
  * a missing auth-token cookie makes it return anonymous directly, verifyJWT() degrades safely, and
- * a registry read failure answers store_unavailable (503).
+ * a registry read failure answers store_unavailable (503). settingsUpToDate() never rejects.
  *
  * The result is a discriminated union rather than the typed-error convention used elsewhere in
  * src/lib/api/errors.ts, because the success path must also return the session. The 429 body it
@@ -34,7 +36,12 @@ const AI_DISABLED_MESSAGE = "AI assistance is switched off on this server";
 export async function guardRoute(opts: {
   /** "POST /api/ai/explain" - recorded verbatim in the audit trail. */
   route: string;
-  bucket: "ai" | "query" | "import" | "paste";
+  bucket: "ai" | "query" | "upload" | "import" | "paste" | "settings";
+  /**
+   * The route belongs to AI assistance although it starts no model work, so it is counted in another bucket than `ai`:
+   * the control plane's switch refuses it as it refuses that bucket.
+   */
+  aiAssistance?: true;
   request: Request;
 }): Promise<GuardResult> {
   const ip = clientAddress(opts.request);
@@ -72,12 +79,12 @@ export async function guardRoute(opts: {
 
   const session = reading.session;
 
-  // Under governance the control plane's ai.enabled switches the whole AI bucket off
+  // Under governance the control plane's ai.enabled switches the whole AI bucket off, and the agent's reads with it
   // (docs/GOVERNANCE.md#runtime-settings). It is read after the session, so an anonymous caller learns nothing about
   // it, and before the rate limit, so a refusal spends no budget. Without governance runtimeSetting answers undefined
   // and nothing changes; true adds nothing either, because the LLM configuration stays in the environment and the route
   // answers as it does without governance.
-  if (opts.bucket === "ai" && runtimeSetting("ai.enabled") === false) {
+  if ((opts.bucket === "ai" || opts.aiAssistance) && runtimeSetting("ai.enabled") === false) {
     return {
       response: NextResponse.json(
         { error: AI_DISABLED_MESSAGE, code: ApiErrorCode.AI_DISABLED, statusCode: 403 },
@@ -86,10 +93,15 @@ export async function guardRoute(opts: {
     };
   }
 
-  // Keyed on username, the JWT payload's only stable identity field. role is available but is
-  // deliberately unused: there is no admin/user budget tiering in Phase 1, because two tiers would
+  // The limiter below and the route after it read settings an administrator may have changed. After the session, so an
+  // anonymous request never has the store asked.
+  await settingsUpToDate();
+
+  // Keyed on the session's principal, the provider's subject where it has one, since two people can
+  // share a username there (src/lib/session-principal.ts). role is available but is deliberately
+  // unused: there is no admin/user budget tiering in Phase 1, because two tiers would
   // double the test matrix against the 100 percent coverage gate for no measured need.
-  const decision = consumeRateLimit(opts.bucket, session.username);
+  const decision = consumeRateLimit(opts.bucket, sessionPrincipal(session));
   if (!decision.allowed) {
     if (decision.tripped) {
       // Isolated for the same reason as the no_session branch above: the 429 below is already
@@ -134,21 +146,22 @@ export function adminRequiredResponse(): NextResponse {
  * denial is unconditional, only its record is bounded. Holding a signed non-admin token bounds how
  * many IDENTITIES can reach this branch, not how many requests each one makes - a single session,
  * stolen or not, can poll an admin route in a loop, and every line would both fill a container log
- * volume and evict real events from the 1000-entry ring the admin UI reads. Keyed on the username
- * rather than the address so one account cannot buy more lines by rotating `X-Forwarded-For`.
+ * volume and evict real events from the 1000-entry ring the admin UI reads. Keyed on the
+ * session's principal rather than the address so one account cannot buy more lines by rotating
+ * `X-Forwarded-For`.
  *
  * Isolated in its own try/catch for the same reason guardRoute isolates its emits: the 403 is
  * already decided, and a broken audit sink must never turn a denial into an unrelated 500.
  */
-export function auditRoleDenial(opts: { route: string; user: string; request: Request }): void {
-  const notice = consumeRateLimit("anon", opts.user);
+export function auditRoleDenial(opts: { route: string; session: UserPayload; request: Request }): void {
+  const notice = consumeRateLimit("anon", sessionPrincipal(opts.session));
   if (!notice.allowed && !notice.tripped) return;
   try {
     emitAuditEvent({
       type: "permission_denied",
       action: "denied",
       target: opts.route,
-      user: opts.user,
+      user: opts.session.username,
       result: "failure",
       reason: "insufficient_role",
       ip: clientAddress(opts.request),

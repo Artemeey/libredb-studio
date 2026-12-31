@@ -11,7 +11,7 @@
  * frozen shallow copy, a list argument (a statistics read's rows, or a catalog read's rows a row mapper is handed with
  * its kind) as a frozen list of frozen shallow copies of its plain
  * records, a map argument (a capture's rows by kind) as a new map of such lists, and anything else (a text, a number,
- * Studio's literal writer) as it is. So a function that writes into what it was handed fails or writes into its own
+ * Studio's literal writer or its test data value writer) as it is. So a function that writes into what it was handed fails or writes into its own
  * copy, and the run's own values are left as they were. A map's copy is not frozen, so a write into it succeeds in the
  * function's own copy; the answer's bound is read from Studio's own arguments, which that write never reaches.
  *
@@ -62,7 +62,8 @@
  * called is the code that row reviewed.
  *
  * A statement language's confirmation reader is called through `readPackageConfirmation`, never `callPackageFunction`:
- * its failure ends no call but asks for a confirmation of the statement. It is handed the statement's text alone, and
+ * its failure ends no call but asks for a confirmation of the statement. It is handed the statement's text and, where
+ * the caller supplies one, the sanitized connection context (`ConfirmationConnection`), and
  * answers a reading of the SDK's `confirmation-reading` form: the operations the statement runs, each one its language
  * declares, unreadable, or a refusal's sentence. Any failure, a throw of any value, a composed SQL reason code among
  * them, an answer the check refuses or an operation its language does not declare, reads as unreadable, so the gate
@@ -157,7 +158,7 @@
  * answers null, logged once by engine, slot and kind, nothing the package wrote or the rows held among them.
  *
  * An agent overlay's plan summary is called through `readPackagePlanSummary`, never `callPackageFunction`: its failure
- * ends no call but answers the access unknown, which the agent's auto-execute gate refuses. It is handed the rows the
+ * ends no call but answers the access unknown. It is handed the rows the
  * engine's estimating plan answered, frozen, and answers the summary held to the SDK's `plan-summary` form, Studio's
  * own frozen copy; any failure, a throw of any value, a composed SQL reason code among them, or an answer the check
  * refuses, answers `{ access: "unknown" }`, logged once by engine, slot and kind, nothing the package wrote or the rows
@@ -185,6 +186,7 @@ import {
   agentCardArguments,
   type AnsweredFunctionSlot,
   checkFunctionAnswer,
+  type ConfirmationConnection,
   type DeclaredCardCheck,
   declaredCardCheck,
   type ConfirmationReading,
@@ -204,14 +206,17 @@ import {
   readFunctionSlots,
   type SeedCheckEntry,
   type SeedRefusal,
+  type TestDataRequestScope,
+  type TestDataValueWriter,
 } from "@libredb/provider-sdk/calls";
 import { absentReading } from "@libredb/provider-sdk/absent-readings";
-import type { AgentRequestRefusal } from "@libredb/provider-sdk/manifest";
+import type { AgentRequestRefusal, EngineDiscovery } from "@libredb/provider-sdk/manifest";
 import type { Plan, PlanMode } from "@libredb/provider-sdk/plan";
 import type { MigrationColumn, MigrationIndex, SqlGrammar } from "@libredb/provider-sdk/sql";
+import { admitted } from "@/lib/db/admitted";
 import type { EngineRecord } from "@/lib/db/server-catalog";
 import { logger } from "@/lib/logger";
-import { BOUND_FUNCTION_SLOTS } from "./bound-function-slots";
+import type { BoundFunctionSlot } from "./bound-function-slots";
 
 /** The arguments Studio hands the function at each slot it binds. */
 export interface PackageFunctionArguments {
@@ -239,6 +244,11 @@ export interface PackageFunctionArguments {
   ];
   readonly "/agent/overlay/dialect/statistics/build": readonly [rows: readonly Record<string, unknown>[]];
   readonly "/agent/overlay/dialect/catalogCapture/build": readonly [rows: CatalogRows, kindOf: ComposedKindResolver];
+  readonly "/agent/overlay/dialect/columnValues/compose": readonly [most: number];
+  readonly "/agent/overlay/dialect/columnValues/build": readonly [
+    rows: readonly Record<string, unknown>[],
+    most: number,
+  ];
   readonly "/statementLanguageData/agent/request/reader": readonly [text: string];
   readonly "/editor/dialect/requestFunctions/table": readonly [
     path: readonly string[],
@@ -248,7 +258,8 @@ export interface PackageFunctionArguments {
   readonly "/editor/dialect/requestFunctions/select": PackageFunctionArguments["/editor/dialect/requestFunctions/table"];
   readonly "/connection/connectionString/seedCheck": readonly [entry: SeedCheckEntry];
   readonly "/sqlText/redaction/reader": readonly [text: string];
-  readonly "/statementLanguageData/confirmation/function": readonly [text: string];
+  readonly "/statementLanguageData/confirmation/function":
+    readonly [text: string] | readonly [text: string, connection: ConfirmationConnection];
   readonly "/connection/import/importer": readonly [text: string];
   readonly "/editor/dialect/requestFunctions/rowAction": readonly [
     path: readonly string[],
@@ -288,6 +299,12 @@ export interface PackageFunctionArguments {
   readonly "/editor/plan/render": readonly [format: string, rows: readonly Readonly<Record<string, unknown>>[]];
   readonly "/agent/overlay/dialect/planReading/summarise": readonly [
     rows: readonly Readonly<Record<string, unknown>>[],
+  ];
+  readonly "/editor/dialect/requestFunctions/insert": readonly [
+    path: readonly string[],
+    columns: readonly DialectRequestColumn[],
+    scope: TestDataRequestScope,
+    value: TestDataValueWriter,
   ];
 }
 
@@ -470,6 +487,8 @@ const SLOT_WORDS: Readonly<Record<AnsweredFunctionSlot, string>> = Object.freeze
   "/agent/overlay/dialect/profileComposition/shapeTests/digitRun": "its digit run shape test",
   "/agent/overlay/dialect/statistics/build": "its statistics builder",
   "/agent/overlay/dialect/catalogCapture/build": "its catalog capture",
+  "/agent/overlay/dialect/columnValues/compose": "its read of column values",
+  "/agent/overlay/dialect/columnValues/build": "its builder of column values",
   "/statementLanguageData/agent/request/reader": "its request reader",
   "/editor/dialect/requestFunctions/table": "its tree click request",
   "/editor/dialect/requestFunctions/select": "its Generate Query request",
@@ -499,6 +518,7 @@ const SLOT_WORDS: Readonly<Record<AnsweredFunctionSlot, string>> = Object.freeze
   "/editor/plan/statement": "its plan statement",
   "/editor/plan/render": "its plan renderer",
   "/agent/overlay/dialect/planReading/summarise": "its plan reading's summary",
+  "/editor/dialect/requestFunctions/insert": "its Generate Test Data request",
 });
 
 /** How a function failed, in Studio's words. */
@@ -535,6 +555,8 @@ const FAILURE_LINES: Readonly<Record<AnsweredFunctionSlot, string>> = Object.fre
   "/agent/overlay/dialect/profileComposition/shapeTests/digitRun": AGENT_FAILURE_LINE,
   "/agent/overlay/dialect/statistics/build": AGENT_FAILURE_LINE,
   "/agent/overlay/dialect/catalogCapture/build": AGENT_FAILURE_LINE,
+  "/agent/overlay/dialect/columnValues/compose": AGENT_FAILURE_LINE,
+  "/agent/overlay/dialect/columnValues/build": AGENT_FAILURE_LINE,
   "/statementLanguageData/agent/request/reader": READER_FAILURE_LINE,
   "/editor/dialect/requestFunctions/table": EDITOR_FAILURE_LINE,
   "/editor/dialect/requestFunctions/select": EDITOR_FAILURE_LINE,
@@ -564,6 +586,7 @@ const FAILURE_LINES: Readonly<Record<AnsweredFunctionSlot, string>> = Object.fre
   "/editor/plan/statement": PLAN_STATEMENT_FAILURE_LINE,
   "/editor/plan/render": PLAN_RENDER_FAILURE_LINE,
   "/agent/overlay/dialect/planReading/summarise": PLAN_SUMMARY_FAILURE_LINE,
+  "/editor/dialect/requestFunctions/insert": EDITOR_FAILURE_LINE,
 });
 
 /** A composed SQL refusal a package's function raised, in Studio's words. */
@@ -667,27 +690,25 @@ type Invocation<Slot extends AnsweredFunctionSlot> =
  * and bound, what it threw, or why its answer is refused, a Proxy answer refused before anything reads it and a throw
  * inside the check read as a throw.
  *
- * @throws {TypeError} A host defect: `slot` is not one Studio binds, the engine
- * states no name at it, or admission copied no function under that name.
+ * @throws {TypeError} A host defect: the engine states no name at `slot`, a slot Studio binds (`BoundFunctionSlot`).
+ * @throws {Error} A host defect, where admission copied no function under that name, which the SDK's definition check
+ * refuses (`function-missing`).
  */
-function invokePackageFunction<Slot extends AnsweredFunctionSlot>(
-  engine: Pick<EngineRecord, "id" | "source">,
+function invokePackageFunction<Slot extends BoundFunctionSlot>(
+  engine: Pick<EngineRecord, "id" | "source" | "declaration">,
   slot: Slot,
   args: PackageFunctionArguments[Slot],
 ): Invocation<Slot> {
   const served = engine.source.package;
-  if (!BOUND_FUNCTION_SLOTS.includes(slot)) {
-    throw new TypeError(`callPackageFunction: Studio binds no function at ${slot}`);
-  }
-  const declaration = served.record.manifest.engines.find((candidate) => candidate.id === engine.id);
-  const name = declaration && readFunctionSlots(declaration).names.find((item) => item.slot === slot)?.name;
+  const name = readFunctionSlots(engine.declaration).names.find((item) => item.slot === slot)?.name;
   if (name === undefined) {
     throw new TypeError(`callPackageFunction: the engine ${engine.id} states no function at ${slot}`);
   }
-  const fn = served.record.functions[engine.id]?.[name];
-  if (fn === undefined) {
-    throw new TypeError(`callPackageFunction: admission copied no function ${name} of the engine ${engine.id}`);
-  }
+  const fn = admitted(
+    served.record.functions[engine.id]?.[name],
+    "function-missing",
+    `The function ${name} the engine ${engine.id} states at ${slot}`,
+  );
   const handed = Object.freeze(args.map((arg) => handedCopy(arg)));
   let answer: unknown;
   try {
@@ -714,8 +735,8 @@ function invokePackageFunction<Slot extends AnsweredFunctionSlot>(
  *
  * @throws {AgentComposedSqlError} Of the code a function threw as its own `reasonCode`, in Studio's words.
  * @throws {PackageFunctionError} For any other throw, and for an answer the check refuses.
- * @throws {TypeError} A host defect: `slot` is not one Studio binds, the engine
- * states no name at it, or admission copied no function under that name.
+ * @throws {TypeError} A host defect: the engine states no name at `slot`.
+ * @throws {Error} A host defect, where admission copied no function under that name (`function-missing`).
  */
 export function callPackageFunction<Slot extends ComposingFunctionSlot>(
   engine: EngineRecord,
@@ -749,18 +770,21 @@ export type PackageRequestReading =
  * code can, and its cost is held at author time by the SDK's request reader check (`checkRequestReader` of
  * `@libredb/provider-sdk/testing`).
  *
- * @throws {TypeError} A host defect: its grant names no statement language its data
- * states, its granted form names no reader, or, as `callPackageFunction`'s, admission copied no function by that name.
+ * @throws {TypeError} A host defect: its grant names no statement language its data states.
+ * @throws {Error} A host defect, where its granted form states its reader without the reader's refusals, which the
+ * manifest validator refuses (`request-reader-unpaired`), or, as `callPackageFunction`'s, where admission copied no
+ * function by that name (`function-missing`). Its one caller asks only where the form names a reader.
  */
 export function readPackageRequest(engine: EngineRecord, text: string): PackageRequestReading {
   const data = engine.statementLanguageData;
   if (data === null || data.agent === null || engine.grants.statementLanguage !== data.name) {
     throw new TypeError(`readPackageRequest: the engine ${engine.id} is granted no statement language it declares`);
   }
-  const { readerRefusals } = data.agent.request;
-  if (readerRefusals === undefined) {
-    throw new TypeError(`readPackageRequest: the engine ${engine.id}'s request form names no reader`);
-  }
+  const readerRefusals = admitted(
+    data.agent.request.readerRefusals,
+    "request-reader-unpaired",
+    `The engine ${engine.id}'s request form`,
+  );
   const invoked = invokePackageFunction(engine, READER_SLOT, [text]);
   let kind: PackageReadingFailure;
   if (invoked.kind === "read") {
@@ -799,8 +823,9 @@ export type PackageCardCheck = DeclaredCardCheck;
  * (`checkAgentCard` of `@libredb/provider-sdk/testing`) holds it at author time.
  *
  * @throws {TypeError} A host defect: its grant names no statement language its data
- * states, that language states no recommendation card, or, as `callPackageFunction`'s, admission copied no function by
- * that name.
+ * states, or that language states no recommendation card.
+ * @throws {Error} A host defect, as `callPackageFunction`'s: admission copied no function by that name
+ * (`function-missing`).
  */
 export function readPackageCardCheck(engine: EngineRecord, values: AgentCardValues): PackageCardCheck {
   const data = engine.statementLanguageData;
@@ -831,8 +856,7 @@ export function readPackageCardCheck(engine: EngineRecord, values: AgentCardValu
 
 /** What a seed check came to: the refusals it answered, none where it admits the entry, or its failure. */
 export type PackageSeedCheck =
-  | { readonly kind: "read"; readonly refusals: readonly SeedRefusal[] }
-  | { readonly kind: "failed" };
+  { readonly kind: "read"; readonly refusals: readonly SeedRefusal[] } | { readonly kind: "failed" };
 
 /**
  * Runs the seed check the package serving `engine` exports for its connection string
@@ -846,8 +870,9 @@ export type PackageSeedCheck =
  * No worker runs it and no timeout bounds it: a check that never returns blocks the process, as any in-process package
  * code can.
  *
- * @throws {TypeError} A host defect, as `callPackageFunction`'s: it states no seed
- * check, or admission copied no function by that name.
+ * @throws {TypeError} A host defect, as `callPackageFunction`'s: it states no seed check.
+ * @throws {Error} A host defect, as `callPackageFunction`'s: admission copied no function by that name
+ * (`function-missing`).
  */
 export function checkPackageSeed(
   engine: EngineRecord,
@@ -889,13 +914,11 @@ export type PackageKeptStatement = { readonly kind: "read"; readonly statement: 
  * copied no function by that name.
  */
 export function readPackageKeptStatement(engine: EngineRecord, text: string): PackageKeptStatement {
-  const served = engine.source.package;
   const granted = engine.grants.redaction;
   if (granted.kind !== "command") {
     throw new TypeError(`readPackageKeptStatement: the engine ${engine.id} is granted no command redaction`);
   }
-  const declaration = served.record.manifest.engines.find((candidate) => candidate.id === engine.id);
-  const stated = declaration && readFunctionSlots(declaration).names.find((item) => item.slot === REDACTION_SLOT)?.name;
+  const stated = readFunctionSlots(engine.declaration).names.find((item) => item.slot === REDACTION_SLOT)?.name;
   if (stated !== granted.reader) {
     throw new TypeError(
       `readPackageKeptStatement: the engine ${engine.id} is granted a command redaction reader its manifest does not name at ${REDACTION_SLOT}`,
@@ -914,7 +937,8 @@ const UNREADABLE: ConfirmationReading = Object.freeze({ kind: "unreadable" });
  * Reads the statement `text` of `engine`'s statement language with the confirmation reader its package exports, the
  * function its language data names (`statementLanguageData.confirmation.function`, under the `package-function`
  * reader), through the same entry as `callPackageFunction`: the reader is called synchronously in Studio's process,
- * with `this` undefined and the text as its one argument, and its answer is held to the slot's form. A reading whose
+ * with `this` undefined and the text (plus `connection`, deep-frozen by `confirmationConnection`, when supplied) as its
+ * arguments, and its answer is held to the slot's form. A reading whose
  * operations are each one its language declares (`confirmation.operations`), an unreadable reading and a refusal are
  * answered as Studio's frozen copy; every failure, a throw of any value, a composed SQL reason code among them, an
  * answer the check refuses, or an operation the language does not declare, answers unreadable, logged once by engine,
@@ -935,8 +959,9 @@ const UNREADABLE: ConfirmationReading = Object.freeze({ kind: "unreadable" });
  * copied no function by that name.
  */
 export function readPackageConfirmation(
-  engine: Pick<EngineRecord, "id" | "source" | "grants" | "statementLanguageData">,
+  engine: Pick<EngineRecord, "id" | "source" | "declaration" | "grants" | "statementLanguageData">,
   text: string,
+  connection?: ConfirmationConnection,
 ): ConfirmationReading {
   const data = engine.statementLanguageData;
   if (data === null || data.confirmation.reader !== "package-function") {
@@ -947,7 +972,11 @@ export function readPackageConfirmation(
       `readPackageConfirmation: the engine ${engine.id}'s register row did not review the language data that names its reader`,
     );
   }
-  const invoked = invokePackageFunction(engine, CONFIRMATION_SLOT, [text]);
+  const invoked = invokePackageFunction(
+    engine,
+    CONFIRMATION_SLOT,
+    connection === undefined ? [text] : [text, connection],
+  );
   let kind: PackageConfirmationFailure;
   if (invoked.kind === "read") {
     const reading = invoked.answer;
@@ -1003,8 +1032,9 @@ function fillsDeclared(engine: EngineRecord, entry: ConnectionImportEntry): bool
  * code can; its cost is held by the text bound its one caller enforces, `CONNECTION_IMPORT_TEXT_MAX_BYTES`, by the
  * answer's bounds, and by the rate limit of the route that calls it.
  *
- * @throws {TypeError} A host defect, as `callPackageFunction`'s: it states no import,
- * or admission copied no function by that name.
+ * @throws {TypeError} A host defect, as `callPackageFunction`'s: it states no import.
+ * @throws {Error} A host defect, as `callPackageFunction`'s: admission copied no function by that name
+ * (`function-missing`).
  */
 export function readPackageConnectionImport(engine: EngineRecord, text: string): PackageConnectionImport {
   const invoked = invokePackageFunction(engine, IMPORT_SLOT, [text]);
@@ -1022,8 +1052,7 @@ export function readPackageConnectionImport(engine: EngineRecord, text: string):
 
 /** What a paste reader's call came to: its reading, every field one its engine takes, or its failure. */
 export type PackagePasteReading =
-  | { readonly kind: "read"; readonly reading: PasteReading }
-  | { readonly kind: "failed" };
+  { readonly kind: "read"; readonly reading: PasteReading } | { readonly kind: "failed" };
 
 /** The field of a paste reading that fills the TLS mode, which the dialog holds apart from the connection fields. */
 const PASTE_TLS_FIELD = "sslMode";
@@ -1055,8 +1084,9 @@ function pasteFillsDeclared(engine: EngineRecord, fields: Readonly<Record<string
  * code can; its cost is held by the text bound its one caller enforces, `CONNECTION_PASTE_TEXT_MAX_BYTES`, by the
  * answer's bounds, and by the rate limit of the route that calls it.
  *
- * @throws {TypeError} A host defect, as `callPackageFunction`'s: its paste names no
- * reader, or admission copied no function by that name.
+ * @throws {TypeError} A host defect, as `callPackageFunction`'s: its paste names no reader.
+ * @throws {Error} A host defect, as `callPackageFunction`'s: admission copied no function by that name
+ * (`function-missing`).
  */
 export function readPackagePaste(engine: EngineRecord, text: string): PackagePasteReading {
   const invoked = invokePackageFunction(engine, PASTE_SLOT, [text]);
@@ -1077,7 +1107,7 @@ export type PackageDiscoveredConnection = DiscoveredConnection | { readonly kind
 
 /**
  * Reads the connection of one discovered container with the function the package serving `engine` exports for its
- * container discovery (`discovery.connection`), through the same entry as `callPackageFunction`: the function is
+ * container discovery `discovery`, the one its declaration states, which the caller has read (`discovery.connection`), through the same entry as `callPackageFunction`: the function is
  * called synchronously in Studio's process, with `this` undefined and one frozen container as its one argument, and its
  * answer is held to the slot's form and bounds. Of `container`, what discovery read of the service, the function is
  * handed the variant and how it was recognised, the env keys the engine's discovery declares (`discovery.envKeys`)
@@ -1091,20 +1121,15 @@ export type PackageDiscoveredConnection = DiscoveredConnection | { readonly kind
  * No worker runs it and no timeout bounds it: a function that never returns blocks the process, as any in-process
  * package code can.
  *
- * @throws {TypeError} A host defect, as `callPackageFunction`'s: it states no discovery, or admission copied no
- * function by that name.
+ * @throws {Error} A host defect, as `callPackageFunction`'s: admission copied no function by that name
+ * (`function-missing`).
  */
 export function readPackageDiscoveredConnection(
   engine: EngineRecord,
+  discovery: EngineDiscovery,
   container: DiscoveredContainer,
 ): PackageDiscoveredConnection {
-  const declared = engine.source.package.record.manifest.engines.find(
-    (candidate) => candidate.id === engine.id,
-  )?.discovery;
-  if (declared === undefined) {
-    throw new TypeError(`readPackageDiscoveredConnection: the engine ${engine.id} states no container discovery`);
-  }
-  const keys: readonly string[] = declared.envKeys;
+  const keys: readonly string[] = discovery.envKeys;
   const env = Object.freeze(
     Object.fromEntries(
       keys.flatMap((key) => {
@@ -1161,16 +1186,15 @@ export type PackageResourceConnection = ResourceConnection | { readonly kind: "f
  * No worker runs it and no timeout bounds it: a function that never returns blocks the process, as any in-process
  * package code can.
  *
- * @throws {TypeError} A host defect: it states no resource discovery, it declares no kind of the resource's slug, or,
- * as `callPackageFunction`'s, admission copied no function by that name.
+ * @throws {TypeError} A host defect: it states no resource discovery, or it declares no kind of the resource's slug.
+ * @throws {Error} A host defect, as `callPackageFunction`'s: admission copied no function by that name
+ * (`function-missing`).
  */
 export function readPackageResourceConnection(
   engine: EngineRecord,
   resource: DiscoveredResource,
 ): PackageResourceConnection {
-  const declared = engine.source.package.record.manifest.engines.find(
-    (candidate) => candidate.id === engine.id,
-  )?.resourceDiscovery;
+  const declared = engine.declaration.resourceDiscovery;
   if (declared === undefined) {
     throw new TypeError(`readPackageResourceConnection: the engine ${engine.id} states no resource discovery`);
   }
@@ -1239,8 +1263,7 @@ export function readPackageResourceConnection(
 
 /** What an inventory check came to: its answer, as Studio's frozen copy, or its failure. */
 export type PackageInventoryCheck =
-  | { readonly kind: "answered"; readonly answer: InventoryCheckAnswer }
-  | { readonly kind: "failed" };
+  { readonly kind: "answered"; readonly answer: InventoryCheckAnswer } | { readonly kind: "failed" };
 
 /**
  * Checks `text`, a request the run's language admitted or a plan draft, against `inventory`, Studio's deep-frozen copy
@@ -1315,7 +1338,7 @@ const UNKNOWN_PLAN_SUMMARY: AgentPlanSummary = Object.freeze({ access: "unknown"
  * entry as `callPackageFunction`: the summary is called synchronously in Studio's process, with `this` undefined and a
  * frozen copy of the rows, and its answer is held to the SDK's `plan-summary` form. A summary is answered as Studio's
  * own frozen copy; every failure, a throw of any value, a composed SQL reason code among them, or an answer the check
- * refuses, answers `{ access: "unknown" }`, which the agent's auto-execute gate refuses, logged once by engine, slot and
+ * refuses, answers `{ access: "unknown" }`, logged once by engine, slot and
  * kind and nothing the summary wrote or the rows held.
  *
  * No worker runs it and no timeout bounds it: a summary that never returns blocks the process, as any in-process

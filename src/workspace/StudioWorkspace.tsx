@@ -5,16 +5,23 @@ import type { CsvDelimiter } from "@/lib/export/csv";
 import React, { useState, useEffect, useImperativeHandle, useRef, useMemo, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { TriangleAlert } from "lucide-react";
+import { SchemaReadFailure } from "@/components/SchemaReadFailure";
 import { Sidebar } from "@/components/sidebar";
 import { Button } from "@/components/ui/button";
 import { type TreeRowActionHandlers } from "@/components/object-tree";
 import { ObjectSourceView, type ObjectSourcePatch } from "@/components/object-source";
 // MobileNav and mobile tab panels excluded in embedded mode — platform provides its own navigation
 import { QueryEditor, QueryEditorRef } from "@/components/QueryEditor";
-import { StudioTabBar, QueryToolbar, BottomPanel } from "@/components/studio/index";
+// Each from its own module, not the `@/components/studio/index` barrel, which also re-exports the standalone
+// headers: they import `next/navigation`, which Node's ESM loader cannot resolve, so the workspace entry would not load.
+import { StudioTabBar } from "@/components/studio/StudioTabBar";
+import { QueryToolbar } from "@/components/studio/QueryToolbar";
+import { BottomPanel } from "@/components/studio/BottomPanel";
 import { StudioModals } from "@/components/studio/StudioModals";
-import { DEFAULT_MASKING_CONFIG, type MaskingConfig } from "@/lib/data-masking";
+import type { TestDataRequestWriter } from "@/lib/test-data/values";
+import type { MaskingConfig } from "@/lib/data-masking";
 import type { DatabaseObject, ObjectRequestInput, SqlWritingInput } from "@/lib/db/types";
+import type { DatabaseConnection } from "@/lib/types";
 import { activationRowActionForKind, findKind, kindHasSource, relationKindIds } from "@/lib/db/object-kinds";
 import { objectPathLabel } from "@/lib/db/object-path";
 import { useToast } from "@/hooks/use-toast";
@@ -29,10 +36,13 @@ import { useStableCallback } from "@/hooks/use-stable-callback";
 import { useConnectionAdapter } from "@/workspace/hooks/use-connection-adapter";
 import { LIBRARY_CATALOG } from "@/workspace/library-catalog";
 import { EngineCatalogValue, useEngineCatalog } from "@/hooks/use-client-catalog";
-import { servedEngine } from "@/lib/catalog/client-catalog";
+import { type ClientCatalog, servedEngine } from "@/lib/catalog/client-catalog";
+import type { SchemaDiffSource } from "@/components/SchemaDiff";
+import type { SavedQueriesSource } from "@/components/SavedQueries";
 import { generatorRefusalFor } from "@/lib/query-generators";
 import { requestWrittenOnServer } from "@/lib/db/query-generators";
 import { useQueryAdapter } from "@/workspace/hooks/use-query-adapter";
+import { schemaDescriberOf } from "@/workspace/schema-description";
 import { type StudioWorkspaceProps, DEFAULT_WORKSPACE_FEATURES } from "@/workspace/types";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -48,6 +58,7 @@ import {
 import {
   buildResultFileWith,
   SQL_WRITING_BODY_MAX_BYTES,
+  type ServerSqlWriter,
   sqlExportWrittenOnServer,
   withResultFile,
 } from "@/lib/export/sql-export-chunks";
@@ -69,77 +80,48 @@ const SchemaDiagram = React.lazy(
  * studio restates them for its own subtree, scoped by `data-studio-workspace` to
  * get the specificity without touching the host.
  *
- * BOTH palettes, keyed off the same `dark` class everything else here follows.
- * Light is the base and dark overrides it, so a host that has not opted into dark
- * gets a light studio — matching what `useEffectiveTheme()` reports and what the
- * `--studio-*` tokens resolve to. Pinning this block to dark, as it used to be,
- * produced the one thing worse than either theme: dark chrome around a light
- * editor, light charts and a light diagram.
+ * The values are the `--studio-shadcn-*` tokens of src/styles/theme.css, the one
+ * place the palette is written, which the package's stylesheet ships and
+ * standalone studio imports. Its `:root` block holds the light values and its
+ * `.dark` block the dark ones, so the workspace follows the same `dark` class
+ * everything else here follows: a host that has not opted into dark gets a light
+ * studio, matching what `useEffectiveTheme()` reports.
  */
 const STUDIO_SCOPED_CSS = `
 [data-studio-workspace] {
-  /* Light theme — monochrome (white/black/gray) */
-  --background: #ffffff;
-  --foreground: #09090b;
-  --card: #ffffff;
-  --card-foreground: #09090b;
-  --popover: #ffffff;
-  --popover-foreground: #09090b;
-  --primary: #18181b;
-  --primary-foreground: #fafafa;
-  --secondary: #f4f4f5;
-  --secondary-foreground: #18181b;
-  --muted: #f4f4f5;
-  --muted-foreground: #52525b;
-  --accent: #f4f4f5;
-  --accent-foreground: #18181b;
-  --destructive: #dc2626;
-  --destructive-foreground: #fafafa;
-  --border: #e4e4e7;
-  --input: #e4e4e7;
-  --ring: #71717a;
+  --background: var(--studio-shadcn-background);
+  --foreground: var(--studio-shadcn-foreground);
+  --card: var(--studio-shadcn-card);
+  --card-foreground: var(--studio-shadcn-card-foreground);
+  --popover: var(--studio-shadcn-popover);
+  --popover-foreground: var(--studio-shadcn-popover-foreground);
+  --primary: var(--studio-shadcn-primary);
+  --primary-foreground: var(--studio-shadcn-primary-foreground);
+  --secondary: var(--studio-shadcn-secondary);
+  --secondary-foreground: var(--studio-shadcn-secondary-foreground);
+  --muted: var(--studio-shadcn-muted);
+  --muted-foreground: var(--studio-shadcn-muted-foreground);
+  --accent: var(--studio-shadcn-accent);
+  --accent-foreground: var(--studio-shadcn-accent-foreground);
+  --destructive: var(--studio-shadcn-destructive);
+  --destructive-foreground: var(--studio-shadcn-destructive-foreground);
+  --border: var(--studio-shadcn-border);
+  --input: var(--studio-shadcn-input);
+  --ring: var(--studio-shadcn-ring);
   --radius: 0.5rem;
-  --chart-1: #18181b;
-  --chart-2: #3f3f46;
-  --chart-3: #52525b;
-  --chart-4: #71717a;
-  --chart-5: #a1a1aa;
+  --chart-1: var(--studio-shadcn-chart-1);
+  --chart-2: var(--studio-shadcn-chart-2);
+  --chart-3: var(--studio-shadcn-chart-3);
+  --chart-4: var(--studio-shadcn-chart-4);
+  --chart-5: var(--studio-shadcn-chart-5);
 
-  /* Font — Geist (inherited from host or fallback to system) */
-  font-family: var(--font-geist-sans, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  /* Font: the host's sans-serif face, named --font-sans by create-next-app and shadcn/ui and --font-geist-sans by
+     studio's own layout, or the system stack */
+  font-family: var(--font-sans, var(--font-geist-sans, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif));
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   font-feature-settings: "rlig" 1, "calt" 1;
   letter-spacing: -0.011em;
-}
-/* Dark — the values this block carried before it learned a second palette.
-   Higher specificity than the base rule, so the class alone decides. */
-.dark [data-studio-workspace],
-[data-studio-workspace].dark {
-  --background: #09090b;
-  --foreground: #fafafa;
-  --card: #09090b;
-  --card-foreground: #fafafa;
-  --popover: #09090b;
-  --popover-foreground: #fafafa;
-  --primary: #fafafa;
-  --primary-foreground: #09090b;
-  --secondary: #27272a;
-  --secondary-foreground: #fafafa;
-  --muted: #27272a;
-  --muted-foreground: #a1a1aa;
-  --accent: #27272a;
-  --accent-foreground: #fafafa;
-  --destructive: #dc2626;
-  --destructive-foreground: #fafafa;
-  --border: #27272a;
-  --input: #27272a;
-  --ring: #d4d4d8;
-  --chart-1: #e4e4e7;
-  --chart-2: #a1a1aa;
-  --chart-3: #71717a;
-  --chart-4: #52525b;
-  --chart-5: #3f3f46;
 }
 [data-studio-workspace] *,
 [data-studio-workspace] *::before,
@@ -150,7 +132,9 @@ const STUDIO_SCOPED_CSS = `
 [data-studio-workspace] pre,
 [data-studio-workspace] kbd,
 [data-studio-workspace] .font-mono {
-  font-family: var(--font-geist-mono, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace);
+  /* The host's monospace face, named --font-mono by create-next-app and shadcn/ui and --font-geist-mono by studio's
+     own layout, or the system stack */
+  font-family: var(--font-mono, var(--font-geist-mono, ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace));
 }
 `;
 
@@ -187,6 +171,15 @@ const NOOP_MASKING_CONFIG: MaskingConfig = {
 const REQUEST_ANSWERED_WHILE_APPLYING_SENTENCE =
   "The request was answered while an object apply was in flight, so no tab was opened.";
 
+/**
+ * Which database Schema Diff's read of `target` reaches in this shell: the connection's id, because the host's
+ * `onSchemaFetch` is addressed by nothing else, and two host connections of one engine differ in nothing else that
+ * addresses a database. Module-level because the panel calls it during render.
+ */
+function diffTargetKey(target: DatabaseConnection): string {
+  return target.id;
+}
+
 /** Why the import dialog ran nothing: no connection is open. Shown in the dialog, which stays open with its mapping. */
 export const IMPORT_WITHOUT_CONNECTION_SENTENCE =
   "Nothing was imported: no connection is open. Open the connection the data is meant for and import it again.";
@@ -209,10 +202,11 @@ function StudioWorkspaceView({
   currentUser,
   onQueryExecute,
   onStatementVerdict,
+  onDescribeSchema,
   onSchemaFetch,
   onObjectsFetch,
   onSaveQuery: onSaveQueryProp,
-  // onLoadSavedQueries — reserved for future saved-queries panel integration
+  onLoadSavedQueries,
   features: featuresProp,
   className,
   ref,
@@ -230,6 +224,16 @@ function StudioWorkspaceView({
     onSchemaFetch,
     onObjectsFetch,
   });
+
+  /**
+   * What the Docs tab's AI Describe and the profiler's AI summary ask, or undefined where the host gave no
+   * `onDescribeSchema`: both are then withheld, since they would otherwise post Studio's own `/api/ai/describe-schema`,
+   * which a host does not serve (#3739, #3750).
+   */
+  const describeSchema = useMemo(
+    () => (onDescribeSchema === undefined ? undefined : schemaDescriberOf(onDescribeSchema)),
+    [onDescribeSchema],
+  );
 
   /**
    * Whether the Source pane has an apply in flight: sent, and no answer back yet (D82).
@@ -283,11 +287,12 @@ function StudioWorkspaceView({
    * in flight raises the apply refusal and rejects, so no tab is opened or activated under the
    * dialog: the gesture was taken before the apply began, and only its answer is late (D82).
    */
-  const { requestWriter } = conn;
+  const { requestWriter, profileReader } = conn;
   const requestingConnection = conn.activeConnection;
-  const { writeServerRequest, writeServerRowAction } = useMemo<{
+  const { writeServerRequest, writeServerRowAction, writeTestDataRequest } = useMemo<{
     readonly writeServerRequest?: ServerRequestWriter;
     readonly writeServerRowAction?: ServerRowActionWriter;
+    readonly writeTestDataRequest?: TestDataRequestWriter;
   }>(() => {
     if (requestingConnection === null || requestWriter === undefined) return {};
     const ask = async (input: ObjectRequestInput): Promise<string> => {
@@ -317,6 +322,16 @@ function StudioWorkspaceView({
           ...(scope.readRanges === undefined ? {} : { readRanges: scope.readRanges }),
         }),
       writeServerRowAction: (path, action) => ask({ form: "rowAction", path, action: action.id, kind: action.kind }),
+      // Generate Test Data's whole request, asked of the host; the dialog draws its own refusal and opens no tab, so
+      // neither the workspace's refusal line nor the apply guard stands between.
+      writeTestDataRequest: (path, columns, { rows, unique }) =>
+        requestWriter(requestingConnection, {
+          form: "insert",
+          path,
+          columns: columns.map(({ name, type }) => ({ name, type })),
+          rows,
+          unique,
+        }),
     };
   }, [requestingConnection, requestWriter]);
 
@@ -346,19 +361,21 @@ function StudioWorkspaceView({
   useStudioTheme();
 
   // === Connection change effect ===
-  useEffect(() => {
+  const readOpenSchema = useStableCallback(() => {
     if (conn.activeConnection) {
       conn.fetchSchema(conn.activeConnection);
     } else {
       // Supersedes the read in flight too, so the closed connection's late answer cannot land while nothing is open.
       conn.clearSchema();
     }
+  });
+  useEffect(() => {
+    readOpenSchema();
     // Keyed on the ID, not the object: `activeConnection` is derived from the
     // host's `connections` prop, so a host that passes a fresh array on every
     // render would otherwise re-fetch the schema on every render. The ID is the
     // trigger this effect always meant — the active connection actually changing.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn.activeConnection?.id]);
+  }, [openConnectionId, readOpenSchema]);
 
   /*
    * Every open tab takes the tab type the connection's engine entry in the page's catalog states (#1085),
@@ -389,15 +406,15 @@ function StudioWorkspaceView({
    * with the reason, rather than asking a method that is not there.
    */
   const requestUnavailable = requestWrittenOnServer(activeEngine ?? undefined) && requestWriter === undefined;
+  const { setTabs } = tabMgr;
   useEffect(() => {
-    if (!conn.activeConnection) return;
-    tabMgr.setTabs((previous) =>
+    if (openConnectionId === undefined) return;
+    setTabs((previous) =>
       previous.some((tab) => tab.type !== tabType)
         ? previous.map((tab) => (tab.type === tabType ? tab : { ...tab, type: tabType }))
         : previous,
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn.activeConnection?.id, tabType]);
+  }, [openConnectionId, tabType, setTabs]);
 
   // === Modal / overlay state ===
   const [showDiagram, setShowDiagram] = useState(false);
@@ -454,8 +471,19 @@ function StudioWorkspaceView({
    * `useImperativeHandle` with no ref is a no-op, so a host that passes none is unchanged.
    */
   useImperativeHandle(ref, () => ({ catalogChanged }), [catalogChanged]);
-  const [profilerPath, setProfilerPath] = useState<readonly string[] | null>(null);
   const [codeGenPath, setCodeGenPath] = useState<readonly string[] | null>(null);
+  /**
+   * What the data profiler is open on: the object's path and the id of the connection open then, or null while it is
+   * closed; it opens only where the host reads profiles.
+   */
+  const [profilerOpenedOn, setProfilerOpenedOn] = useState<{
+    path: readonly string[];
+    connectionId: string | undefined;
+  } | null>(null);
+  // A path belongs to its connection, so the profiler closes when another one becomes the open one. While rendering and
+  // not in an effect: the profiler's own effect would run first and ask the new connection for the old one's object,
+  // with the old one's columns, which `conn.schema` still holds until the new reading answers.
+  if (profilerOpenedOn !== null && profilerOpenedOn.connectionId !== openConnectionId) setProfilerOpenedOn(null);
   /**
    * What the Test Data dialog was opened on: the object's path and the id of the connection open then, undefined where
    * none was; null while it is closed. Its statement runs only on that connection, for the reason `importOpenedOn` gives.
@@ -488,14 +516,26 @@ function StudioWorkspaceView({
     }
   });
 
+  /**
+   * The Saved tab's list: the host's where it passes either save prop, read through `onLoadSavedQueries` and read again
+   * after each save (`savedKey`), since a query saved through `onSaveQuery` never reaches the browser's store; the
+   * browser's store only where it passes neither.
+   */
+  const savesHostQueries = onSaveQueryProp !== undefined;
+  const savedQueriesSource = useMemo<SavedQueriesSource | undefined>(
+    () => (savesHostQueries || onLoadSavedQueries !== undefined ? { load: onLoadSavedQueries } : undefined),
+    [savesHostQueries, onLoadSavedQueries],
+  );
+
   // === Modal handlers (handed to `StudioModals`) ===
   const closeSaveQuery = useCallback(() => setSaveQueryDraft(null), []);
   const closeImport = useCallback(() => setImportOpenedOn(null), []);
-  const closeSafety = useCallback(() => queryExec.setSafetyCheckQuery(null), [queryExec.setSafetyCheckQuery]);
+  const { setSafetyCheckQuery, executeDialogStatement } = queryExec;
+  const closeSafety = useCallback(() => setSafetyCheckQuery(null), [setSafetyCheckQuery]);
   // Bound to the connection the statement was confirmed for: the adapter runs nothing on another one.
   const proceedSafety = queryExec.proceedSafetyCheck;
-  const closeProfiler = useCallback(() => setProfilerPath(null), []);
   const closeCodeGen = useCallback(() => setCodeGenPath(null), []);
+  const closeProfiler = useCallback(() => setProfilerOpenedOn(null), []);
   const closeTestData = useCallback(() => setTestDataDraft(null), []);
   /**
    * The import dialog's run. While no connection is open, the host's list having closed the one the dialog was opened
@@ -513,21 +553,23 @@ function StudioWorkspaceView({
         onFailure(IMPORT_WITHOUT_CONNECTION_SENTENCE);
         return false;
       }
-      return queryExec.executeDialogStatement(sql, importOpenedOn.connectionId, onFailure);
+      return executeDialogStatement(sql, importOpenedOn.connectionId, onFailure);
     },
-    [importOpenedOn, conn.activeConnection, queryExec.executeDialogStatement],
+    [importOpenedOn, conn.activeConnection, executeDialogStatement],
   );
   /**
-   * The Test Data dialog's run, only on the connection the dialog was opened on. The dialog closes on Execute by its
-   * own contract, so a statement the adapter refuses says why on the tab it closes onto.
+   * The Test Data dialog's run, only on the connection the dialog was opened on. It answers as the import dialog's run
+   * does (#1396, #3316): a run the host failed or the adapter refused, another connection being the open one included,
+   * hands the dialog its sentence through `onFailure`, so the dialog stays open with the statement, the row count and
+   * the words, and any other run closes it.
    */
   const runTestData = useCallback(
-    (sql: string) => {
+    (sql: string, onFailure?: (message: string) => void) => {
       // The dialog is drawn only while it holds what it was opened on, so this is a caller that bypassed it.
       if (testDataDraft === null) throw new Error("The Test Data dialog ran a statement without being opened.");
-      return queryExec.executeDialogStatement(sql, testDataDraft.connectionId);
+      return executeDialogStatement(sql, testDataDraft.connectionId, onFailure);
     },
-    [testDataDraft, queryExec.executeDialogStatement],
+    [testDataDraft, executeDialogStatement],
   );
   // The embedded shell never talks to the AI safety route; it answers its own analysis.
   const analyzeSafety = useCallback(
@@ -570,6 +612,21 @@ function StudioWorkspaceView({
     };
   }, [tabMgr.currentTab, activeEngine]);
 
+  const { sqlWriter } = conn;
+  /**
+   * The writer of `connection`'s SQL through the host's `writeEngineSql` (the adapter's `sqlWriter`), or undefined where
+   * the host declares none. Its `inputBytes`, `SQL_WRITING_BODY_MAX_BYTES` of JSON, is the budget the result export's
+   * chunker splits its inputs to; Schema Diff hands its whole diff to `write`. Stable, so a host that rebuilds
+   * `onObjectsFetch` on each render does not have Schema Diff ask it for the same migration again.
+   */
+  const hostSqlWriter = useStableCallback((connection: DatabaseConnection): ServerSqlWriter | undefined =>
+    sqlWriter === undefined
+      ? undefined
+      : {
+          write: <I extends SqlWritingInput>(input: I) => sqlWriter(connection, input),
+          inputBytes: SQL_WRITING_BODY_MAX_BYTES,
+        },
+  );
   /**
    * The file `format` writes of the tab's rows, or null where there is none. A SQL form of an engine whose provider
    * package writes its typed cells or column types (`sqlExportWrittenOnServer`) is asked of the host's server through
@@ -577,7 +634,6 @@ function StudioWorkspaceView({
    * each, and answered as a promise; where the host declares no SQL writer, or its server refuses, the toast carries
    * the sentence and nothing is written. Every other file is written in the browser at once, as before.
    */
-  const { sqlWriter } = conn;
   const buildResultFile = useCallback(
     (
       format: ResultExportFormat,
@@ -587,10 +643,7 @@ function StudioWorkspaceView({
       if (source === null) return null;
       if (!sqlExportWrittenOnServer(format, source)) return buildResultExport(format, { ...source, csvDelimiter });
       const connection = conn.activeConnection;
-      const writer =
-        sqlWriter === undefined || connection === null
-          ? undefined
-          : { write: (input: SqlWritingInput) => sqlWriter(connection, input), inputBytes: SQL_WRITING_BODY_MAX_BYTES };
+      const writer = connection === null ? undefined : hostSqlWriter(connection);
       return buildResultFileWith(format, { ...source, csvDelimiter }, writer).catch((error: unknown) => {
         toast({
           title: "SQL export refused",
@@ -600,7 +653,7 @@ function StudioWorkspaceView({
         return null;
       });
     },
-    [buildExportSource, sqlWriter, conn.activeConnection, toast],
+    [buildExportSource, hostSqlWriter, conn.activeConnection, toast],
   );
 
   const exportResults = useCallback(
@@ -829,7 +882,7 @@ function StudioWorkspaceView({
    */
   const runsTheActiveTab = sourceTab === undefined;
 
-  const { setTabs, activeTabId } = tabMgr;
+  const { activeTabId } = tabMgr;
   /**
    * What the source viewer writes back onto the tab it is mounted in (#789 Phase 2).
    *
@@ -892,15 +945,19 @@ function StudioWorkspaceView({
    * `toast({ title: "Applied. Reading the definition again." })`, and `useToast` is a wrapper over
    * `sonner`, whose toasts render only into a mounted `<Toaster />`. That component is mounted in
    * `src/app/layout.tsx`, which belongs to the standalone application; `src/exports/` re-exports no
-   * Toaster and this shell mounts none, so the same call in this file is a line no adopter can see
-   * and no test can assert. MEASURED: added here, it killed zero tests in
+   * Toaster and this shell mounts none. The package depends on `sonner` `^2`, though, so a host that
+   * mounts a sonner `<Toaster />` shows this shell's toasts when its `sonner` resolves to the same
+   * copy as the package's (sonner keeps its toasts in one module-level state, so two copies are two
+   * states), and a host that mounts none shows nothing. A toast is therefore never the only signal
+   * here: the same call in this file would reach only some hosts. MEASURED: added here, it killed zero tests in
    * `tests/components/studio/embedded-source.test.tsx` while deleting the clear killed three and
    * deleting the counter killed one. What announces the re-read here is the pane's own
    * `object-source-loading` region, which is an `output` element carrying an implicit
    * `role="status"`, so a screen reader is told the same thing by the surface that knows it.
-   * A failed query run follows the same rule: `useQueryAdapter` still raises its toast, and what a
-   * host's user actually sees is the results panel's own `run-failure` block, rendered from the
-   * tab's `runError` in place of the previous run's rows.
+   * A failed query run follows the same rule: `useQueryAdapter` still raises its toast, and what
+   * every host's user sees is the results panel's own `run-failure` block, rendered from the
+   * tab's `runError` in place of the previous run's rows. Because a host's Toaster shows what this
+   * shell raises, the adapter raises no invitation to star the project (#3744).
    *
    * The DRAFT is not dropped here either. The pane drops it itself, keyed on the part its plan
    * was built for, which is a key this shell does not hold and must not guess.
@@ -923,7 +980,7 @@ function StudioWorkspaceView({
     if (!inFlight) setRefusedWhileApplying(false);
   }, []);
 
-  const { addTab } = tabMgr;
+  const { addTab, openQueryTab } = tabMgr;
 
   /**
    * The new-tab shortcut, REFUSED while an object apply is in flight, and answered out loud (D82).
@@ -975,34 +1032,35 @@ function StudioWorkspaceView({
    * leaves the same two open, so the two shells do not disagree.
    *
    * THE KEYDOWN PASS. What the dialog cannot refuse is a global listener, and
-   * `grep -rE 'addEventListener\(\s*"keydown' src` answers SIX, of which exactly one can move
+   * `grep -rE 'addEventListener\(\s*"keydown' src` answers six, of which exactly one can move
    * the active tab here:
    *
    * - `StudioTabBar` in `src/components/studio/StudioTabBar.tsx`, on `document`: the new-tab shortcut, which is
    *   the one this handler guards. It opens a tab and `addTab` activates it.
-   * - `src/components/DataProfiler.tsx` (its Escape effect), on `document`, and MOUNTED BY THIS SHELL below. It is
-   *   bound only while the profiler is open, it answers Escape alone, and all it does is call the
-   *   profiler's `onClose`. It moves no tab, and it cannot unmount this pane.
+   * - `src/components/DataProfiler.tsx` (its Escape effect), on `document`, and MOUNTED BY THIS SHELL below only where
+   *   the host declared `readObjectProfile`. It is bound only while the profiler is open, answers an unhandled Escape
+   *   alone, closes only the profiler and moves no tab.
    * - `src/components/CodeGenerator.tsx`, on `document`, and MOUNTED BY THIS SHELL below. It is
    *   bound only while the generator is open, answers an unhandled Escape alone, closes only that
    *   modal and moves no tab (#879).
-   * - `ShortcutsDialog` in `src/components/ShortcutsDialog.tsx`, on `document` (#746), and MOUNTED BY THIS SHELL
-   *   indirectly - `DataProfiler.tsx` always renders one while it is open. It answers `?` alone,
-   *   opens a dialog of shortcut labels, and moves no tab.
+   * - `src/components/TestDataGenerator.tsx`, on `document`, and MOUNTED BY THIS SHELL when the host
+   *   turns on `testDataGenerator`. It is bound only while the generator is open, answers an
+   *   unhandled Escape alone, closes only that modal and moves no tab (#3748).
+   * - `ShortcutsDialog` in `src/components/ShortcutsDialog.tsx`, on `document` (#746), mounted by the standalone
+   *   shell (`StudioOverlays.tsx`) and by `DataProfiler.tsx` while it is open, which this shell mounts only as above.
+   *   It answers `?` alone, opens a dialog of shortcut labels, and moves no tab.
    * - `CommandPalette` in `src/components/CommandPalette.tsx`, on `document`, whose table rows call
    *   `handleTableClick` and DO move the active tab. That is the standalone shell's second gesture
    *   in D82, and this shell renders no palette. It is still the reason `onTableClick` above now
    *   carries the same guard: what keeps that door shut here is a covering overlay and a component
    *   this shell happens not to render, and neither is an absence.
-   * - `SidebarProvider` in `src/components/ui/sidebar.tsx`, on `window`, toggling a sidebar. It is an unused shadcn
-   *   primitive with no importer anywhere in `src` (P5), so it is not mounted here or anywhere.
    *
    * REFUSED IS NOT SWALLOWED, and on this shell that costs a surface rather than a toast. A
    * keystroke that does nothing and says nothing reads as a broken shortcut. `useToast` wraps
    * `sonner`, whose toasts render only into a mounted `<Toaster />`; this package re-exports none
    * and this shell mounts none, for the reason `handleApplied` above records, so the standalone
-   * shell's toast would be a line no adopter can see. The refusal is therefore rendered by this
-   * shell itself, as a live region, below.
+   * shell's toast would reach only a host that mounts its own. The refusal is therefore rendered by
+   * this shell itself, as a live region, below.
    *
    * WHY REFUSE THE KEYSTROKE RATHER THAN KEEP THE PANE MOUNTED, chosen and not defaulted into, and
    * it is the same choice `src/components/Studio.tsx` made for the same seam: this shell renders
@@ -1020,13 +1078,47 @@ function StudioWorkspaceView({
   }, [addTab, refuseWhileApplying]);
 
   /**
-   * The row menu's actions in THIS shell, which is four of the six (U22, #789).
+   * Schema Diff's source in this shell: the host's connections, a connection's objects through the host's
+   * `onSchemaFetch`, and a migration Studio's server writes through the host's `writeEngineSql`, because a host serves
+   * none of the routes standalone Studio's diff goes through. A connection whose engine the catalog does not serve is
+   * refused by name first, as the standalone read refuses it. The reader is stable, so a host that rebuilds
+   * `onSchemaFetch` on each render starts no new read.
+   */
+  const readSchemaForDiff = useStableCallback(async (target: DatabaseConnection, catalog: ClientCatalog) => {
+    servedEngine(catalog, target.type);
+    return { objects: [...(await onSchemaFetch(target.id))] };
+  });
+  const schemaDiffSource = useMemo<SchemaDiffSource>(
+    () => ({
+      connections: conn.connections,
+      read: readSchemaForDiff,
+      targetKey: diffTargetKey,
+      sqlWriter: hostSqlWriter,
+    }),
+    [conn.connections, readSchemaForDiff, hostSqlWriter],
+  );
+
+  /** Schema Diff's "Open in Editor" (#3592). It opens and activates a tab, so it is refused on the same rule. */
+  const openMigrationInEditor = useCallback(
+    (sql: string) => {
+      if (refuseWhileApplying()) return;
+      openQueryTab(sql);
+    },
+    [openQueryTab, refuseWhileApplying],
+  );
+
+  /**
+   * The row menu's actions in THIS shell (U22, #789).
    *
-   * The three modals below are mounted here and had nothing able to set their table once
+   * The two modals below are mounted here and had nothing able to set their table once
    * the tree replaced the flat explorer, and `handleGenerateSelect` had no caller left in
    * this file at all. Each one follows the SAME feature flag as the modal it opens, so a
-   * host that turned a feature off is not offered a menu item that opens nothing - and the
-   * profiler follows `codeGenerator` because that is the flag its own mount is gated on.
+   * host that turned a feature off is not offered a menu item that opens nothing.
+   *
+   * Profile is offered only where the host declared `readObjectProfile` (#3750): without it the
+   * profiler would read through Studio's own `/api/db/profile`, which a host does not serve
+   * (#3739). Its AI summary is asked of the host's `onDescribeSchema`, and withheld without it
+   * (`describeSchema` above).
    *
    * Per-table maintenance and creating a table are deliberately absent: this shell mounts
    * neither destination, and passed `onOpenMaintenance={noop}` and
@@ -1050,7 +1142,7 @@ function StudioWorkspaceView({
      * REFUSED while an apply is in flight, like every other gesture that moves the active tab
      * (D82). `handleGenerateSelect` mints a `Query: <object>` tab and activates it, and this row
      * menu hangs off the SAME tree rows the activation above does, so it is reachable by exactly
-     * the path that one is. The three modal openers below move no tab and are not guarded: they
+     * the path that one is. The two modal openers below move no tab and are not guarded: they
      * set a path this shell renders a modal from, and the Source pane stays mounted behind it.
      */
     onGenerateSelect: (object) => {
@@ -1062,8 +1154,11 @@ function StudioWorkspaceView({
       if (refuseWhileApplying()) return;
       tabMgr.handleGenerateCount(object.path);
     },
-    onProfileObject: features.codeGenerator ? (object) => setProfilerPath(object.path) : undefined,
     onGenerateCode: features.codeGenerator ? (object) => setCodeGenPath(object.path) : undefined,
+    onProfileObject:
+      profileReader === undefined
+        ? undefined
+        : (object) => setProfilerOpenedOn({ path: object.path, connectionId: openConnectionId }),
     onGenerateTestData: features.testDataGenerator
       ? (object) => setTestDataDraft({ path: object.path, connectionId: conn.activeConnection?.id })
       : undefined,
@@ -1093,20 +1188,26 @@ function StudioWorkspaceView({
     },
   };
 
+  /** Reads the open connection's schema again, from the schema-error line and from the diagram's failed state. */
+  const retrySchemaRead = () => {
+    if (conn.activeConnection) void conn.fetchSchema(conn.activeConnection);
+  };
+
   // === No-op callbacks for disabled features ===
   /** What the panel group may hold: below the breakpoint, only the body panel. */
   const isMobile = useIsMobile();
 
   const noop = useCallback(() => {}, []);
 
+  const { updateCurrentTab } = tabMgr;
   // Stable across keystrokes (X5): the loader gates on a boolean and writes through
   // `updateCurrentTab`, whose identity depends only on the active tab id.
   const handleLoadQuery = useCallback(
     (q: string) => {
       if (!runsTheActiveTab) return;
-      tabMgr.updateCurrentTab({ query: q });
+      updateCurrentTab({ query: q });
     },
-    [runsTheActiveTab, tabMgr.updateCurrentTab],
+    [runsTheActiveTab, updateCurrentTab],
   );
 
   const tabBarTabs = useTabSummaries(tabMgr.tabs);
@@ -1137,9 +1238,8 @@ function StudioWorkspaceView({
                 connections={conn.connections}
                 activeConnection={conn.activeConnection}
                 onSelectConnection={conn.setActiveConnection}
-                onDeleteConnection={noop}
-                onEditConnection={noop}
-                onAddConnection={noop}
+                // No add, edit or delete: the connections are the host's `connections` prop, and a control this
+                // shell cannot act on is not drawn (U7).
                 onObjectClick={onObjectClick}
                 objectActions={objectActions}
                 onShowDiagram={features.schemaDiagram ? () => setShowDiagram(true) : undefined}
@@ -1208,6 +1308,31 @@ function StudioWorkspaceView({
               </output>
             )}
 
+            {/*
+              Why the open connection's schema read was rejected (#3749): the host's `onSchemaFetch` message, which
+              standalone Studio raises as a "Schema Error" toast. Drawn here and not toasted for the same reason as the
+              lines above, and in their style, so it is stated at every width without the diagram being opened. The
+              adapter withdraws it when the next read of that connection starts or another connection is opened, and
+              never hands over a message about a connection other than the open one, so this line has no Dismiss. In its
+              place is Try again, the only way to ask for the read where no diagram is offered (#3765).
+            */}
+            {conn.schemaError !== null && (
+              <output
+                data-testid="workspace-schema-error"
+                className="flex items-start gap-2 border-b border-hairline bg-warning-tint/10 px-3 py-1.5 text-warning"
+              >
+                <SchemaReadFailure message={conn.schemaError} />
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-5 px-1.5 ml-auto text-xs text-warning hover:text-fg-bright"
+                  onClick={retrySchemaRead}
+                >
+                  Try again
+                </Button>
+              </output>
+            )}
+
             <StudioTabBar
               tabs={tabBarTabs}
               activeTabId={tabMgr.activeTabId}
@@ -1237,6 +1362,9 @@ function StudioWorkspaceView({
                         <SchemaDiagram
                           schema={conn.schema}
                           capabilities={conn.metadata?.capabilities}
+                          schemaError={conn.schemaError}
+                          isLoadingSchema={conn.isLoadingSchema}
+                          onRetrySchema={retrySchemaRead}
                           onClose={() => setShowDiagram(false)}
                         />
                       </React.Suspense>
@@ -1290,7 +1418,9 @@ function StudioWorkspaceView({
                                   ? () => setSaveQueryDraft({ type: activeType, query: tabMgr.currentTab.query })
                                   : undefined
                               }
-                              onExecuteQuery={() => queryExec.executeQuery()}
+                              // The editor's run target, as the standalone RUN reads it: the selection,
+                              // else the statement at the caret, else the whole text.
+                              onExecuteQuery={() => queryExec.executeQuery(queryEditorRef.current?.getEffectiveQuery())}
                               onCancelQuery={queryExec.cancelQuery}
                               // Withheld, not `noop`: this shell runs no transaction,
                               // no sandbox and no inline editing, so `transactionActive`
@@ -1319,10 +1449,13 @@ function StudioWorkspaceView({
                                 value={tabMgr.currentTab.query}
                                 documentId={tabMgr.currentTab.id}
                                 onContentChange={(val) => tabMgr.updateTabById(tabMgr.currentTab.id, { query: val })}
+                                // RUN's path, handed the statement the editor resolved at the caret.
+                                onExecute={(query) => queryExec.executeQuery(query)}
                                 language={editorLanguageOfTabType(engineCatalog, tabMgr.currentTab.type)}
                                 databaseType={conn.activeConnection?.type}
                                 schemaContext={conn.schemaContext}
                                 capabilities={conn.metadata?.capabilities}
+                                labels={conn.metadata?.labels}
                               />
                             </div>
                           </>
@@ -1427,14 +1560,27 @@ function StudioWorkspaceView({
                         runError={tabMgr.currentTab.runError}
                         schema={conn.schema}
                         schemaContext={conn.schemaContext}
+                        schemaError={conn.schemaError}
                         activeConnection={conn.activeConnection}
                         metadata={conn.metadata}
+                        // Withheld, as the editor is handed no `onExplain`: a plan is built and drawn by Studio's
+                        // server, and the host's `onQueryExecute` carries no plan request (#3741).
+                        withholdsExplain
+                        // Withheld where the host turned charts off (`features.charts`): the Charts tab and the
+                        // Dashboard tab, which draws the charts saved from it.
+                        withholdsCharts={!features.charts}
                         historyKey={queryExec.historyKey}
                         savedKey={savedKey}
                         maskingEnabled={false}
                         onToggleMasking={undefined}
                         userRole={currentUser?.role}
                         maskingConfig={NOOP_MASKING_CONFIG}
+                        offersAiDescribe={describeSchema !== undefined}
+                        onDescribeSchema={
+                          describeSchema === undefined
+                            ? undefined
+                            : (input) => describeSchema({ mode: "full", ...input })
+                        }
                         editingEnabled={false}
                         pendingChanges={[]}
                         onCellChange={noop as never}
@@ -1447,6 +1593,9 @@ function StudioWorkspaceView({
                         isLoadingMore={tabMgr.currentTab.isLoadingMore}
                         onExportResults={exportResults}
                         onCopyResults={copyResults}
+                        onOpenMigrationInEditor={openMigrationInEditor}
+                        schemaDiffSource={schemaDiffSource}
+                        savedQueriesSource={savedQueriesSource}
                       />
                     </ResizablePanel>
                   </ResizablePanelGroup>
@@ -1462,6 +1611,7 @@ function StudioWorkspaceView({
         activeConnection={conn.activeConnection}
         schema={conn.schema}
         schemaContext={conn.schemaContext}
+        schemaError={conn.schemaError}
         capabilities={conn.metadata?.capabilities}
         databaseType={conn.activeConnection?.type}
         connectionName={conn.activeConnection?.name}
@@ -1480,21 +1630,35 @@ function StudioWorkspaceView({
         onProceedSafety={proceedSafety}
         onAnalyzeSafety={analyzeSafety}
         showCodeGenerator={features.codeGenerator}
-        profilerPath={profilerPath}
-        onCloseProfiler={closeProfiler}
-        // NOT the grid's no-op configuration: this profiler has always masked the built-in kinds,
-        // in the summary it hands a host's onDescribeSchema too, and #1421 keeps that. Parity
-        // with this shell's grid, which masks nothing, is a separate decision.
-        profilerMasking={{ config: DEFAULT_MASKING_CONFIG, enabled: true, role: currentUser?.role }}
         codeGenPath={codeGenPath}
         onCloseCodeGen={closeCodeGen}
         showTestDataGenerator={features.testDataGenerator}
         testDataPath={testDataDraft?.path ?? null}
         onCloseTestData={closeTestData}
         onExecuteTestData={runTestData}
-        unlimitedWarningOpen={queryExec.unlimitedWarningOpen}
-        onUnlimitedWarningChange={queryExec.setUnlimitedWarningOpen}
-        onLoadAll={queryExec.handleUnlimitedQuery}
+        writeTestDataRequest={writeTestDataRequest}
+        profiler={
+          profileReader === undefined
+            ? undefined
+            : {
+                path: profilerOpenedOn?.path ?? null,
+                onClose: closeProfiler,
+                // The masking the shell hands its results grid, so the profiler masks the columns the grid masks.
+                masking: { config: NOOP_MASKING_CONFIG, enabled: false, role: currentUser?.role },
+                onProfile: ({ connectionId, tablePath, columns }) =>
+                  profileReader(connectionId, { path: tablePath, columns }),
+                offersAiSummary: describeSchema !== undefined,
+                onDescribeSchema:
+                  describeSchema === undefined
+                    ? undefined
+                    : ({ schemaContext }) =>
+                        describeSchema({
+                          mode: "table",
+                          schemaContext,
+                          databaseType: conn.activeConnection?.type,
+                        }),
+              }
+        }
       />
 
       {/*
@@ -1513,7 +1677,7 @@ function StudioWorkspaceView({
         `MutationObserver`), so a body child created afterwards - which is exactly when this renders
         - is not marked: portaled, the same measurement answers `[]` and the region IS returned by
         `byRole("status")`. A portal is NOT this shell's house style for a float of its own:
-        `DataProfiler`, mounted above, is an in-place `fixed inset-0 z-50` div, and its Escape
+        `DataProfiler`, which standalone Studio mounts, is an in-place `fixed inset-0 z-50` div, and its Escape
         docblock in `src/components/DataProfiler.tsx` records staying inside the subtree as a
         deliberate choice, while `QuerySafetyDialog`, mounted above too, portals only because it has
         been the Radix alert dialog since #1191, whose `AlertDialogContent` renders through

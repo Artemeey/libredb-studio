@@ -29,7 +29,7 @@ import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@
 import { PROVIDER_TEXT_WITHHELD, withheldErrorMessage } from "@/lib/db/operations/provider-text";
 import { PACKAGE_DEFECT_PREFIX } from "@/lib/api/package-errors";
 import type { KeyScanAnswer, KeyScanRequest, ProviderImpl } from "@libredb/provider-sdk/calls";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import { grammarSha256 } from "@/lib/db/grammar-digest";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
@@ -439,7 +439,7 @@ describe("POST /api/db/keys/scan", () => {
  * The route in a declared shape (spec 3.4, 4.6): a prefix walk's provider walks a byte-ordered key
  * space with an opaque cursor and a literal prefix, and names no database in it.
  */
-describe("POST /api/db/keys/scan in a declared shape", () => {
+describe("control 3.43: POST /api/db/keys/scan in a declared shape", () => {
   const PREFIX_SCAN = {
     defaultCount: 500,
     maxCount: 1000,
@@ -956,7 +956,7 @@ describe("POST /api/db/keys/scan for one level", () => {
   });
 });
 
-describe("POST /api/db/keys/scan under governance", () => {
+describe("control 3.43: POST /api/db/keys/scan under governance", () => {
   const GOVERNANCE_ENV: Readonly<Record<string, string>> = {
     GOVERNANCE_SOURCE: "postgres",
     GOVERNANCE_POSTGRES_URL: "postgresql://libredb_studio@db.internal:5432/libredb?sslmode=verify-full",
@@ -994,7 +994,12 @@ describe("POST /api/db/keys/scan under governance", () => {
     }
     recordedEvents.length = 0;
     sinkState = IDLE_SINK;
-    mockGetSession.mockImplementation(async () => ({ role: "user", username: "alice", idpSubject: SUBJECT }));
+    mockGetSession.mockImplementation(async () => ({
+      role: "user",
+      username: "alice",
+      idpSubject: SUBJECT,
+      idpIssuer: "https://idp.example.test",
+    }));
   });
 
   afterEach(() => {

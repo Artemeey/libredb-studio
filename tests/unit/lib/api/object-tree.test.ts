@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto";
 import type { CallContext, SocketEgress, TreeAnswer, TreeRequest } from "@libredb/provider-sdk/calls";
 import { EXECUTE_SLACK_MS, executeDeadlineFor } from "@/lib/api/editor-query";
 import {
+  folderDescriptions,
   type GrantedObjectTree,
   grantedObjectTree,
   type ObjectTree,
@@ -530,7 +531,7 @@ describe("objectTree", () => {
 });
 
 describe("grantedObjectTree", () => {
-  test("each granted read is one host core tree call on the walk's one session, a fresh request, and a fresh context on the grant's one deadline and one signal, of deadline, signal, env and the session's socket egress alone", async () => {
+  test("each granted read is one host core tree call on the walk's one session, a fresh request, and a fresh context on the grant's one deadline with a signal of its own, released once the read settled, of deadline, signal, env and the session's socket egress alone", async () => {
     const provider = providerOf();
     const seen: { session: unknown; request: TreeRequest; ctx: CallContext }[] = [];
     const container = ["app"];
@@ -562,7 +563,7 @@ describe("grantedObjectTree", () => {
     ]);
     expect(new Set(seen.map(({ session }) => session)).size).toBe(1);
     expect(new Set(seen.map(({ ctx }) => ctx)).size).toBe(seen.length);
-    expect(new Set(seen.map(({ ctx }) => ctx.signal)).size).toBe(1);
+    expect(new Set(seen.map(({ ctx }) => ctx.signal)).size).toBe(seen.length);
     for (const { ctx } of seen) {
       expect(Object.keys(ctx).sort()).toEqual(["deadline", "env", "signal", "socketEgress"]);
       expect(ctx.deadline).toBe(grant.deadline);
@@ -700,7 +701,7 @@ const WITHIN_READS: readonly {
 ];
 
 describe("objectTreeWithinCall", () => {
-  test("each read is one host core tree call on the tree's one session, a fresh request, and a fresh context on the call's one deadline and one signal, of deadline, signal, env and the session's socket egress alone", async () => {
+  test("each read is one host core tree call on the tree's one session, a fresh request, and a fresh context on the call's one deadline with a signal of its own, released once the read settled, of deadline, signal, env and the session's socket egress alone", async () => {
     const provider = providerOf();
     const seen: { session: unknown; request: TreeRequest; ctx: CallContext }[] = [];
     const parent = ["app"];
@@ -732,7 +733,7 @@ describe("objectTreeWithinCall", () => {
     ]);
     expect(new Set(seen.map(({ session }) => session)).size).toBe(1);
     expect(new Set(seen.map(({ ctx }) => ctx)).size).toBe(seen.length);
-    expect(new Set(seen.map(({ ctx }) => ctx.signal)).size).toBe(1);
+    expect(new Set(seen.map(({ ctx }) => ctx.signal)).size).toBe(seen.length);
     for (const { ctx } of seen) {
       expect(Object.keys(ctx).sort()).toEqual(["deadline", "env", "signal", "socketEgress"]);
       expect(ctx.deadline).toBe(call.deadline);
@@ -743,10 +744,10 @@ describe("objectTreeWithinCall", () => {
     expect(requests[1]?.parent).not.toBe(parent);
     expect(requests[2]?.container).not.toBe(parent);
     expect(requests[3]?.path).not.toBe(path);
-    const reason = new DOMException(marker(), "AbortError");
-    caller.abort(reason);
-    expect(seen[0]?.ctx.signal.aborted).toBe(true);
-    expect(seen[0]?.ctx.signal.reason).toBe(reason);
+    // Each read's deadline was released once it settled (#3531), so a caller that leaves afterwards ends none; one that
+    // leaves while a read is pending is the case below.
+    caller.abort(new DOMException(marker(), "AbortError"));
+    expect(seen.map(({ ctx }) => ctx.signal.aborted)).toEqual(seen.map(() => false));
   });
 
   test("it answers the provider's answer by reference, states its session's object model, and reads a listing that says the inventory needs configuration as no container", async () => {
@@ -1098,5 +1099,106 @@ describe("the tree facades on a session target", () => {
       objectTree({ ...unstated.target, session: { calls: offered, tree } }, new AbortController().signal, ROUTE),
     ).toThrow("The session offers objects.tree and states no object model, a defect of the host's session.");
     expect(unstated.calls).toEqual([]);
+  });
+});
+
+describe("folderDescriptions", () => {
+  const folder = { container: ["app"], kind: "table", limit: 600, defaultSql: false };
+  const large = () => hostCore().descriptions.state().large;
+  const neverAborted = new AbortController().signal;
+
+  /** Gives the event loop turns until `holds` does, at most two seconds. */
+  const untilTrue = async (holds: () => boolean): Promise<void> => {
+    const from = performance.now();
+    while (!holds()) {
+      if (performance.now() - from > 2_000) throw new Error("What the test waited for did not come.");
+      // oxlint-disable-next-line no-await-in-loop -- one turn at a time.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+
+  test("a folder waits for room before its read's deadline starts, and a long wait is logged", async () => {
+    const { target, calls } = packageTarget();
+    const others = await hostCore().descriptions.take(large().objects, neverAborted);
+    const warned = spyOn(logger, "warn").mockImplementation(() => {});
+    let now = Date.now();
+    try {
+      const describeFolder = folderDescriptions(target, neverAborted, ROUTE, () => now);
+      const reading = describeFolder(folder, async ({ details }) => details.length);
+      await untilTrue(() => large().waiting === 1);
+      now += 10_000;
+      others.release();
+
+      expect(await reading).toBe(0);
+      expect(calls.map(({ request }) => request)).toEqual([
+        { action: "describeMany", container: ["app"], kind: "table", limit: 600 },
+      ]);
+      expect(calls[0]?.ctx.deadline).toBe(now + 2_000 + EXECUTE_SLACK_MS);
+      const logged = [
+        [
+          "A folder waited long for room before it was described; a server with more memory describes more at once",
+          { route: ROUTE, objects: 600, waitedMs: 10_000 },
+        ],
+      ];
+      expect(warned.mock.calls).toEqual(logged as never);
+
+      // One that found room logs nothing.
+      await describeFolder({ ...folder, defaultSql: true }, async () => undefined);
+      expect(calls[1]?.request).toEqual({
+        action: "describeMany",
+        container: ["app"],
+        kind: "table",
+        limit: 600,
+        defaultSql: true,
+      });
+      expect(warned.mock.calls).toEqual(logged as never);
+      expect(large()).toMatchObject({ described: 0, waiting: 0 });
+    } finally {
+      warned.mockRestore();
+    }
+  });
+
+  test("a read its caller left keeps its room until the package ended it, on a server-level connection's catalog too", async () => {
+    const served = packageTarget();
+    const model = composeObjectModel(declaredObjectModel(providerOf().getCapabilities()));
+    const server: TreeTarget = { ...packageTarget().target, catalogs: { model, open: async () => served.target } };
+    for (const [target, container] of [
+      [served.target, ["app"]],
+      [server, ["sales", "app"]],
+    ] as const) {
+      const answer = Promise.withResolvers<TreeAnswer>();
+      served.target.session.tree = () => answer.promise;
+      const caller = new AbortController();
+      const taken = mock(async () => undefined);
+      const reading = failure(() => folderDescriptions(target, caller.signal, ROUTE)({ ...folder, container }, taken));
+      // oxlint-disable-next-line no-await-in-loop -- one target after the other.
+      await untilTrue(() => served.marks.at(-1) === "started");
+      caller.abort(new DOMException("The request went away.", "AbortError"));
+      // oxlint-disable-next-line no-await-in-loop -- one target after the other.
+      expect(await reading).toBeInstanceOf(QueryCancelledError);
+      expect(served.marks.at(-1)).toBe("ended stopped");
+      expect(large().described).toBe(600);
+      expect(taken).not.toHaveBeenCalled();
+
+      answer.resolve({ details: [] });
+      // oxlint-disable-next-line no-await-in-loop -- the next target's read starts with nothing described.
+      await untilTrue(() => large().described === 0);
+    }
+  });
+
+  test("a read the package never ends gives its room back at its deadline", async () => {
+    const { target, marks } = packageTarget("offered", 0);
+    target.session.tree = () => new Promise(() => {});
+    const caller = new AbortController();
+    // The deadline is 100 ms from now.
+    const clock = () => Date.now() - EXECUTE_SLACK_MS + 100;
+    const reading = failure(() =>
+      folderDescriptions(target, caller.signal, ROUTE, clock)(folder, async () => undefined),
+    );
+    await untilTrue(() => marks.at(-1) === "started");
+    caller.abort(new DOMException("The request went away.", "AbortError"));
+    expect(await reading).toBeInstanceOf(QueryCancelledError);
+    expect(large().described).toBeGreaterThanOrEqual(600);
+    await untilTrue(() => large().described === 0);
   });
 });

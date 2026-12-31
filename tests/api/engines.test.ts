@@ -10,7 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { parseGrantRegister, type RegisterRow } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterRow } from "@/lib/grant-register";
 import {
   composeStatementLanguageData,
   type ProviderManifest,
@@ -46,9 +46,10 @@ import {
   withStatementLanguageData,
 } from "../helpers/package-catalog";
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "user", username: "ada" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "user",
+  username: "ada",
+}));
 
 // Spread over the real module: a partial replacement stays installed process-wide and breaks the
 // next importer of an export this one forgot.
@@ -65,14 +66,19 @@ const { GET, dynamic } = await import("@/app/api/engines/route");
 
 /** The grants of an engine the browser reads. */
 const CLIENT_GRANT_KEYS = [
+  "agentCredential",
+  "agentCredentialRequired",
   "agentExecution",
   "agentReadings",
   "confirmExemptForms",
   "connectionFieldClasses",
   "decidesAlone",
+  "exposable",
   "maskingExemptColumns",
+  "readRootsRequired",
   "readsSqlText",
   "reviewedGrammar",
+  "serverLevelAtCatalogChoice",
   "sshTunnel",
   "statementLanguage",
   "writeReach",
@@ -101,6 +107,7 @@ const FORBIDDEN_KEYS = [
   "readsTrustMaterial",
   "connectBudgetMs",
   "requestsStatementLanguage",
+  "reviewedStatementGrammar",
 ];
 
 beforeEach(() => {
@@ -346,7 +353,19 @@ describe("GET /api/engines", () => {
     for (const engine of body.engines) {
       expect([engine.id, Object.keys(engine).sort()]).toEqual([
         engine.id,
-        ["agentRail", "client", "declaredCatalogCapture", "grants", "id", "presentation", "relatives", "sqlText"],
+        [
+          "agentContainers",
+          "agentRail",
+          "client",
+          "declaredCatalogCapture",
+          "declaredColumnValues",
+          "declaredObjectTree",
+          "grants",
+          "id",
+          "presentation",
+          "relatives",
+          "sqlText",
+        ],
       ]);
       expect([engine.id, Object.keys(engine.grants).sort()]).toEqual([engine.id, CLIENT_GRANT_KEYS]);
     }

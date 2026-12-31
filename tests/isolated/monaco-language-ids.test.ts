@@ -55,12 +55,18 @@
  * Measured on monaco-editor 0.57.0, 2026-09-28: 89 basic ids, 4 rich ids, and exactly one of the
  * four rich ids (`json`) absent from the 89, the same counts 0.56.0 gave on 2026-09-13; and on
  * 2026-09-30 one core id, `plaintext`, in the one `min/vs/editor-*.js` file the package ships.
+ * Measured again on monaco-editor 0.58.0, 2026-12-12: the same 89 basic ids, 4 rich ids, `json` the one
+ * rich id absent from the basic ones, and `plaintext` the one core id.
  *
  * THE FLEET IT READS. It built every legacy provider through the REAL `createDatabaseProvider` and read the kinds each
  * declared, which is why it lives under `tests/isolated/`: every file under `tests/api/` mocks the factory. No legacy
  * engine is left since LibreDB moved into its provider package (#3182), so the fleet is every shipped engine's committed
  * declaration (tests/helpers/shipped-engines.ts), whose object model states each kind's `sourceLanguage` as the browser
  * is handed it.
+ *
+ * A LANGUAGE THE ENGINE BRINGS. A package may state a tokenizer or a console as data under an id of its own, and a kind
+ * of the same engine may then declare that id. Studio registers it before the source viewer mounts
+ * (`tests/components/object-source/ObjectSourceView.test.tsx` holds that), so it is counted for that engine alone.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -96,7 +102,7 @@ const EDITOR_CORE_DIR = join(MONACO_ROOT, "min/vs");
  * re-measure rather than to edit the digit. Read from the installed package so a dependency bump
  * fails here first, with the old and the new version both on screen.
  */
-const MONACO_VERSION = "0.57.0";
+const MONACO_VERSION = "0.58.0";
 const BASIC_LANGUAGE_COUNT = 89;
 
 /**
@@ -145,14 +151,32 @@ const core = extractCoreLanguageIds(
     .join("\n"),
 );
 
+/** The id `declaration`'s engine brings a tokenizer or a console for as data, which Studio registers; else undefined. */
+function broughtLanguage(declaration: ReturnType<typeof shippedEngines>[number]["declaration"]): string | undefined {
+  const language = declaration.editor.language;
+  return language?.tokenizerData !== undefined || language?.consoleData !== undefined ? language.monacoId : undefined;
+}
+
 /**
  * Every `sourceLanguage` a shipped engine's committed declaration states for a kind of its object model, with the kind
- * it came from.
+ * it came from and whether its own engine brings that language.
  */
-function everyDeclaredSourceLanguage(): readonly { readonly where: string; readonly language: string }[] {
+function everyDeclaredSourceLanguage(): readonly {
+  readonly where: string;
+  readonly language: string;
+  readonly brought: boolean;
+}[] {
   return shippedEngines().flatMap(({ id, declaration }) =>
     (declaration.objects?.objectKinds ?? []).flatMap((kind) =>
-      typeof kind.sourceLanguage === "string" ? [{ where: `${id}/${kind.id}`, language: kind.sourceLanguage }] : [],
+      typeof kind.sourceLanguage === "string"
+        ? [
+            {
+              where: `${id}/${kind.id}`,
+              language: kind.sourceLanguage,
+              brought: kind.sourceLanguage === broughtLanguage(declaration),
+            },
+          ]
+        : [],
     ),
   );
 }
@@ -219,7 +243,7 @@ describe("the installed editor's language ids", () => {
       declared = everyDeclaredSourceLanguage();
     });
 
-    test("every declared sourceLanguage is an id the installed editor registers", () => {
+    test("every declared sourceLanguage is an id the installed editor registers, or one its own engine brings", () => {
       const registered = new Set([...basic, ...rich, ...core]);
 
       // The zero-iteration case of the loop below certifies NOTHING about the fleet, and a fleet
@@ -230,7 +254,7 @@ describe("the installed editor's language ids", () => {
         throw new Error("the language guard inspected 0 declared languages, so it certifies nothing about the fleet");
       }
 
-      const unregistered = declared.filter((entry) => !registered.has(entry.language));
+      const unregistered = declared.filter((entry) => !registered.has(entry.language) && !entry.brought);
       // Named, so a failure says which kind on which engine declared what, rather than false. This
       // is the assertion the whole file exists for, and it is asserted BEFORE the content control
       // below on purpose: MEASURED, with the control first, declaring `plsql` on Oracle died on the
@@ -247,6 +271,7 @@ describe("the installed editor's language ids", () => {
       // other side until the last legacy engine left (#3182).
       const languages = new Set(declared.map((entry) => entry.language));
       for (const language of ["sql", "json", "xml", "plaintext"]) expect([...languages]).toContain(language);
+      expect(declared.filter(({ brought }) => brought).map(({ where }) => where)).toContain("surrealdb/table");
     });
   });
 });

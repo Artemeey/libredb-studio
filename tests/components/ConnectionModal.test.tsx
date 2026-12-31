@@ -169,6 +169,7 @@ function getDefaultForm() {
     setQueryTimeout: mockSetQueryTimeout,
     skipObjectScan: false,
     setSkipObjectScan: mockSetSkipObjectScan,
+    offersObjectScanChoice: true,
     readOnly: false,
     setReadOnly: mockSetReadOnly,
     allowInsecureAuth: false,
@@ -270,6 +271,7 @@ function getDefaultForm() {
         icon: () => React.createElement("span", null, "PG"),
         color: "text-hue-blue",
         location: "external",
+        products: [],
       },
       {
         value: "mysql",
@@ -277,6 +279,7 @@ function getDefaultForm() {
         icon: () => React.createElement("span", null, "MY"),
         color: "text-hue-amber",
         location: "external",
+        products: [],
       },
       {
         value: "sqlite",
@@ -284,6 +287,7 @@ function getDefaultForm() {
         icon: () => React.createElement("span", null, "SL"),
         color: "text-hue-cyan",
         location: "external",
+        products: [],
       },
       {
         value: "mongodb",
@@ -291,6 +295,7 @@ function getDefaultForm() {
         icon: () => React.createElement("span", null, "MG"),
         color: "text-hue-emerald",
         location: "external",
+        products: [],
       },
       {
         value: "redis",
@@ -298,6 +303,7 @@ function getDefaultForm() {
         icon: () => React.createElement("span", null, "RD"),
         color: "text-hue-red",
         location: "external",
+        products: [],
       },
     ],
     ...mockFormOverrides,
@@ -577,7 +583,7 @@ const MOCK_FIELD_COPY: Record<string, MockFieldCopy> = {
         "With no SSL mode this driver sends the password in cleartext, so the connection is refused unless this is ticked. Choose an SSL mode under SSL / TLS instead wherever the server offers one.",
     },
   },
-  // Mirrored from the real entry (#1089 6.1), which packages/provider-etcd/libredb-provider.json states.
+  // Mirrored from the real entry (#1089 6.1), which libredb-studio-plugins/providers/etcd/libredb-provider.json states.
   etcd: {
     fieldHints: {
       host: "A name or address only. For etcdctl's --endpoints=https://10.0.0.5:2379, type 10.0.0.5 here, 2379 in Port, and choose an SSL mode under SSL / TLS.",
@@ -586,7 +592,7 @@ const MOCK_FIELD_COPY: Record<string, MockFieldCopy> = {
         "etcd receives the password, then a token on every call, so a password needs an SSL mode other than disable, with or without an SSH tunnel.",
     },
   },
-  // Mirrored from the real entry (Neo4j spec A7), which packages/provider-neo4j/libredb-provider.json states.
+  // Mirrored from the real entry (Neo4j spec A7), which libredb-studio-plugins/providers/neo4j/libredb-provider.json states.
   neo4j: {
     fieldHints: { database: "Leave empty to use the server's home database." },
   },
@@ -690,7 +696,7 @@ const MOCK_FIELD_COPY: Record<string, MockFieldCopy> = {
         "Sends the username and password in clear text to the management API and the AMQP port, where anyone on the path can read them. Prefer an SSL mode and the TLS ports 15671 and 5671.",
     },
   },
-  // Mirrored from the real entry, which packages/provider-spark/libredb-provider.json states.
+  // Mirrored from the real entry, which libredb-studio-plugins/providers/spark/libredb-provider.json states.
   spark: {
     fieldLabels: { host: "Host", port: "Port", password: "Token", database: "Catalog", schema: "Namespace" },
     fieldPlaceholders: { database: "server default (spark_catalog)", schema: "catalog default" },
@@ -837,7 +843,7 @@ mock.module("lucide-react", () => {
 
 // ── Imports AFTER mocks ─────────────────────────────────────────────────────
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { fireEvent, cleanup, act } from "@testing-library/react";
+import { fireEvent, cleanup, act, within } from "@testing-library/react";
 import { renderWithEngineCatalog as render } from "../helpers/engine-catalog";
 import { ConnectionModal } from "@/components/ConnectionModal";
 
@@ -1157,7 +1163,10 @@ describe("ConnectionModal", () => {
 
   test("database type buttons render", () => {
     const props = createDefaultProps();
-    const { queryByText } = render(React.createElement(ConnectionModal, props));
+    const { getByLabelText, getByRole } = render(React.createElement(ConnectionModal, props));
+    fireEvent.click(getByLabelText("Change engine"));
+    // The list's own cards: the row above it names the chosen engine too.
+    const { queryByText } = within(getByRole("group"));
 
     expect(queryByText("PostgreSQL")).not.toBeNull();
     expect(queryByText("MySQL")).not.toBeNull();
@@ -1490,7 +1499,8 @@ describe("ConnectionModal", () => {
 
   test("clicking a different DB type card sets type, default port, and resets test result", () => {
     const props = createDefaultProps();
-    const { getByText } = render(React.createElement(ConnectionModal, props));
+    const { getByLabelText, getByText } = render(React.createElement(ConnectionModal, props));
+    fireEvent.click(getByLabelText("Change engine"));
 
     const mysqlButton = getByText("MySQL").closest("button");
     expect(mysqlButton).not.toBeNull();
@@ -1499,6 +1509,29 @@ describe("ConnectionModal", () => {
     expect(mockSetType).toHaveBeenCalledWith("mysql");
     expect(mockSetPort).toHaveBeenCalledWith("3306");
     expect(mockSetTestResult).toHaveBeenCalledWith(null);
+  });
+
+  // #3632: the AI access panel is the standalone shell's, handed in; the dialog draws it last, after the SSL / TLS
+  // and SSH panels and the connection's settings (query timeout, no-scan, read-only), outside the panels' file-engine
+  // condition.
+  test("the panel a shell passes is drawn for a network and a file engine alike", () => {
+    const edited = { id: "own-pg", name: "Own", type: "postgres", createdAt: new Date(0) };
+    const aiAccessPanel = mock((form: { readonly type: string | null }, editing: { readonly id: string } | null) =>
+      React.createElement("div", { "data-testid": "shell-ai-access" }, `${form.type} ${editing?.id ?? "new"}`),
+    );
+    for (const type of ["postgres", "sqlite"]) {
+      mockFormOverrides = { type };
+      const { getByTestId, unmount } = render(
+        React.createElement(ConnectionModal, createDefaultProps({ aiAccessPanel, editConnection: edited })),
+      );
+      expect(getByTestId("shell-ai-access").textContent).toBe(`${type} own-pg`);
+      unmount();
+    }
+  });
+
+  test("a shell that passes no panel draws none", () => {
+    const { queryByTestId } = render(React.createElement(ConnectionModal, createDefaultProps()));
+    expect(queryByTestId("shell-ai-access")).toBeNull();
   });
 
   // ── 32. SQLite type renders the file path input and its onChange updates database ──
@@ -2682,6 +2715,20 @@ describe("ConnectionModal: a sign-in select's fields, the account-only host row 
     // The engine declares no Host hint, so none is drawn and the box names none.
     expect(container.querySelector('[data-testid="host-hint"]')).toBeNull();
     expect(account.getAttribute("aria-describedby")).toBeNull();
+  });
+
+  test("the host a Host box's reading reads is drawn as its hint, which the box names", () => {
+    mockFormOverrides = {
+      type: "acmesignin",
+      host: "myorg-myacct",
+      hostHint: "Studio connects to myorg-myacct.acme-cloud.example.",
+    };
+    const { container } = render(React.createElement(ConnectionModal, createDefaultProps()));
+    const account = container.querySelector("#host") as HTMLInputElement;
+    expect(container.querySelector('[data-testid="host-hint"]')?.textContent).toBe(
+      "Studio connects to myorg-myacct.acme-cloud.example.",
+    );
+    expect(account.getAttribute("aria-describedby")).toBe("host-hint");
   });
 
   test("an engine with a port keeps host and port side by side, the localhost example and the static hint", () => {

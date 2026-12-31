@@ -29,11 +29,10 @@
  * Without that, the reconcile below would drop the record because the NEW provider holds no transaction, and the old
  * one would stay open under a credential its owner no longer holds, on a provider their requests no longer reach.
  *
- * SESSION means the authenticated account, `UserPayload.username` from the JWT the route already
- * has through `guardRoute`. That is the only stable identity field in the payload - the comment in
- * `require-session.ts` says so, and the rate limiter is keyed on it for the same reason. Under
- * governance it is the identity provider subject instead, which the record keeps beside the
- * username, because there the username is a display label that can change (docs/GOVERNANCE.md#row-semantics). There is
+ * SESSION means the authenticated person, the principal of the session the route already has through `guardRoute`
+ * (src/lib/session-principal.ts), which the rate limiter is keyed on too: the identity provider's subject at its issuer
+ * where the session carries one, because there the username is a display label that can change and that two people can
+ * share, and the account's username otherwise. There is
  * no per-tab or per-browser identifier anywhere in the token or the cookie, so two tabs of ONE
  * account share a transaction, deliberately: that is the same person, and the alternative would be
  * inventing an id the product does not have.
@@ -42,9 +41,10 @@
  * refusal that never lifts is a second defect: it would leave a connection unusable to everyone
  * else for as long as one abandoned tab holds it. Two independent releases apply.
  *
- *  1. The route reconciles against the provider on every call. No provider rolls back on a timer of its own: the
- *     package sessions that offer a transaction end it at its commit, its rollback or the session's
- *     close, and a session the server ends ends its transaction. When the provider reports no open transaction, the
+ *  1. The route reconciles against the provider on every call. A package session may roll a transaction back on a
+ *     timer of its own, as two do five minutes after its BEGIN, as their legacy providers did; every session that
+ *     offers a transaction ends it at its commit, its rollback or the session's close, and a session the server ends
+ *     ends its transaction. When the provider reports no open transaction, the
  *     record is dropped and the connection is free.
  *  2. This lease expires after `OWNERSHIP_IDLE_MS` with no action from the owner. That is the
  *     release that matters for the package sessions that have no timeout of their own:
@@ -91,6 +91,14 @@
  * reason the route refuses a BEGIN, a statement, a COMMIT or a ROLLBACK of the owner's while such a call still runs
  * (`stoppedCallRunning`), before it is sent: on a connection that runs one call at a time it would queue behind the
  * stopped call, which may end the transaction first.
+ *
+ * A SCHEMA MIGRATION HOLDS ITS CONNECTION BY THE SAME RECORD (src/app/api/db/schema-migration/route.ts), whether it
+ * runs in one transaction or statement by statement: `claimMigration` claims the free key before anything is sent, and
+ * `finishMigration` ends the claim by what the migration left of its session. While it runs (`migrating`) no read acts
+ * on the record, its lease does not lapse, and the transaction route sends nothing of anybody's, so no other tab can
+ * commit or roll back a migration that is half done, and a second one is refused. A transaction the migration could not
+ * end stays on record as its owner's, who can then roll it back, and a call it stopped waiting for holds the record as
+ * any stopped call of an owner's does, until it has settled and what it left open was rolled back.
  */
 import { randomUUID } from "node:crypto";
 import type { SessionState } from "@libredb/provider-sdk/errors";
@@ -119,13 +127,9 @@ export interface TransactionEventScope {
 export type TransactionEnd = Exclude<TransactionOutcome, "open">;
 
 export interface TransactionOwner {
-  /** `UserPayload.username` of the session that ran the successful `begin`. */
-  username: string;
-  /**
-   * Under governance, the identity provider subject of that session, the owner its key frames: the
-   * identity the route compares, since a username is only a display label there. Absent without
-   * governance.
-   */
+  /** The principal of the session that ran the successful `begin`, the identity the route compares. */
+  principal: string;
+  /** Under governance, the identity provider subject of that session, the owner its key frames. Absent without it. */
   subject?: string;
   /**
    * Under governance, the cache key of the provider that `begin` ran on, which frames the credential of the owner's
@@ -164,6 +168,8 @@ export interface TransactionOwner {
    * any is in flight, or a stopped one still runs (`unsettled`), no read acts on the record (`callsRunning`).
    */
   inFlight: number;
+  /** Whether a schema migration runs under this record (`claimMigration`), until `finishMigration` ends its claim. */
+  migrating: boolean;
   /**
    * Bumped by every change of the record after its claim: a call sent on it and its answer, an answered state that
    * settles it, a stopped call and that call's settle, a resolve, and its end. A state read acts on the record only when the record and its generation are
@@ -283,7 +289,7 @@ export function transactionOwner(connectionId: string): TransactionOwner | null 
 }
 
 /**
- * Record `username`, and under governance its identity provider `subject`, the `providerKey` of the provider the
+ * Record `principal`, and under governance its identity provider `subject`, the `providerKey` of the provider the
  * transaction runs on, the scope of its query `events` and the `providerScrub` of that provider's credential, as the
  * owner, with a new `transactionId`. Called only after `beginTransaction()` has actually succeeded. Returns the record.
  *
@@ -293,7 +299,7 @@ export function transactionOwner(connectionId: string): TransactionOwner | null 
  */
 export function claimTransaction(
   connectionId: string,
-  username: string,
+  principal: string,
   subject?: string,
   providerKey?: string,
   events?: TransactionEventScope,
@@ -305,7 +311,7 @@ export function claimTransaction(
   }
   const now = Date.now();
   const owner: TransactionOwner = {
-    username,
+    principal,
     subject,
     providerKey,
     providerScrub,
@@ -317,10 +323,62 @@ export function claimTransaction(
     unresolved: false,
     unsettled: 0,
     inFlight: 0,
+    migrating: false,
     generation: 0,
   };
   owners().set(connectionId, owner);
   return owner;
+}
+
+/** What a request is answered while a schema migration holds the connection it would act on. */
+export const MIGRATION_RUNNING = "A schema migration is running on this connection. Try again once it has finished.";
+
+/**
+ * Claims the record under a key for a schema migration, with the fields of `claimTransaction`, before the migration
+ * sends anything. Called in the same synchronous step as the read that found the key free (`transactionOwner`), so of
+ * two migrations that arrive together one runs, and none starts beside an open transaction.
+ */
+export function claimMigration(...claim: Parameters<typeof claimTransaction>): TransactionOwner {
+  const owner = claimTransaction(...claim);
+  owner.migrating = true;
+  return owner;
+}
+
+/**
+ * Whether the connection was claimed for somebody else since `owner` claimed it, so a transaction open on it now is not
+ * `owner`'s: a BEGIN already on its way when `owner` claimed the key claims it too once it answers.
+ */
+export function claimedByAnother(connectionId: string, owner: TransactionOwner): boolean {
+  const current = owners().get(connectionId);
+  return current !== undefined && current !== owner;
+}
+
+/**
+ * Ends the claim of the migration that ran under `owner`, by the session state it left. A session outside a transaction
+ * releases the record. A transaction the migration could not end stays its owner's, and `unknown` marks it unresolved,
+ * as the state of any call of theirs does (`settleTransaction`), with a lease that starts now. `left` is a promise while
+ * a call the migration stopped waiting for still runs: until it resolves, with the state that call and Studio's rollback
+ * after it left, the record is held as for any stopped call (`awaitStoppedCall`). It never rejects. It records no
+ * transaction event, since the migration's own events say how it ended, and never touches a record that is not `owner`.
+ */
+export function finishMigration(
+  connectionId: string,
+  owner: TransactionOwner,
+  left: SessionState | Promise<SessionState>,
+): void {
+  owner.migrating = false;
+  owner.lastActiveAt = Date.now();
+  if (owners().get(connectionId) !== owner) return;
+  if (typeof left === "string") {
+    settleTransaction(connectionId, left, markTransaction(connectionId));
+    return;
+  }
+  settleTransaction(connectionId, "unknown", markTransaction(connectionId));
+  owner.unsettled += 1;
+  void left.then((state) => {
+    owner.unsettled -= 1;
+    finishMigration(connectionId, owner, state);
+  });
 }
 
 /**
@@ -536,9 +594,12 @@ export function stoppedCallRunning(owner: TransactionOwner): boolean {
   return owner.unsettled > 0;
 }
 
-/** Whether any call of `owner`'s is in flight (`startOwnerCall`) or, stopped, still runs: no read acts on the record. */
+/**
+ * Whether any call of `owner`'s is in flight (`startOwnerCall`) or, stopped, still runs, or a schema migration runs under
+ * the record: no read acts on the record.
+ */
 export function callsRunning(owner: TransactionOwner): boolean {
-  return owner.inFlight > 0 || stoppedCallRunning(owner);
+  return owner.migrating || owner.inFlight > 0 || stoppedCallRunning(owner);
 }
 
 /**

@@ -47,12 +47,12 @@
  *   other than secret, leaves the engine refused at every open with `UNGRANTED_HOST_PATH_SENTENCE`, held in
  *   `ungrantedRefusals` after the single-writer and state-directory refusals, so Studio admits a file only for a field
  *   no browser or client can set and stores readable.
- * - `connection.serverLevel`, the field that selects a server-level engine's database and the words of its level, or
- *   null, against the row's `serverLevelWithoutDatabase`, read per gate, since its two gates refuse at opposite
- *   values: at governance admission (`serverLevelAtAdmission`), which never grants a definition that leaves the
- *   field empty, null only where the request states none and the row grants false; the requested field where the
- *   request states one, whatever the row; and no field, `{ field: null }`, where the request states none and the row
- *   grants the level or no row exists, under which no definition can be told scoped to one database. At the choice of
+ * - `connection.serverLevel`, the field that selects a server-level engine's database, the other fields that name one
+ *   where it lists any (`alsoNamedBy`) and the words of its level, or null, against the row's
+ *   `serverLevelWithoutDatabase`, read per gate, since its two gates refuse at opposite values: at governance admission (`serverLevelAtAdmission`), which never grants a definition that leaves the
+ *   level's fields empty, null only where the request states none and the row grants false; the requested field, with
+ *   the others it lists, where the request states one, whatever the row; and no field, `{ field: null }`, where the
+ *   request states none and the row grants the level or no row exists, under which no definition can be told scoped to one database. At the choice of
  *   database (`serverLevelAtCatalogChoice`), which honours a caller's choice only on such an engine, the requested
  *   record, a fresh frozen copy, only where the row grants the level, and null otherwise or where no row exists.
  * - `connection.sshTunnel`, restrictive as a refusal: a request that refuses keeps its own sentence, an offered request
@@ -111,7 +111,7 @@
  *
  * Studio's review of each policy, MCP and connection claim, of the agent mode claims `agent.statementLanguage` and
  * `facets.agentReadings`, of the agent overlay's claim and of the SQL text claims for an engine is the engine's row of
- * the grant register, `@libredb/grant-register`: one call, `grantEngineClaims`, grants every claim of
+ * the grant register, `@/lib/grant-register`: one call, `grantEngineClaims`, grants every claim of
  * one engine against its row, or at each claim's restrictive value where no row exists. An engine's SQL text request
  * and language data request are its admitted declaration's, with the digests of its grammar and of its statement
  * language data computed on the server by the server catalog's composer, so no module the browser loads hashes either,
@@ -142,6 +142,7 @@ import type {
   ServerLevel,
   StatementRedaction,
 } from "@libredb/provider-sdk/manifest";
+import type { SqlGrammar } from "@libredb/provider-sdk/sql";
 import {
   type GrantRegister,
   type RegisterConnectionFieldClass,
@@ -149,7 +150,7 @@ import {
   type RegisterRedaction,
   type RegisterRow,
   readGrantRegister,
-} from "@libredb/grant-register";
+} from "@/lib/grant-register";
 import { BODY_CONNECTION_FIELDS, type SeedAgentCredential } from "./connection-fields";
 import type {
   AgentClaims,
@@ -203,19 +204,26 @@ interface ClaimRecords {
 }
 
 /**
- * The server level governance admission reads: the connection field whose empty value is the whole server, or null
- * where the engine's request states no field and its row grants the level or no row exists, so no definition can be
- * told scoped to one database.
+ * The server level governance admission reads: the connection field whose empty value is the whole server, with the
+ * other fields that name a database where the request lists any, or null where the engine's request states no field and
+ * its row grants the level or no row exists, so no definition can be told scoped to one database.
  */
-export interface ServerLevelAtAdmission {
-  readonly field: string | null;
-}
+export type ServerLevelAtAdmission =
+  | { readonly field: string; readonly alsoNamedBy?: readonly string[] }
+  | { readonly field: null; readonly alsoNamedBy?: never };
 
 /** Studio's grant of each claim for every engine of a set, each table keyed by the set's engines. */
 interface ClaimGrants<K extends string> {
   readonly writeReach: Readonly<Record<K, WriteReach>>;
   readonly readsFileAccessPosture: Readonly<Record<K, boolean>>;
   readonly deniedFileAccessRefusal: Readonly<Record<K, string | null>>;
+  /**
+   * Whether the engine's package says it confines a handle opened with file access denied to its own database: true
+   * exactly where it requests no refusal of one, reviewed by a row or not. Only an administrator's open reads it
+   * (`fileAccessRefusal` in ./open-check), who would otherwise hold the full reach, so a package that says so wrongly
+   * gives nobody a reach they lacked; every other caller is held to the refusal granted beside it.
+   */
+  readonly confinesDeniedFileAccess: Readonly<Record<K, boolean>>;
   readonly singleWriterFile: Readonly<Record<K, boolean>>;
   readonly readRootsRequired: Readonly<Record<K, boolean>>;
   readonly agentCredentialForm: Readonly<Record<K, AgentCredentialForm | null>>;
@@ -231,8 +239,9 @@ interface ClaimGrants<K extends string> {
   readonly opensLocalFile: Readonly<Record<K, boolean>>;
   readonly hostPathFields: Readonly<Record<K, readonly string[]>>;
   /**
-   * `connection.serverLevel` as governance admission reads it: the field a definition must set, null for no field to
-   * tell a server-level definition by, or null where the engine reaches no server level.
+   * `connection.serverLevel` as governance admission reads it: the field a definition must set, or one of the others
+   * listed beside it, null for no field to tell a server-level definition by, or null where the engine reaches no
+   * server level.
    */
   readonly serverLevelAtAdmission: Readonly<Record<K, ServerLevelAtAdmission | null>>;
   /** `connection.serverLevel` as the choice of database reads it: the record granted, or null where none is. */
@@ -450,19 +459,33 @@ function sshTunnelRequest(engine: string, value: unknown): ConnectionClaims["ssh
   return refused(engine, "connection.sshTunnel", value);
 }
 
+/** Whether `value` is a list of texts. */
+function isTextList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
 /**
  * `value` as a server level request, null or a fresh frozen record of its field and the words of its level, each read
- * as text, or refused by name.
+ * as text, and of the other fields that name a database, a list of texts left out where the request lists none, or
+ * refused by name.
  */
 function serverLevelRequest(engine: string, value: unknown): ServerLevel | null {
   if (value === null) return null;
   if (typeof value === "object" && !Array.isArray(value)) {
-    const { field, label, labelPlural } = value as { field?: unknown; label?: unknown; labelPlural?: unknown };
+    const { field, label, labelPlural, alsoNamedBy } = value as Readonly<Record<keyof ServerLevel, unknown>>;
     if (typeof field === "string" && typeof label === "string" && typeof labelPlural === "string") {
-      return Object.freeze({ field, label, labelPlural });
+      if (alsoNamedBy === undefined) return Object.freeze({ field, label, labelPlural });
+      if (isTextList(alsoNamedBy)) {
+        return Object.freeze({ field, label, labelPlural, alsoNamedBy: Object.freeze([...alsoNamedBy]) });
+      }
     }
   }
   return refused(engine, "connection.serverLevel", value);
+}
+
+/** The fields of `level` governance admission reads, without the words of the level. */
+function admissionLevel({ field, alsoNamedBy }: ServerLevel): ServerLevelAtAdmission {
+  return Object.freeze(alsoNamedBy === undefined ? { field } : { field, alsoNamedBy });
 }
 
 /** The grant of the server level `level`, `engine`'s request, at each of its two gates, against `records`. */
@@ -470,7 +493,7 @@ function grantedServerLevel(engine: string, level: ServerLevel | null, records: 
   const row = rowOf<boolean, undefined>(records.serverLevelWithoutDatabase, engine, undefined);
   const noField: ServerLevelAtAdmission | null = row === false ? null : Object.freeze({ field: null });
   return {
-    serverLevelAtAdmission: level === null ? noField : Object.freeze({ field: level.field }),
+    serverLevelAtAdmission: level === null ? noField : admissionLevel(level),
     serverLevelAtCatalogChoice: level !== null && row === true ? level : null,
   } as const;
 }
@@ -619,6 +642,7 @@ function grantPolicy(engine: string, policy: ComposedPolicyClaims, records: Clai
     ),
     deniedFileAccessRefusal:
       refusal ?? rowOf(records.deniedFileAccessRefusal, engine, UNGRANTED_DENIED_FILE_ACCESS_SENTENCE),
+    confinesDeniedFileAccess: refusal === null,
     singleWriterFile: singleWriterRequest === singleWriterGrant ? singleWriterGrant : false,
     singleWriterRefusal: singleWriterRequest === singleWriterGrant ? null : UNGRANTED_SINGLE_WRITER_FILE_SENTENCE,
     readRootsRequired: grantedTrue(
@@ -795,6 +819,7 @@ function grantEngine(engine: string, requested: ClaimRequestEntry, records: Clai
     writeReach: policy.writeReach,
     readsFileAccessPosture: policy.readsFileAccessPosture,
     deniedFileAccessRefusal: policy.deniedFileAccessRefusal,
+    confinesDeniedFileAccess: policy.confinesDeniedFileAccess,
     singleWriterFile: policy.singleWriterFile,
     readRootsRequired: policy.readRootsRequired,
     agentCredentialForm: policy.agentCredentialForm,
@@ -818,17 +843,27 @@ function grantEngine(engine: string, requested: ClaimRequestEntry, records: Clai
 /**
  * The SQL text claims of one engine as `grantEngineClaims` reads them, each checked against its claim's vocabulary:
  * `readsSqlText`, `confirmExemptForms` (`sqlText.grammar.confirmExemptForms`) and `redaction` as the declaration
- * states them, and `grammarSha256`, the digest of the grammar the declaration states (the SDK's `grammarSha256`, which
- * src/lib/db/grammar-digest.ts re-exports),
- * or null for none. The server catalog's composer hands a package engine's from its admitted declaration, the digest
- * computed on the server, or the restrictive request with a null digest where it leaves its `sqlText` out, which
+ * states them, and `grammar`, the grammar the declaration states with its digest, or null for none. The server
+ * catalog's composer hands a package engine's from its admitted declaration, the grammar compiled and its digest
+ * computed on the server, or the restrictive request with no grammar where it leaves its `sqlText` out, which
  * `grantSqlText` reads as an engine that states no SQL text.
  */
 export interface SqlTextRequest {
   readonly readsSqlText: boolean;
   readonly confirmExemptForms: readonly (readonly string[])[];
   readonly redaction: StatementRedaction;
-  readonly grammarSha256: string | null;
+  readonly grammar: RequestedGrammar | null;
+}
+
+/**
+ * The grammar an engine declares, as its SQL text request carries it: `sha256`, the digest of the grammar's canonical
+ * text (the SDK's `grammarSha256`, which src/lib/db/grammar-digest.ts re-exports), the one value a register row
+ * reviews, and `compiled`, the statement grammar compiled from the same text, which the grant hands back where the row
+ * reviewed that digest, so a grant of a reviewed grammar always holds the grammar it reviewed.
+ */
+export interface RequestedGrammar {
+  readonly sha256: string;
+  readonly compiled: SqlGrammar;
 }
 
 /**
@@ -872,6 +907,8 @@ const NO_REDACTION: RegisterRedaction = Object.freeze({ kind: "none" });
  * the row reviews no grammar, `statesLanguage`, the engine states statement language data, and the row reviewed it,
  * `readsSqlText` and `decidesAlone` are the row's under the language digest alone, since no grammar is read; the
  * redaction and the exempt forms, which only a reviewed grammar grants, stay restrictive, and `reviewedGrammar` false.
+ * Where the row reviewed the grammar, `reviewedStatementGrammar` is the compiled grammar the request carries, and null
+ * otherwise.
  */
 function grantSqlText(
   engine: string,
@@ -883,8 +920,10 @@ function grantSqlText(
   const redaction = redactionRequest(engine, sqlText.redaction);
   const readsSqlText = booleanRequest(engine, "sqlText.readsSqlText", sqlText.readsSqlText);
   const forms = exemptFormsRequest(engine, sqlText.confirmExemptForms);
-  const digest = grammarSha256Request(engine, sqlText.grammarSha256);
-  const reviewed = row !== null && row.grants.grammarSha256 !== null && digest === row.grants.grammarSha256;
+  const { grammar } = sqlText;
+  const digest = grammarSha256Request(engine, grammar === null ? null : grammar.sha256);
+  const reviewed =
+    row !== null && grammar !== null && row.grants.grammarSha256 !== null && digest === row.grants.grammarSha256;
   if (!reviewed) {
     const languageAlone =
       row !== null && digest === null && row.grants.grammarSha256 === null && statesLanguage && reviewedLanguage;
@@ -894,6 +933,7 @@ function grantSqlText(
       confirmExemptForms: Object.freeze([]),
       decidesAlone: languageAlone && row.grants.decidesAlone,
       reviewedGrammar: false,
+      reviewedStatementGrammar: null,
     } as const;
   }
   const granted = row.grants;
@@ -911,6 +951,7 @@ function grantSqlText(
     ),
     decidesAlone: reviewedLanguage && granted.decidesAlone,
     reviewedGrammar: true,
+    reviewedStatementGrammar: grammar.compiled,
   } as const;
 }
 
@@ -932,8 +973,11 @@ function grantSqlText(
  * statement language data it reviewed, or for the language data alone for an engine that states no SQL text:
  * - `decidesAlone`: whether the engine's statement vocabulary may decide the confirmation gate's answer alone, false
  *   where no grant covers it; a vocabulary row's own flag is its request;
- * and three members that are no grant:
+ * and four members that are no grant:
  * - `reviewedGrammar`: whether the row reviewed the grammar the request carries the digest of;
+ * - `reviewedStatementGrammar`: the compiled grammar the request carries where the row reviewed it, and null exactly
+ *   where `reviewedGrammar` is false, one value of the type (`ReviewedGrammarGrant`); the server reads it, and the
+ *   browser is served `reviewedGrammar` alone (`clientGrantsOf` in src/lib/catalog/client-catalog-of.ts);
  * - `reviewedLanguage`: whether the engine states statement language data and the row reviewed the digest of exactly
  *   that data, which is what binds a package's confirmation reader the data names (`readPackageConfirmation` in
  *   src/lib/provider-host/package-functions.ts);
@@ -955,17 +999,18 @@ export type EngineGrants = EngineGrant & {
    * Studio's grant of agent execution: whether agent mode executes statements on the engine itself. Every agent and MCP
    * statement gate reads it at run time, and an engine it does not grant is refused by name whatever its provider
    * implements: the start of a statement-sending agent run (`workflowAvailability`, src/lib/agent/agent-manifest.ts),
-   * the factory's `agent-read-only` and `agent-handover` acquisition and the core read path every agent, hand-over and
-   * MCP read-only statement passes (`runReadOnlyReading`; plan mode's statistics read under `agent-operations` does
-   * not), both through `assertStatementsReviewed` (src/lib/db/statement-review.ts, `PROFILE_ENGINE_NOT_REVIEWED`), and
+   * the factory's `agent-read-only` acquisition, the core read path every agent and
+   * MCP read-only statement passes (`runReadOnlyPage` in src/lib/api/read-only-execute.ts) and plan mode's statistics
+   * read (`readStatisticsForGrounding`), all through `assertStatementsReviewed` (src/lib/db/statement-review.ts,
+   * `PROFILE_ENGINE_NOT_REVIEWED`), and
    * MCP's served set (src/lib/mcp/tools/served-engines.ts). A provider's read-only statement path is a second
    * precondition, required and never enough: a granted engine whose provider has no `queryReadOnly` is still refused
    * `PROFILE_UNSUPPORTED_BY_PROVIDER`. Each engine's boundary is its row's `reasons.agentExecution` note, where one is
    * written, and tests/unit/lib/agent/engine-support.test.ts holds the first-party providers to the rows in both
    * directions.
    *
-   * Two things it deliberately does not say, because copy that compresses them overclaims (docs/AGENT.md, "Plan mode
-   * and Agent mode"): plan mode opens on every engine and runs no statement of the model's anywhere, and the
+   * Two things it deliberately does not say, because copy that compresses them overclaims (docs/AGENT.md, "Reading
+   * data and only suggesting queries"): plan mode opens on every engine and runs no statement of the model's anywhere, and the
    * `operations` workflow opens without it in both modes, on every engine whose grants hold a curated reading
    * (`agentReadings`), because it composes no SQL. On an engine whose catalog read is a composed statement, both send
    * their grounding read under `agent-read-only`, so it passes this grant like any other statement; off the grant that
@@ -977,9 +1022,16 @@ export type EngineGrants = EngineGrant & {
   readonly readsSqlText: boolean;
   readonly confirmExemptForms: readonly (readonly string[])[];
   readonly decidesAlone: boolean;
-  readonly reviewedGrammar: boolean;
   readonly reviewedLanguage: boolean;
-};
+} & ReviewedGrammarGrant;
+
+/**
+ * Whether a register row reviewed the grammar an engine's SQL text request carries, `reviewedGrammar`, and the grammar
+ * it reviewed, `reviewedStatementGrammar`, held together so that a grant of a reviewed grammar always holds it.
+ */
+export type ReviewedGrammarGrant =
+  | { readonly reviewedGrammar: true; readonly reviewedStatementGrammar: SqlGrammar }
+  | { readonly reviewedGrammar: false; readonly reviewedStatementGrammar: null };
 
 /** One engine's records of every claim, each holding no row: every claim is read at its restrictive value. */
 const NO_ROW: ClaimRecords = Object.freeze({
@@ -1044,8 +1096,8 @@ function rowRecords(engine: string, grants: RegisterGrants, declaredNames: reado
  * `stateDirectory` whether its package states a state directory and is one Studio's distribution ships; and with
  * `metadataEndpointStated` whether its package's manifest states a metadata endpoint. The one call
  * that grants an engine's claims: an engine is handed its row keyed by its package's name, version and digest. The
- * answer is frozen, each value the
- * register's own deep-frozen value or a fresh frozen one.
+ * answer is frozen, each value the register's own deep-frozen value or a fresh frozen one, but
+ * `reviewedStatementGrammar`, the compiled grammar the request carries, by reference, whose patterns are not frozen.
  *
  * @throws {Error} Naming both engines, for a row of another engine: a host defect, the row is never read. Naming the
  * engine, the claim and the value, for a request value outside its claim's vocabulary, the language data digest among

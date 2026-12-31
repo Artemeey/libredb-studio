@@ -11,8 +11,9 @@
  *   handed on.
  * - `connection`: for each field the engine's declaration names (`connection.fields`) and each field it declares for
  *   itself with no dialog (`connection.operatorOnlyFields`, set only by the operator's seed file), the connection's own
- *   value where it sets one, and nothing else, so a secret reaches a package only under a field name its declaration
- *   states. No SSH
+ *   value where it sets one, a blank in a field that names the database at the record's server level read as none
+ *   (`leavesBlank` in src/lib/db/server-level.ts), and nothing else, so a secret reaches a package only under a field
+ *   name its declaration states. No SSH
  *   tunnel configuration, no agent credential field (`agentUser`, `agentPassword`), no field the declaration does not
  *   name and no host path field the record's grant names (`grants.hostPathFields`) is handed on: a host path reaches a
  *   package only as core admitted it, below. A read-only session's open is handed a copy whose `user` and `password` the factory set to
@@ -61,14 +62,15 @@
  *   directory. A relative value, and a default root that is one of Studio's own storage files or lies in a providers
  *   directory, are refused by name, naming no provider and no path. Core creates nothing there.
  * - `serverLevel`: exactly where the request states it (`PackageOpenRequest.serverLevel`), the open of a server-level
- *   connection's server session, and no key on any other open: such a connection leaves its server level's field
- *   empty, so the package
+ *   connection's server session, and no key on any other open: such a connection names no database in any of its
+ *   server level's fields (`namesDatabase` in src/lib/db/server-level.ts), so the package
  *   is told it opens the server, whose databases it lists, and not a database of it.
  * - `tunnelFarEnd`: exactly where core opened the tunnel, a frozen copy of the address it forwards to, read off the
  *   tunnel and never off the record. `tunnelRoute` is never handed: no package keys anything on the bastion.
  * - `tls`: a copy of the connection's `ssl` when it sets one whose mode the declaration lists (`connection.tls.modes`),
  *   refused by name otherwise.
- * - `egress`: core's egress decision (src/lib/db/egress-decision.ts), and `socketEgress`, the socket egress service built
+ * - `egress`: core's egress decision (src/lib/db/egress-decision.ts), with private hosts reachable for an entry of the
+ *   operator's own seed file (`OPERATOR_SEED` in src/lib/types.ts), and `socketEgress`, the socket egress service built
  *   from it (`packageSocketEgress`), which every later call of the session gets too.
  * - `metadataEgress`: exactly where the package's manifest states a metadata endpoint (`runtime.metadataEndpoint`), the
  *   record's grant holds `metadataEndpoint`, the connection is an operator's seed whose credential text the server side
@@ -83,7 +85,7 @@
  *   (`getOrCreateReadOnlyStatementSession` in src/lib/db/factory.ts); `readOnly` alone where the caller
  *   asks for `readOnly` without `sendsStatements`, the factory's read-only metadata session
  *   (`getOrCreateReadOnlyMetadataSession`); and neither otherwise: the editor's, the metadata session's
- *   and Test Connection's; the caller's file-access posture as a definite boolean; the write refusal (`refuseWrites`)
+ *   and a one-shot run's; the caller's file-access posture as a definite boolean; the write refusal (`refuseWrites`)
  *   exactly where the connection's own read-only switch is on (`readOnly: true`, a seed's or the dialog's), whatever
  *   the session, since an engine whose grants reach no write keeps that mode and its package reads it (a package's
  *   read-only seed stage refuses a seed whose key resolved to nothing), while a read-only statement session's
@@ -97,20 +99,25 @@
  *   directory Studio was started from, which every later call of the session gets too, beside `socketEgress`.
  * - `studioVersion`: Studio's version, read when the context is built, where the build reports one (`callStudioVersion`
  *   in src/lib/app-version.ts), and no key where it reports none, as every later call's context carries it.
- * - `statementTimeoutMs`: the statement timeout the open's caller states (`PackageOpenRequest.statementTimeoutMs`): Test
- *   Connection's own, and on every other Studio open the connection's query timeout or Studio's default
- *   (`connectionStatementTimeout` in src/lib/db/statement-timeout.ts); no key where a request states none, which
- *   `openEngine` refuses as a host defect. It is no deadline, and the package bounds its connect's waits by it.
+ * - `statementTimeoutMs`: the statement timeout the open's caller states (`PackageOpenRequest.statementTimeoutMs`): a
+ *   one-shot run's own (`withOneShotSession` in src/lib/api/one-shot-session.ts), and on every other Studio open the
+ *   connection's query timeout or Studio's default (`connectionStatementTimeout` in src/lib/db/statement-timeout.ts);
+ *   no key where a request states none, which `openEngine` refuses as a host defect. It is no deadline, and the package
+ *   bounds its connect's waits by it.
+ * - `operatorQueryTimeoutMs`: the connection's own query timeout, exactly where it sets one a call may run under.
  * No `tunnelRoute` or `timezone`: a tunnel core opens is handed as above.
  */
 import { lookup as runtimeLookup } from "node:dns";
 import type { LookupFunction } from "node:net";
 import {
+  type ConfirmationConnection,
+  confirmationConnection,
   type ConnectionFieldValue,
   type ConnectionFieldValues,
   DEFAULT_CONNECT_BUDGET_MS,
   type EnvReader,
   envReader,
+  isStatementTimeout,
   type OpenContext,
   type SocketEgress,
   type TlsSettings,
@@ -119,18 +126,21 @@ import type { MetadataEndpoint, ProviderManifest } from "@libredb/provider-sdk/m
 import { callStudioVersion } from "@/lib/app-version";
 import { egressDecision } from "@/lib/db/egress-decision";
 import { DatabaseConfigError, markNotSent } from "@/lib/db/errors";
-import { socketEgress } from "@/lib/db/http/egress-policy";
+import { linkLocalRefusingSocketEgress, socketEgress } from "@/lib/db/http/egress-policy";
 import { openedHostOf } from "@/lib/db/http/endpoint";
 import { admittedFile, admittedHostPaths, type FileRefusalForm, packageStateDirectory } from "@/lib/db/provider-files";
 import { handedReadRoots } from "@/lib/db/read-roots";
 import { type EngineConnection, type EngineRecord, servedPackage } from "@/lib/db/server-catalog";
+import { leavesBlank } from "@/lib/db/server-level";
 import { trustMaterial } from "@/lib/db/trust-material";
 import { DEFAULT_POOL_CONFIG, type EgressDecision, type ProviderExecutionContext } from "@/lib/db/types";
 import {
   LITERAL_SEED_FILE,
+  OPERATOR_SEED,
   TUNNEL_FAR_END,
   type TunnelFarEnd,
   type WithLiteralSeedFile,
+  type WithOperatorSeed,
   type WithTunnelFarEnd,
 } from "@/lib/types";
 import { declaredPathValue, launchDirectory } from "./launch-directory";
@@ -139,7 +149,7 @@ import { recordSocketEgressRefusal } from "./socket-egress-refusals";
 /** What `packageOpenContext` builds an open context from. */
 export interface PackageOpenRequest {
   /** The connection, where core opened its SSH tunnel the copy `tunnelledConnection` makes (src/lib/db/factory.ts). */
-  readonly connection: EngineConnection & WithLiteralSeedFile & WithTunnelFarEnd;
+  readonly connection: EngineConnection & WithLiteralSeedFile & WithOperatorSeed & WithTunnelFarEnd;
   readonly engine: EngineRecord;
   /**
    * The caller's file-access posture, under governance the owner and the owner's pool size, and, for a read-only
@@ -155,14 +165,15 @@ export interface PackageOpenRequest {
    */
   readonly pool?: { readonly min: 0; readonly max: number };
   /**
-   * Set only on the open of a server-level connection's server session (`PACKAGE_SERVER_PLACE` in
-   * src/lib/db/factory.ts), handed to the package as `OpenContext.serverLevel`: the session lists the server's
-   * databases and serves no other objects call.
+   * Set only on the open of a server-level connection's server session, the cached one
+   * (`PACKAGE_SERVER_PLACE` in src/lib/db/factory.ts) or a one-shot run's (`OneShotRun.serverLevel` in
+   * src/lib/api/one-shot-session.ts), handed to the package as `OpenContext.serverLevel`: the session lists the
+   * server's databases and serves no other objects call.
    */
   readonly serverLevel?: true;
   /**
    * The statement timeout the open's caller runs under, checked by `openEngine` (./open-engine), which requires one on
-   * every open of a package: Test Connection's own, the connection's on every other. Absent only on a request built
+   * every open of a package: a one-shot run's own, the connection's on every other. Absent only on a request built
    * outside `openEngine`, and the package then bounds its connect by the deadline alone.
    */
   readonly statementTimeoutMs?: number;
@@ -212,7 +223,7 @@ function recordingLookup(checked: LookupFunction): LookupFunction {
 }
 
 /**
- * The socket egress service a package's calls are handed: core's socket rule, `socketEgress` with
+ * The socket egress service a package's calls are handed: core's socket rule, `linkLocalRefusingSocketEgress`, with
  * link-local and metadata addresses always refused, under `decision`, which the
  * service holds and nothing else; it reads no setting itself. `lookup(host)` throws core's refusal for a literal the
  * rule refuses, before any socket exists, and otherwise answers the lookup the socket dials through, which checks every
@@ -226,14 +237,11 @@ function recordingLookup(checked: LookupFunction): LookupFunction {
 function packageSocketEgress(decision: EgressDecision): SocketEgress {
   return Object.freeze({
     lookup(host: string): LookupFunction {
-      let lookup: LookupFunction | undefined;
+      let lookup: LookupFunction;
       try {
-        lookup = socketEgress(host, { refusesLinkLocal: true }, decision);
+        lookup = linkLocalRefusingSocketEgress(host, decision);
       } catch (error) {
         throw recordedRefusal(error);
-      }
-      if (lookup === undefined) {
-        throw new Error("Core's socket rule answered no lookup with link-local refusal on, a host defect.");
       }
       return recordingLookup(lookup);
     },
@@ -333,7 +341,9 @@ function isFieldValue(value: unknown): value is ConnectionFieldValue {
  * connection's `host` and `port`, the tunnel's local end (for an engine whose host is an endpoint URL, `host` is that URL
  * at the local end), whatever it declares. A host path field the record's grant
  * names is never one of them, even where the declaration lists it: its file reaches the package only as core admitted
- * it (`packageHostPaths`).
+ * it (`packageHostPaths`). Neither is a field that names the database at the server level the record grants, where the
+ * connection holds a blank in it: Studio reads it as no name (`leavesBlank`), and a package that read it as one would
+ * refuse the server's own session.
  *
  * @throws {DatabaseConfigError} Not-sent, naming the field, for a value outside the contract's value forms.
  */
@@ -345,8 +355,10 @@ function declaredValues(
   const values: Record<string, ConnectionFieldValue> = {};
   const record = connection as unknown as Readonly<Record<string, unknown>>;
   const hostPathFields: readonly string[] = engine.grants.hostPathFields;
+  const level = engine.grants.serverLevelAtCatalogChoice;
   for (const field of [...engine.connection.fields, ...engine.connection.operatorOnlyFields]) {
     if (hostPathFields.includes(field)) continue;
+    if (level !== null && leavesBlank(level, record, field)) continue;
     const value = Object.hasOwn(record, field) ? record[field] : undefined;
     if (value === undefined || value === null) continue;
     if (!isFieldValue(value)) {
@@ -357,7 +369,7 @@ function declaredValues(
     values[field] = Array.isArray(value) ? Object.freeze([...value]) : value;
   }
   // A bare host is handed as the open check read it, one `/` at its end left off; a host the engine states as an
-  // endpoint URL is the package's to read, and is handed as written (`openedHostOf`).
+  // endpoint URL or as a name of its own is the package's to read, and is handed as written (`openedHostOf`).
   if (typeof values.host === "string") values.host = openedHostOf(engine.connection, values.host) as string;
   if (farEnd !== undefined) {
     values.host = connection.host as string;
@@ -479,6 +491,28 @@ function isOperatorSeed(connection: EngineConnection): connection is EngineConne
 }
 
 /**
+ * The connection context handed to a package's confirmation reader, built with the SDK's `confirmationConnection` from
+ * the engine's granted field classes and host path fields and `declaredValues`, or undefined where the engine's
+ * confirmation reader is not a `package-function`. Opens no session, reads no file, and dials nothing.
+ *
+ * @throws {DatabaseConfigError} Not-sent, naming the field, for a value outside the contract's value forms.
+ * @throws {TypeError} A host defect raised by `confirmationConnection`.
+ */
+export function packageConfirmationConnection(
+  connection: EngineConnection,
+  engine: EngineRecord,
+): ConfirmationConnection | undefined {
+  if (engine.statementLanguageData?.confirmation.reader !== "package-function") return undefined;
+  return confirmationConnection({
+    readOnly: connection.readOnly === true,
+    ...(isOperatorSeed(connection) ? { seedId: connection.seedId } : {}),
+    fieldClasses: engine.grants.connectionFieldClasses,
+    hostPathFields: engine.grants.hostPathFields,
+    values: declaredValues(connection, engine, undefined),
+  });
+}
+
+/**
  * The open context core hands `request.engine`'s package for `request.connection`; see the module's docblock.
  *
  * @throws {DatabaseConfigError} Not-sent: for a field value outside the contract's value forms, for a TLS setting the
@@ -495,6 +529,12 @@ export function packageOpenContext(request: PackageOpenRequest): OpenContext & {
   // sendsStatements never reaches a package alone: a session opened to be sent statements here is always read-only.
   const readOnly = execution.readOnly === true;
   const decision = egressDecision();
+  // `DB_HTTP_BLOCK_PRIVATE_HOSTS` keeps whoever names a host off the server's private network, and the operator named
+  // this one's, so its open reaches them. The mark decides, never the `seed:` id, which rows others wrote carry too. The
+  // addresses no connection reaches stay refused by the socket egress whatever the decision says, and the metadata
+  // endpoint keeps the process's.
+  const dialDecision: EgressDecision =
+    connection[OPERATOR_SEED] === true ? { ...decision, blocksPrivateHosts: false } : decision;
   const farEnd = connection[TUNNEL_FAR_END];
   const values = declaredValues(connection, engine, farEnd);
   const readRoots = handedReadRoots(engine, connection, execution);
@@ -516,8 +556,8 @@ export function packageOpenContext(request: PackageOpenRequest): OpenContext & {
     ...(request.serverLevel === true && { serverLevel: true as const }),
     ...(farEnd !== undefined && { tunnelFarEnd: Object.freeze({ host: farEnd.host, port: farEnd.port }) }),
     ...(tls !== undefined && { tls }),
-    egress: decision,
-    socketEgress: packageSocketEgress(decision),
+    egress: dialDecision,
+    socketEgress: packageSocketEgress(dialDecision),
     ...(metadataEgress !== undefined && { metadataEgress }),
     trust: engine.connection.readsTrustMaterial ? trustMaterial() : { certificates: [] },
     policy: {
@@ -534,5 +574,7 @@ export function packageOpenContext(request: PackageOpenRequest): OpenContext & {
     env,
     ...(studioVersion !== undefined && { studioVersion }),
     ...(request.statementTimeoutMs !== undefined && { statementTimeoutMs: request.statementTimeoutMs }),
+    ...(connection.queryTimeout !== undefined &&
+      isStatementTimeout(connection.queryTimeout) && { operatorQueryTimeoutMs: connection.queryTimeout }),
   };
 }

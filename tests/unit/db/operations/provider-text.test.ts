@@ -55,12 +55,13 @@ import {
   scrubProviderText,
   scrubProviderWarnings,
   scrubSourceDocument,
+  secretFreeLength,
   withheldErrorMessage,
   withheldProviderError,
   withholdProviderError,
   withScrubbedWarnings,
 } from "@/lib/db/operations/provider-text";
-import { secretForms } from "@/lib/db/utils/server-text";
+import { holdsSecretForm, secretForms } from "@/lib/db/utils/server-text";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import { admittedFor, admittedManifest } from "../../../helpers/package-catalog";
@@ -124,7 +125,7 @@ const generatedJwt = () =>
 const providerPaths = () => secretPaths().filter((path) => !path.startsWith("sshTunnel."));
 const tunnelPaths = () => secretPaths().filter((path) => path.startsWith("sshTunnel."));
 
-describe("providerTextScrub", () => {
+describe("control 3.43: providerTextScrub", () => {
   test.each(providerPaths().flatMap((path) => (["profiled", "any"] as const).map((reach) => [path, reach] as const)))(
     "withholds a text holding the value of any secret-class field a provider receives: %s (%s)",
     (path, reach) => {
@@ -239,14 +240,191 @@ describe("providerTextScrub", () => {
     expect(providerTextScrub(connectionWith({ type: "mysql" }), "any").type).toBe("mysql");
   });
 
-  test("matches as serverText does, case-sensitively", () => {
+  test("matches case-sensitively", () => {
     const value = `Upper${crypto.randomUUID()}`;
     const scrub = providerTextScrub(connectionWith({ password: value }), "profiled");
     expect(scrubProviderText(scrub, `rejected ${value.toLowerCase()}`)).toBe(`rejected ${value.toLowerCase()}`);
   });
 });
 
-describe("withholdProviderError", () => {
+/** The fixed hint each withheld sentence ends with: what the person changes when the credential is an ordinary word. */
+const HINT =
+  "A password that is also a word of the text, such as the user name, causes this too: choose one used nowhere else";
+
+describe("control 3.43: the withheld sentences", () => {
+  test("say what was withheld and end with the fixed hint", () => {
+    expect(PROVIDER_TEXT_WITHHELD).toBe(
+      `(Studio withheld this text because it contained a credential of this connection. ${HINT})`,
+    );
+    // An agent's reason is cut at 200 code points, so the sentence fits whole, its hint included.
+    expect([...PROVIDER_TEXT_WITHHELD].length).toBeLessThanOrEqual(200);
+    expect(withheldErrorMessage("ConnectionError")).toBe(
+      `(Studio withheld the text of this ConnectionError because it contained a credential of this connection. ${HINT})`,
+    );
+  });
+
+  // A credential that is also a word of the text is withheld whole like any other, never masked in place: a mask
+  // leaves the rest of the text, which shows the secret where it is a word the server writes anyway, and the copies
+  // a mask cannot find (another case, a truncated or doubled or hex or form-encoded or split copy) beside the mark.
+  const strong = () => `S3${crypto.randomUUID().slice(0, 8)}Pass!`;
+  const cases: [string, () => { secret: string; text: string; replaced?: string }][] = [
+    [
+      "a password equal to the user name",
+      () => ({ secret: "postgres", text: 'password authentication failed for user "postgres"' }),
+    ],
+    ["the password password", () => ({ secret: "password", text: 'password authentication failed for user "app"' })],
+    ["a password inside a word", () => ({ secret: "auth", text: 'password authentication failed for user "app"' })],
+    // The class name holds the base64 form "E" of the password "a", so the sentence names no class.
+    [
+      "a one-character password",
+      () => ({ secret: "a", text: 'password authentication failed for user "app"', replaced: "error" }),
+    ],
+    ["a two-character password", () => ({ secret: "en", text: 'password authentication failed for user "app"' })],
+    ["a password equal to the database name", () => ({ secret: "orders", text: 'database "orders" does not exist' })],
+    [
+      "a copy in another case",
+      () => {
+        const secret = strong();
+        return { secret, text: `bad login ${secret} (normalized: ${secret.toLowerCase()})` };
+      },
+    ],
+    [
+      "a truncated copy",
+      () => {
+        const secret = strong();
+        return { secret, text: `dsn=u:${secret}@h; parsed token "${secret.slice(0, 7)}..."` };
+      },
+    ],
+    [
+      "a copy with its quote doubled",
+      () => {
+        const secret = `it's${crypto.randomUUID().slice(0, 6)}`;
+        return { secret, text: `login ${secret} failed near '${secret.replaceAll("'", "''")}'` };
+      },
+    ],
+    [
+      "a hex copy",
+      () => {
+        const secret = strong();
+        return { secret, text: `auth ${secret} raw=${Buffer.from(secret, "utf8").toString("hex")}` };
+      },
+    ],
+    [
+      "a form-encoded copy",
+      () => {
+        const secret = `a b&c=${crypto.randomUUID().slice(0, 4)}!9`;
+        return {
+          secret,
+          text: `pw ${encodeURIComponent(secret)} body=${new URLSearchParams({ pw: secret }).toString()}`,
+        };
+      },
+    ],
+    [
+      "a copy split by a line feed",
+      () => {
+        const secret = strong();
+        return { secret, text: `got ${secret}\nwire: ${secret.slice(0, 6)}\n${secret.slice(6)}` };
+      },
+    ],
+    ["overlapping copies", () => ({ secret: "abab9", text: "value abab9ab9 rejected" })],
+    ["longer overlapping copies", () => ({ secret: "xY7!xY7!q", text: "value xY7!xY7!xY7!q rejected" })],
+    [
+      "a word of a server's template",
+      () => ({ secret: "pg_hba.conf", text: 'no pg_hba.conf entry for host "10.0.0.1"' }),
+    ],
+    [
+      "a token of a server's version",
+      () => ({ secret: "x86_64-pc-linux-gnu", text: "PostgreSQL 16.2 on x86_64-pc-linux-gnu" }),
+    ],
+    [
+      "an echoed connection string",
+      () => {
+        const secret = strong();
+        return { secret, text: `could not parse "postgres://app:${secret}@db:5432/x"` };
+      },
+    ],
+    [
+      "an echoed JSON body",
+      () => {
+        const secret = strong();
+        return { secret, text: JSON.stringify({ password: secret, error: "denied" }) };
+      },
+    ],
+    [
+      "a doubled quote in a longer password",
+      () => ({ secret: "it's9Xq7", text: "login it's9Xq7 failed near 'it''s9Xq7'" }),
+    ],
+  ];
+
+  test.each(cases)("withhold a text holding %s whole, as a text and as an error", (_label, make) => {
+    const { secret, text, replaced = "ConnectionError" } = make();
+    const scrub = providerTextScrub(connectionWith({ password: secret }), "any");
+    expect(scrubProviderText(scrub, text)).toBe(PROVIDER_TEXT_WITHHELD);
+    const withheld = withheldProviderError(scrub, new ConnectionError(text, "postgres"));
+    expect(withheld?.message).toBe(withheldErrorMessage(replaced));
+    expect(withheld?.message).not.toContain("***");
+  });
+
+  // The hint holds ordinary words, so a password such as "password" occurs in a withheld sentence itself. A second
+  // pass over an error core withheld keeps it, class name included; a text is read only as text, so the error's
+  // sentence read as a text is withheld again and loses its class name, and nothing of the credential is shown.
+  describe("a second pass", () => {
+    const scrub = providerTextScrub(connectionWith({ password: "password" }), "any");
+    const first = () => {
+      const withheld = withheldProviderError(scrub, new ConnectionError('password "password" refused', "postgres"));
+      if (withheld === null) throw new Error("the first pass withheld nothing");
+      return withheld;
+    };
+
+    test("keeps an already withheld error and its class name", () => {
+      const withheld = first();
+      expect(withheld.message).toBe(withheldErrorMessage("ConnectionError"));
+      expect(withheldProviderError(scrub, withheld)).toBeNull();
+      expect(withholdProviderError(scrub, withholdProviderError(scrub, withheld))).toBe(withheld);
+    });
+
+    test("reads a withheld sentence as a text only: the error's sentence is withheld again, the fixed one stays", () => {
+      expect(scrubProviderText(scrub, first().message)).toBe(PROVIDER_TEXT_WITHHELD);
+      expect(scrubProviderText(scrub, PROVIDER_TEXT_WITHHELD)).toBe(PROVIDER_TEXT_WITHHELD);
+    });
+
+    test("withholds again a withheld error that core did not build as it builds one", () => {
+      const named = withheldErrorMessage("ConnectionError");
+      const unrecorded = new ProviderTextWithheldError(named, "postgres");
+      expect(withheldProviderError(scrub, unrecorded)?.message).toBe(withheldErrorMessage("ProviderTextWithheldError"));
+      const otherMessage = new ProviderTextWithheldError(`${named} password`, "postgres", "ConnectionError");
+      expect(withheldProviderError(scrub, otherMessage)).not.toBeNull();
+      const coded = first();
+      coded.sqlstate = "28P01";
+      expect(withheldProviderError(scrub, coded)).not.toBeNull();
+      const engineCoded = first();
+      engineCoded.engineCode = "1045";
+      expect(withheldProviderError(scrub, engineCoded)).not.toBeNull();
+    });
+
+    test("withholds again a withheld error whose recorded class holds a form of this scrub's credential", () => {
+      const secret = `Pw${crypto.randomUUID().replaceAll("-", "")}`;
+      const holding = providerTextScrub(connectionWith({ password: secret }), "any");
+      const recorded = new ProviderTextWithheldError(withheldErrorMessage(secret), "postgres", secret);
+      expect(withheldProviderError(holding, recorded)?.message).toBe(withheldErrorMessage("ProviderTextWithheldError"));
+    });
+
+    test("withholds a sentence of that shape whose class holds a form", () => {
+      const secret = `Pw${crypto.randomUUID().replaceAll("-", "")}`;
+      const holding = providerTextScrub(connectionWith({ password: secret }), "any");
+      expect(scrubProviderText(holding, withheldErrorMessage(secret))).toBe(PROVIDER_TEXT_WITHHELD);
+      const other = new ProviderTextWithheldError(withheldErrorMessage(secret), "postgres");
+      expect(withheldProviderError(holding, other)?.message).toBe(withheldErrorMessage("ProviderTextWithheldError"));
+    });
+
+    test("withholds a sentence of that shape where a form spans its class and the fixed words", () => {
+      const holding = providerTextScrub(connectionWith({ password: "Xq7 because it" }), "any");
+      expect(scrubProviderText(holding, withheldErrorMessage("Xq7"))).toBe(PROVIDER_TEXT_WITHHELD);
+    });
+  });
+});
+
+describe("control 3.43: withholdProviderError", () => {
   const password = generated();
   const scrub = providerTextScrub(connectionWith({ password }), "profiled");
 
@@ -307,7 +485,7 @@ describe("withholdProviderError", () => {
     ["a thrown string", `failed for ${password}`, "thrown string"],
   ] as const)("names the class of %s it replaced, which is code and not provider text", (_label, error, replaced) => {
     expect((withholdProviderError(scrub, error) as Error).message).toBe(
-      `(Studio withheld the text of this ${replaced} because it contained a credential of this connection)`,
+      `(Studio withheld the text of this ${replaced} because it contained a credential of this connection. ${HINT})`,
     );
     expect(withheldErrorMessage(replaced)).toBe((withholdProviderError(scrub, error) as Error).message);
   });
@@ -316,7 +494,7 @@ describe("withholdProviderError", () => {
     const error = new Error("failed");
     error.name = `Error ${password}`;
     expect((withholdProviderError(scrub, error) as Error).message).toBe(
-      "(Studio withheld the text of this error because it contained a credential of this connection)",
+      `(Studio withheld the text of this error because it contained a credential of this connection. ${HINT})`,
     );
   });
 
@@ -335,7 +513,7 @@ describe("withholdProviderError", () => {
   });
 });
 
-describe("withheldProviderError", () => {
+describe("control 3.43: withheldProviderError", () => {
   const password = generated();
   const scrub = providerTextScrub(connectionWith({ password }), "any");
 
@@ -388,7 +566,7 @@ describe("withheldProviderError", () => {
   });
 });
 
-describe("scrubProviderWarnings and withScrubbedWarnings", () => {
+describe("control 3.43: scrubProviderWarnings and withScrubbedWarnings", () => {
   const password = generated();
   const scrub = providerTextScrub(connectionWith({ password }), "profiled");
 
@@ -428,7 +606,7 @@ describe("scrubProviderWarnings and withScrubbedWarnings", () => {
 /** The words of a record that grants an engine its own words through `scrub`, on a test route. */
 const scrubbed = (scrub: ProviderTextScrub): ProviderWords => ({ scrub, ownWords: "scrubbed", route: "provider-text" });
 
-describe("the object read sentences", () => {
+describe("control 3.43: the object read sentences", () => {
   const password = generated();
   const scrub = providerTextScrub(connectionWith({ password }), "any");
 
@@ -702,7 +880,7 @@ describe("the object read sentences", () => {
   });
 });
 
-describe("the success sentences of a provider's answers", () => {
+describe("control 3.43: the success sentences of a provider's answers", () => {
   const password = generated();
   const scrub = providerTextScrub(connectionWith({ password }), "any");
 
@@ -732,6 +910,42 @@ describe("the success sentences of a provider's answers", () => {
     const answered: MonitoringData = { timestamp: new Date(0), slowQueries: [] };
     expect(scrubMonitoringData(scrubbed(scrub), answered)).toEqual(answered);
     expect("errors" in scrubMonitoringData(scrubbed(scrub), answered)).toBe(false);
+  });
+
+  test("scrubMonitoringData reads the detail of each metric of the overview under the record's grant, and keeps its label, value, unit and status", () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      const measured = (detail: string): MonitoringData => ({
+        timestamp: new Date(0),
+        overview: {
+          version: "Acme 1",
+          uptime: "1 day",
+          maxConnections: 0,
+          databaseSize: "N/A",
+          tableCount: 0,
+          indexCount: 0,
+          metrics: [
+            { id: "nodes", label: "Nodes running", value: "1 of 2", status: "critical", detail },
+            { id: "queues", label: "Queues", value: 3, unit: "count" },
+          ],
+        },
+      });
+      const told = `node ${generated()} is down`;
+
+      expect(scrubMonitoringData(scrubbed(scrub), measured(told))).toEqual(measured(told));
+      expect(scrubMonitoringData(scrubbed(scrub), measured(`asked with ${password}`))).toEqual(
+        measured(PROVIDER_TEXT_WITHHELD),
+      );
+      expect(warn).not.toHaveBeenCalled();
+
+      const codeOnly: ProviderWords = { scrub, ownWords: "code-only", route: "api/db/monitoring" };
+      expect(scrubMonitoringData(codeOnly, measured(told))).toEqual(measured(PACKAGE_SENTENCE_WITHHELD));
+      expect(warn.mock.calls).toEqual([
+        ["A provider package's answer gave a reason", { route: "api/db/monitoring", reason: told }],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("scrubMonitoringData reads the overview's table count sentence and the cache advice under the record's grant: Studio's sentence where it grants none, logged once each, through core's scrub where it does, and a panel error through core's scrub on either grant", () => {
@@ -1351,7 +1565,7 @@ describe("the success sentences of a provider's answers", () => {
   });
 });
 
-describe("engineAuthor", () => {
+describe("control 3.43: engineAuthor", () => {
   test("names a package's engine by its display name and its package", () => {
     const catalog = composeServerCatalog(
       [admittedFor("acme-author", admittedManifest("acmeauthor"), { version: "2.3.4" })],
@@ -1364,7 +1578,7 @@ describe("engineAuthor", () => {
   });
 });
 
-describe("isStudioRefusal", () => {
+describe("control 3.43: isStudioRefusal", () => {
   test("is true for the two classes only core constructs", () => {
     expect(isStudioRefusal(new ReadAllowanceExceededError("too many reads", "postgres"))).toBe(true);
     expect(isStudioRefusal(new StudioProfileRefusal("refused", "AGENT_CREDENTIAL_REQUIRED"))).toBe(true);
@@ -1425,7 +1639,7 @@ describe("isStudioRefusal", () => {
   });
 });
 
-describe("the error record", () => {
+describe("control 3.43: the error record", () => {
   /** A five-character credential shaped as a SQLSTATE: upper-case hex with a digit, generated at run time. */
   const sqlstateShaped = () =>
     `${Math.floor(Math.random() * 10)}${crypto.randomUUID().replace(/-/g, "").slice(0, 4)}`.toUpperCase();
@@ -1502,5 +1716,87 @@ describe("the error record", () => {
     const record = errorRecord(scrub, holding);
     expect(record).toEqual({ kind: "query", code: "QUERY_ERROR", outcome: "unknown" });
     expect(JSON.stringify(record)).not.toContain(password);
+  });
+});
+
+describe("how much of a text that is still being written can be shown", () => {
+  const scrubOf = (secret: string): ProviderTextScrub => ({ type: undefined, forms: secretForms([secret]) });
+  const longestOf = ({ forms }: ProviderTextScrub) => Math.max(...forms.map(({ length }) => length));
+  const segment = (claims: object) => Buffer.from(JSON.stringify(claims)).toString("base64url");
+  const password = `S${crypto.randomUUID()}"é`;
+  const token = `${segment({ alg: "none" })}.${segment({ sub: crypto.randomUUID() })}.${crypto.randomUUID()}`;
+
+  test("a text whose end begins no form is free to its last character", () => {
+    for (const secret of [
+      password,
+      token,
+      Buffer.from(crypto.getRandomValues(new Uint8Array(2_250))).toString("base64"),
+    ]) {
+      const scrub = scrubOf(secret);
+      for (const text of ["", "12.", "There are 12 orders.", "There are 12 orders. ".repeat(600)]) {
+        expect(secretFreeLength(scrub, text)).toBe(text.length);
+      }
+    }
+    expect(secretFreeLength({ type: undefined, forms: [] }, "C:\\new")).toBe(6);
+  });
+
+  test("a text that ends inside a form is held from the form's first character, whatever the length of the part", () => {
+    const before = "The value is ";
+    for (const secret of [password, token]) {
+      const scrub = scrubOf(secret);
+      // As written, base64 at three offsets, URL encoded, and the three segments of the token.
+      expect(scrub.forms.length).toBeGreaterThanOrEqual(5);
+      for (const form of scrub.forms) {
+        for (let part = 1; part < form.length; part += 1) {
+          expect(secretFreeLength(scrub, before + form.slice(0, part)), `${part} of ${form.length}`).toBe(
+            before.length,
+          );
+        }
+      }
+    }
+  });
+
+  test("a tail with an escape or a control character is held for as many characters as the longest form has", () => {
+    const scrub = scrubOf(password);
+    const longest = longestOf(scrub);
+    const before = "-".repeat(400);
+    for (const less of ["\\dir", "\\u0041", "\u0001"]) {
+      expect(secretFreeLength(scrub, before + less), JSON.stringify(less)).toBe(400 - longest);
+      expect(secretFreeLength(scrub, `${before}${less}--`)).toBe(402 - longest);
+      // Behind it stands as much as the longest form has, so no form can begin in it any more.
+      const past = before + less + "-".repeat(longest);
+      expect(secretFreeLength(scrub, past)).toBe(past.length);
+    }
+  });
+
+  test("no form in a random text is free before it is whole, however the text is cut", () => {
+    // Seeded, so a failure comes again. The few letters make parts of a form stand everywhere in the text.
+    let state = 3_890;
+    const next = (below: number) => {
+      state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+      return Math.floor((state / 2 ** 32) * below);
+    };
+    const letters = (count: number, of: string) => Array.from({ length: count }, () => of[next(of.length)]).join("");
+    let looked = 0;
+    for (let round = 0; round < 400; round += 1) {
+      const scrub = scrubOf(letters(3 + next(10), "ab-é"));
+      const form = scrub.forms[next(scrub.forms.length)] ?? "";
+      const spelled =
+        next(3) === 0
+          ? [...form].map((c) => (next(2) ? c : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)).join("")
+          : form;
+      const before = letters(next(60), "ab-é \n");
+      const text = before + spelled + letters(next(30), "ab-é \n");
+      for (let end = 0; end <= text.length; end += 1 + next(4)) {
+        const part = text.slice(0, end);
+        if (holdsSecretForm(part, scrub.forms)) break;
+        // Every form that begins in this part and goes on after it, and the one that was put there in its spelling.
+        const begins = scrub.forms.map((one) => text.indexOf(one)).filter((at) => at >= 0);
+        const first = Math.min(before.length, ...begins);
+        if (end > first) looked += 1;
+        expect(secretFreeLength(scrub, part), `round ${round}, ${end} characters`).toBeLessThanOrEqual(first);
+      }
+    }
+    expect(looked).toBeGreaterThan(400);
   });
 });

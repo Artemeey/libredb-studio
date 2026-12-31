@@ -3,6 +3,7 @@ import { mockToastSuccess, mockToastError, mockToastDefault, mockToastLoading } 
 import "../helpers/mock-navigation";
 
 import { describe, test, expect, beforeEach, afterEach, mock, spyOn } from "bun:test";
+import type { SetStateAction } from "react";
 import { act, waitFor } from "@testing-library/react";
 import { randomUUID } from "node:crypto";
 import { defaultClientCatalog, renderHookWithEngineCatalog as renderHook } from "../helpers/engine-catalog";
@@ -44,9 +45,11 @@ import { confirmationCatalog } from "../helpers/planted-confirmation-readers";
 import { readingOfEngine, statementAsks } from "@/lib/sql/dangerous-query";
 import { consoleTextOverLimit } from "@/lib/db/statement-language-row";
 import { sqlTextOf } from "@/lib/db/sql-grammar";
-import { servedEngine } from "@/lib/catalog/client-catalog";
+import { declaredFieldNames, servedEngine } from "@/lib/catalog/client-catalog";
+import { connectionReadKey } from "@/hooks/use-connection-payload";
 import type { SqlGrammar } from "@libredb/provider-sdk/sql";
 import { isMultiStatement } from "@/lib/sql/statement-splitter";
+import { engineText } from "@/lib/results/json-texts";
 import type { DatabaseConnection, QueryTab } from "@/lib/types";
 import type { TypedConfirmation } from "@/lib/editor/statement-analysis";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
@@ -137,6 +140,11 @@ function catalogWithPlanOffer(offer: PlanOffer): ClientCatalog {
   });
 }
 
+/** What rows read on `connection` carry (`QueryTab.resultSource`), under `catalog`'s declared fields. */
+const readOn = (connection: DatabaseConnection, catalog: ClientCatalog = defaultClientCatalog()) => ({
+  connection: connectionReadKey(connection, declaredFieldNames(catalog, connection.type)),
+});
+
 const createTab = (overrides?: Partial<QueryTab>): QueryTab => ({
   id: "tab-1",
   name: "Query 1",
@@ -144,6 +152,7 @@ const createTab = (overrides?: Partial<QueryTab>): QueryTab => ({
   result: null,
   isExecuting: false,
   type: "sql",
+  ...(overrides?.result ? { resultSource: readOn(mockConnection) } : {}),
   ...overrides,
 });
 
@@ -899,6 +908,47 @@ describe("useQueryExecution", () => {
     expect(tabs[0].resultQuery).toBe("SELECT * FROM users");
   });
 
+  // "Fix with agent" is about the query that failed and not about what stands in the tab by then (#3892).
+  test("a failed run keeps its statement with the text and the place it had, also when the tab is typed in since", async () => {
+    const text = "SELECT 1;\nSELEC 2;";
+    const { tabs, setTabs } = mutableTabs([createTab({ query: text })]);
+    const range = { startLine: 2, startColumn: 1, endLine: 2, endColumn: 8 };
+    const answer = Promise.withResolvers<{ ok: false; status: number; json: unknown }>();
+    mockGlobalFetch({ "/api/db/query": () => answer.promise });
+    const queryEditorRef = {
+      current: {
+        getEffectiveQuery: () => "SELEC 2",
+        getEffectiveTarget: () => ({ query: "SELEC 2", range }),
+        focus: () => {},
+      },
+    };
+    const params = createDefaultParams({ tabs, currentTab: tabs[0], setTabs, queryEditorRef });
+    const { result } = renderHook(() => useQueryExecution(params));
+
+    let run: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      run = result.current.executeQuery();
+    });
+    act(() => setTabs((prev: QueryTab[]) => prev.map((tab) => ({ ...tab, query: "SELECT 9" }))));
+    answer.resolve({ ok: false, status: 400, json: { error: "syntax error" } });
+    await act(async () => {
+      await run;
+    });
+    expect(tabs[0].failedRun).toEqual({ statement: "SELEC 2", text, range, message: "syntax error" });
+
+    // Another statement than the editor's has no place there, and the next run takes the failure away.
+    mockGlobalFetch({ "/api/db/query": { ok: false, status: 400, json: { error: "no" } } });
+    await act(async () => {
+      await result.current.executeQuery("SELEC 7");
+    });
+    expect(tabs[0].failedRun).toEqual({ statement: "SELEC 7", text: expect.any(String), message: "no" });
+    mockGlobalFetch({ "/api/db/query": { ok: true, json: mockQueryResult } });
+    await act(async () => {
+      await result.current.executeQuery("SELECT 7");
+    });
+    expect(tabs[0]).toMatchObject({ failedRun: undefined, runError: undefined });
+  });
+
   // A privilege the credential lacks is the run's error like any other refusal, never a session problem: the
   // browser signs in again only for a 401 carrying AUTH_REQUIRED (`appFetch` in src/lib/config/base-path.ts).
   test("a refused privilege (403 PERMISSION_DENIED) is the run's error and leaves the session alone", async () => {
@@ -1029,6 +1079,55 @@ describe("useQueryExecution", () => {
 
     expect(tabs[0].runError).toBe("Failed to fetch");
     expect(tabs[0].result).toBeNull();
+  });
+
+  /**
+   * The server states 200 only once the statement ran, so an answer that breaks off is no statement that failed: a
+   * person who reads the browser's "network error" runs a write a second time.
+   */
+  test("an answer that breaks off says that the statement may have run", async () => {
+    const tab = createTab({
+      result: mockQueryResult,
+      resultQuery: "SELECT * FROM users",
+      allRows: mockQueryResult.rows,
+    });
+    const { tabs, setTabs } = mutableTabs([tab]);
+    globalThis.fetch = mock(async () => {
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull: (controller) => {
+          if (sent) return controller.error(new TypeError("network error"));
+          sent = true;
+          controller.enqueue(new TextEncoder().encode('{"rows":[{"id":1},'));
+        },
+      });
+      return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const { result } = renderHook(() => useQueryExecution(createDefaultParams({ tabs, currentTab: tab, setTabs })));
+
+    await act(async () => {
+      await result.current.executeQuery("SELECT * FROM users");
+    });
+
+    expect(tabs[0].runError).toBe(
+      "The connection broke off before the whole answer arrived. The statement may have run, so check before you run it again.",
+    );
+    expect(tabs[0].isExecuting).toBe(false);
+  });
+
+  /** The control: a body that arrived whole and is no JSON, such as a proxy's page, broke nothing off. */
+  test("an answer that is no JSON is not told as one that broke off", async () => {
+    const tab = createTab();
+    const { tabs, setTabs } = mutableTabs([tab]);
+    mockGlobalFetch({ "/api/db/query": { text: "<html>signed out</html>" } });
+    const { result } = renderHook(() => useQueryExecution(createDefaultParams({ tabs, currentTab: tab, setTabs })));
+
+    await act(async () => {
+      await result.current.executeQuery("SELECT * FROM users");
+    });
+
+    expect(tabs[0].runError).toBeString();
+    expect(tabs[0].runError).not.toContain("broke off");
   });
 
   /**
@@ -1249,6 +1348,38 @@ describe("useQueryExecution", () => {
 
     await waitFor(() => expect(tabs[0].result!.pagination!.hasMore).toBe(false));
     expect(tabs[0].result!.vectorColumns).toEqual(vectorColumns);
+  });
+
+  test("a run's and a Load More page's documents keep the texts the server sent beside them, and the tab's result lists none", async () => {
+    const textOf = (n: string) => `{"n": ${n}}`;
+    const pageOf = (n: string, offset: number) => ({
+      rows: [{ doc: { n } }],
+      fields: ["doc"],
+      rowCount: 1,
+      executionTime: 5,
+      jsonTexts: [{ row: 0, column: 0, text: textOf(n) }],
+      pagination: { limit: 1, offset, hasMore: offset === 0, totalReturned: 1, wasLimited: offset === 0 },
+    });
+    const { tabs, setTabs } = mutableTabs([createTab({ query: "SELECT doc FROM docs" })]);
+    mockGlobalFetch({ "/api/db/query": { ok: true, json: pageOf("9007199254740993", 0) } });
+    const first = renderHook(() => useQueryExecution(createDefaultParams({ tabs, currentTab: tabs[0], setTabs })));
+    await act(async () => {
+      await first.result.current.executeQuery();
+    });
+    expect(tabs[0].result!.rows.map((row) => engineText(row.doc))).toEqual([textOf("9007199254740993")]);
+    expect("jsonTexts" in tabs[0].result!).toBe(false);
+
+    mockGlobalFetch({ "/api/db/query": { ok: true, json: pageOf("9007199254740995", 1) } });
+    const { result } = renderHook(() => useQueryExecution(createDefaultParams({ tabs, currentTab: tabs[0], setTabs })));
+    await act(async () => {
+      result.current.handleLoadMore();
+    });
+    await waitFor(() => expect(tabs[0].result!.rows).toHaveLength(2));
+    expect(tabs[0].result!.rows.map((row) => engineText(row.doc))).toEqual([
+      textOf("9007199254740993"),
+      textOf("9007199254740995"),
+    ]);
+    expect("jsonTexts" in tabs[0].result!).toBe(false);
   });
 
   test("a Load More page over an undeclared result leaves vectorColumns absent", async () => {
@@ -1501,6 +1632,11 @@ describe("useQueryExecution", () => {
     expect(tabs[0].runError).toBe("Statement 2 of 3 failed: unknown catalog item 'nope'\nSELECT * FROM nope");
     // The earlier statement's rows stay.
     expect(tabs[0].result?.rows).toHaveLength(1);
+    // The one that failed, in its own lines, with the engine's sentence alone.
+    expect(tabs[0].failedRun).toMatchObject({
+      statement: "SELECT *\n  FROM nope",
+      message: "unknown catalog item 'nope'",
+    });
   });
 
   /**
@@ -1574,6 +1710,10 @@ describe("useQueryExecution", () => {
     });
 
     expect(tabs[0].runError).toBe("Statement 2 of 3 failed: boom");
+    expect(tabs[0].failedRun).toMatchObject({
+      statement: "SELECT 1; SELECT 2",
+      message: "Statement 2 of 3 failed: boom",
+    });
   });
 
   test("a multi-statement run without an error leaves no run error", async () => {
@@ -2053,28 +2193,6 @@ describe("useQueryExecution", () => {
     expect(result.current.safetyCheckQuery).toBeNull();
   });
 
-  // ── unlimitedWarningOpen is false initially ────────────────────────────────
-
-  test("unlimitedWarningOpen is false initially", () => {
-    mockGlobalFetch({});
-    const params = createDefaultParams();
-
-    const { result } = renderHook(() => useQueryExecution(params));
-
-    expect(result.current.unlimitedWarningOpen).toBe(false);
-  });
-
-  // ── pendingUnlimitedQuery is null initially ────────────────────────────────
-
-  test("pendingUnlimitedQuery is null initially", () => {
-    mockGlobalFetch({});
-    const params = createDefaultParams();
-
-    const { result } = renderHook(() => useQueryExecution(params));
-
-    expect(result.current.pendingUnlimitedQuery).toBeNull();
-  });
-
   // ── executeQuery uses queryEditorRef.getEffectiveQuery when available ──
 
   test("executeQuery uses queryEditorRef.getEffectiveQuery when no override", async () => {
@@ -2084,6 +2202,7 @@ describe("useQueryExecution", () => {
     const mockEditorRef = {
       current: {
         getEffectiveQuery: () => "SELECT id FROM users WHERE active = true",
+        getEffectiveTarget: () => ({ query: "SELECT id FROM users WHERE active = true", range: null }),
         focus: () => {},
       },
     };
@@ -2697,58 +2816,6 @@ describe("useQueryExecution", () => {
     expect(queryCalls.length).toBe(0);
   });
 
-  // ── handleUnlimitedQuery executes pending unlimited query ──────────────
-
-  test("handleUnlimitedQuery executes pending unlimited query", async () => {
-    const fetchMock = mockGlobalFetch({
-      "/api/db/query": { ok: true, json: mockQueryResult },
-    });
-    const params = createDefaultParams();
-
-    const { result } = renderHook(() => useQueryExecution(params));
-
-    // Set pending unlimited query
-    act(() => {
-      result.current.setPendingUnlimitedQuery({ query: "SELECT * FROM big_table", tabId: "tab-1" });
-      result.current.setUnlimitedWarningOpen(true);
-    });
-
-    expect(result.current.pendingUnlimitedQuery).not.toBeNull();
-    expect(result.current.unlimitedWarningOpen).toBe(true);
-
-    await act(async () => {
-      result.current.handleUnlimitedQuery();
-    });
-
-    // Should have cleared the pending state
-    expect(result.current.unlimitedWarningOpen).toBe(false);
-    expect(result.current.pendingUnlimitedQuery).toBeNull();
-
-    // Should have called query API with unlimited flag
-    const queryCall = fetchMock.mock.calls.find(
-      (call) => typeof call[0] === "string" && call[0].includes("/api/db/query"),
-    );
-    expect(queryCall).toBeDefined();
-    const body = JSON.parse(queryCall![1]!.body as string);
-    expect(body.options.unlimited).toBe(true);
-  });
-
-  // ── handleUnlimitedQuery does nothing when no pending query ───────────
-
-  test("handleUnlimitedQuery does nothing when no pending query", async () => {
-    const fetchMock = mockGlobalFetch({});
-    const params = createDefaultParams();
-
-    const { result } = renderHook(() => useQueryExecution(params));
-
-    await act(async () => {
-      result.current.handleUnlimitedQuery();
-    });
-
-    // No fetch calls
-    expect(fetchMock.mock.calls.length).toBe(0);
-  });
-
   // ── "Query was cancelled" message handling ─────────────────────────────
 
   test('a "Query was cancelled" message without the code is an error, not a cancellation', async () => {
@@ -2789,36 +2856,29 @@ describe("useQueryExecution", () => {
     expect(mockToastError).not.toHaveBeenCalled();
   });
 
-  // ── execute-query custom event listener ────────────────────────────────
+  // ── the editor's run (`QueryEditor`'s `onExecute`) ─────────────────────
 
-  test("listens for execute-query custom events", async () => {
+  test("runEditorStatement runs the statement it is handed once", async () => {
     const fetchMock = mockGlobalFetch({
       "/api/db/query": { ok: true, json: mockQueryResult },
     });
     const params = createDefaultParams();
 
-    renderHook(() => useQueryExecution(params));
+    const { result } = renderHook(() => useQueryExecution(params));
 
-    // Dispatch custom event
     await act(async () => {
-      window.dispatchEvent(
-        new CustomEvent("execute-query", {
-          detail: { query: "SELECT 42" },
-        }),
-      );
+      result.current.runEditorStatement("SELECT 42");
     });
 
-    // Give it time to process
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+    // The run's own request, not the background plan request a SELECT sends beside it.
+    await waitFor(() => {
+      const runs = fetchMock.mock.calls
+        .filter((call) => typeof call[0] === "string" && call[0].includes("/api/db/query"))
+        .map((call) => JSON.parse(call[1]!.body as string))
+        .filter((body) => body.explain === undefined);
+      expect(runs).toHaveLength(1);
+      expect(runs[0].sql).toBe("SELECT 42");
     });
-
-    const queryCall = fetchMock.mock.calls.find(
-      (call) => typeof call[0] === "string" && call[0].includes("/api/db/query"),
-    );
-    expect(queryCall).toBeDefined();
-    const body = JSON.parse(queryCall![1]!.body as string);
-    expect(body.sql).toBe("SELECT 42");
   });
 
   // ── the explain run asks for a mode and sends the original statement ────
@@ -3150,6 +3210,7 @@ describe("useQueryExecution", () => {
 
     const tabWithPlan = snapshots.map((snapshot) => snapshot[0]).find((t) => t.explainPlan);
     expect(tabWithPlan?.explainPlan).toEqual(answer.plan);
+    expect(tabWithPlan?.explainedRun?.statement).toBeTruthy();
   });
 
   // A plan the server could not draw from its rows is answered as null: the Explain leaves no plan on the tab, and the
@@ -3679,42 +3740,16 @@ describe("useQueryExecution", () => {
     // due to mock pattern, but the call itself covers the branch)
   });
 
-  // ── execute-query event with no detail → no fetch ─────────────────────
+  // ── the editor's run with an empty statement → no fetch ───────────────
 
-  test("execute-query event with no detail does nothing", async () => {
+  test("runEditorStatement with an empty statement does nothing", async () => {
     const fetchMock = mockGlobalFetch({});
     const params = createDefaultParams();
 
-    renderHook(() => useQueryExecution(params));
+    const { result } = renderHook(() => useQueryExecution(params));
 
     await act(async () => {
-      window.dispatchEvent(new CustomEvent("execute-query"));
-    });
-
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
-
-    const queryCalls = fetchMock.mock.calls.filter(
-      (call) => typeof call[0] === "string" && call[0].includes("/api/db/query"),
-    );
-    expect(queryCalls.length).toBe(0);
-  });
-
-  // ── execute-query event with no query in detail → no fetch ────────────
-
-  test("execute-query event with empty query in detail does nothing", async () => {
-    const fetchMock = mockGlobalFetch({});
-    const params = createDefaultParams();
-
-    renderHook(() => useQueryExecution(params));
-
-    await act(async () => {
-      window.dispatchEvent(
-        new CustomEvent("execute-query", {
-          detail: { query: "" },
-        }),
-      );
+      result.current.runEditorStatement("");
     });
 
     await act(async () => {
@@ -5434,153 +5469,6 @@ describe("useQueryExecution", () => {
     });
   });
 
-  /**
-   * A statement an agent run handed to the editor (see the "Handing the answer to the
-   * editor (auto-execute)" section of `docs/AGENT.md`, as reshaped by the #373 review).
-   *
-   * The BOUNDARY is the feature here, and the caps ride on it. This path used to call
-   * `executeQuery`, which posts to `/api/db/query` — the editor's ordinary read-WRITE
-   * route, guarded only by a check on the statement's text. It now names the RUN and
-   * nothing else: the server reads the statement off that run's ledger and executes
-   * it through the engine's own read-only session. So what these tests pin is where
-   * the request goes, what it carries, and — above all — where it does NOT go.
-   */
-  describe("a statement handed over by an agent run", () => {
-    const HANDOVER_SQL = "SELECT region, SUM(net_total) AS net_total FROM orders GROUP BY region";
-
-    const handoverResult = {
-      runId: "arun_1",
-      sql: HANDOVER_SQL,
-      // A whole `QueryResult`, `executionTime` included: it is what the route returns
-      // (the provider measures the replay), and it is what the history entry records.
-      result: {
-        rows: [{ region: "north", net_total: 120 }],
-        fields: ["region", "net_total"],
-        rowCount: 1,
-        executionTime: 21,
-      },
-    };
-
-    const handoverRoutes = (response: MockFetchResponse = { ok: true, json: handoverResult }) => ({
-      "/api/agent/runs": response,
-      "/api/db/query": { ok: true, json: mockQueryResult },
-    });
-
-    const callsTo = (fetchMock: ReturnType<typeof mockGlobalFetch>, fragment: string) =>
-      fetchMock.mock.calls.filter((call) => String(call[0]).includes(fragment));
-
-    test("asks the run's own hand-over route, and never the editor's query route", async () => {
-      // The finding, as an assertion: `/api/db/query` runs in a read-write session, so
-      // a `SELECT` calling a VOLATILE function that writes succeeds there and is
-      // refused by the engine on the route below. One request, to the safe one.
-      const fetchMock = mockGlobalFetch(handoverRoutes());
-      const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
-
-      await act(async () => {
-        await result.current.executeHandedOverStatement("arun_1", HANDOVER_SQL);
-      });
-
-      expect(callsTo(fetchMock, "/api/db/query")).toHaveLength(0);
-      const handover = callsTo(fetchMock, "/api/agent/runs");
-      expect(handover).toHaveLength(1);
-      expect(String(handover[0][0])).toBe("/api/agent/runs/arun_1/handover");
-      expect(handover[0][1]?.method).toBe("POST");
-    });
-
-    test("it sends no statement at all: the server reads it off the ledger", async () => {
-      // A body carrying SQL would make this a general "run this read-only" endpoint,
-      // and a statement the user typed could then reach the profile.
-      const fetchMock = mockGlobalFetch(handoverRoutes());
-      const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
-
-      await act(async () => {
-        await result.current.executeHandedOverStatement("arun_1", HANDOVER_SQL);
-      });
-
-      expect(callsTo(fetchMock, "/api/agent/runs")[0][1]?.body).toBeUndefined();
-    });
-
-    test("a run id is escaped into the path rather than concatenated into it", async () => {
-      const fetchMock = mockGlobalFetch(handoverRoutes());
-      const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
-
-      await act(async () => {
-        await result.current.executeHandedOverStatement("../../db/query", HANDOVER_SQL);
-      });
-
-      expect(String(callsTo(fetchMock, "/api/agent/runs")[0][0])).toBe("/api/agent/runs/..%2F..%2Fdb%2Fquery/handover");
-    });
-
-    test("the rows land in the active tab, and in history under the statement's own text", async () => {
-      const fetchMock = mockGlobalFetch(handoverRoutes());
-      const historySpy = spyOn(storage, "addToHistory");
-      const params = createDefaultParams();
-      const { result } = renderHook(() => useQueryExecution(params));
-
-      await act(async () => {
-        await result.current.executeHandedOverStatement("arun_1", HANDOVER_SQL);
-      });
-
-      expect(params.setTabs).toHaveBeenCalled();
-      expect(historySpy).toHaveBeenCalledWith(
-        expect.objectContaining({ query: HANDOVER_SQL, status: "success", rowCount: 1 }),
-      );
-      expect(callsTo(fetchMock, "/api/agent/runs")).toHaveLength(1);
-      historySpy.mockRestore();
-    });
-
-    test("only the tab the user is on is touched", async () => {
-      // The hand-over arrives while the user may have several tabs open, and the run's
-      // answer belongs in the one they are looking at. A sibling tab keeps its own
-      // result untouched — asserted by identity, so a rebuilt-but-equal object fails.
-      mockGlobalFetch(handoverRoutes());
-      const active = createTab();
-      const other = createTab({ id: "tab-2", name: "Query 2", query: "SELECT 2" });
-      let updated: QueryTab[] = [];
-      const setTabs = mock((fn: unknown) => {
-        if (typeof fn === "function") updated = (fn as (tabs: QueryTab[]) => QueryTab[])([active, other]);
-      });
-      const { result } = renderHook(() =>
-        useQueryExecution({ ...createDefaultParams(), tabs: [active, other], setTabs }),
-      );
-
-      await act(async () => {
-        await result.current.executeHandedOverStatement("arun_1", HANDOVER_SQL);
-      });
-
-      expect(updated.find((tab) => tab.id === "tab-2")).toBe(other);
-      expect(updated.find((tab) => tab.id === "tab-1")?.result).toEqual(handoverResult.result);
-    });
-
-    test("a refusal from the route reaches the user as an error, not as an empty result", async () => {
-      // The engine refusing a smuggled write (SQLSTATE 25006) arrives this way, and a
-      // silent empty grid would read as "the answer is nothing".
-      mockGlobalFetch(
-        handoverRoutes({ ok: false, status: 500, json: { error: "cannot execute INSERT in a read-only transaction" } }),
-      );
-      const historySpy = spyOn(storage, "addToHistory");
-      const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
-
-      await act(async () => {
-        await result.current.executeHandedOverStatement("arun_1", HANDOVER_SQL);
-      });
-
-      expect(mockToastError).toHaveBeenCalled();
-      expect(historySpy).toHaveBeenCalledWith(expect.objectContaining({ status: "error" }));
-      historySpy.mockRestore();
-    });
-
-    test("with no connection selected it runs nothing", async () => {
-      const fetchMock = mockGlobalFetch(handoverRoutes());
-      const { result } = renderHook(() => useQueryExecution({ ...createDefaultParams(), activeConnection: null }));
-
-      await act(async () => {
-        await result.current.executeHandedOverStatement("arun_1", HANDOVER_SQL);
-      });
-
-      expect(fetchMock).not.toHaveBeenCalled();
-    });
-  });
   // ── A 429 names the wait (#459) ────────────────────────────────────────────
 
   describe("rate-limited runs", () => {
@@ -5736,6 +5624,7 @@ describe("useQueryExecution", () => {
         ...createTab(),
         query: "SELECT * FROM orders",
         resultQuery: "SELECT * FROM users",
+        resultSource: readOn(mockConnection),
         result: { ...mockQueryResult, pagination: { ...mockQueryResult.pagination, hasMore: true } },
       };
       const params = createDefaultParams({ tabs: [tab], currentTab: tab });
@@ -5871,6 +5760,7 @@ describe("a statement the connection type's editor refuses", () => {
         pagination: { limit: 50, offset: 0, hasMore: true, totalReturned: 50, wasLimited: true },
       },
       resultQuery,
+      resultSource: readOn(standInConnection, catalog),
       currentOffset: 50,
     });
 
@@ -6208,13 +6098,13 @@ describe("a run asks a plan beside it only where the entry says so and the text 
 // =============================================================================
 // The server's confirmation of a run (FND-5)
 // =============================================================================
-describe("the server's confirmation", () => {
+describe("control 3.47: the server's confirmation", () => {
   const TOKEN = () => crypto.randomUUID();
   const ASKED = (token: string) => ({
-    status: 428,
+    ok: true,
     json: {
-      error: "This statement needs a confirmation before it runs.",
-      code: "CONFIRMATION_REQUIRED",
+      outcome: "confirmation-required",
+      message: "This statement needs a confirmation before it runs.",
       confirmation: { token, expiresAt: "2026-11-22T12:05:00.000Z", unreadable: false, typedConfirmation: null },
     },
   });
@@ -6226,14 +6116,14 @@ describe("the server's confirmation", () => {
       .map((call) => JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>);
   }
 
-  /** A server that answers the first "ask" for a run that is not an explain with a 428, and runs every other request. */
+  /** A server that answers the first ask of a run that is not an explain with its confirmation result, and runs every other request. */
   function askingServer(token: string, route = "/api/db/query") {
     let asked = false;
     return mockGlobalFetch({
       [route]: async (req) => {
         const body = (await req.json()) as Record<string, unknown>;
         if (body.action !== undefined && body.action !== "query") return { ok: true, json: { status: "ok" } };
-        if (body.confirmation === "ask" && body.explain === undefined && !asked) {
+        if (body.confirmation === "ask-as-result" && body.explain === undefined && !asked) {
           asked = true;
           return ASKED(token);
         }
@@ -6278,7 +6168,7 @@ describe("the server's confirmation", () => {
       ...bodiesTo(fetchMock, "/api/db/transaction"),
     ];
     expect(runs).toHaveLength(3);
-    for (const body of runs) expect(body.confirmation).toBe("ask");
+    for (const body of runs) expect(body.confirmation).toBe("ask-as-result");
   });
 
   test("an explain and the background plan do not ask", async () => {
@@ -6293,7 +6183,7 @@ describe("the server's confirmation", () => {
     for (const body of explains) expect(body).not.toHaveProperty("confirmation");
   });
 
-  test("Proceed resends a 428 once with its token and draws no second dialog", async () => {
+  test("Proceed resends an ask once with its token and draws no second dialog", async () => {
     const token = TOKEN();
     const fetchMock = askingServer(token);
     const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
@@ -6306,12 +6196,12 @@ describe("the server's confirmation", () => {
       result.current.forceExecuteQuery("DELETE FROM users WHERE id = 1");
     });
     await waitFor(() => expect(bodiesTo(fetchMock, "/api/db/query")).toHaveLength(2));
-    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask", { token }]);
+    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask-as-result", { token }]);
     expect(result.current.safetyCheckQuery).toBeNull();
     expect(mockToastError).not.toHaveBeenCalled();
   });
 
-  test("an inline edit, a page and a SANDBOX run resend a 428 once with its token", async () => {
+  test("an inline edit, a page and a SANDBOX run resend an ask once with its token", async () => {
     // An inline edit: Proceed's flag, which the grid's apply loop passes.
     const editToken = TOKEN();
     let fetchMock = askingServer(editToken);
@@ -6325,7 +6215,7 @@ describe("the server's confirmation", () => {
     });
     expect(ran).toBe(true);
     expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual([
-      "ask",
+      "ask-as-result",
       { token: editToken },
     ]);
     expect(hook.result.current.safetyCheckQuery).toBeNull();
@@ -6340,7 +6230,7 @@ describe("the server's confirmation", () => {
       await hook.result.current.executeQuery("DELETE FROM users RETURNING *", undefined, false, { offset: 500 });
     });
     expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual([
-      "ask",
+      "ask-as-result",
       { token: pageToken },
     ]);
     expect(hook.result.current.safetyCheckQuery).toBeNull();
@@ -6357,7 +6247,7 @@ describe("the server's confirmation", () => {
     const sent = bodiesTo(fetchMock, "/api/db/transaction");
     expect(sent.map((body) => [body.action, body.confirmation ?? null])).toEqual([
       ["begin", null],
-      ["query", "ask"],
+      ["query", "ask-as-result"],
       ["query", { token: sandboxToken }],
       ["rollback", null],
     ]);
@@ -6366,7 +6256,7 @@ describe("the server's confirmation", () => {
 
   const MERGE_STATEMENT = "MERGE INTO users USING s ON (users.id = s.id) WHEN MATCHED THEN UPDATE SET a = 1";
 
-  test("a 428 for a run the local gate let through opens the dialog", async () => {
+  test("an ask for a run the local gate let through opens the dialog", async () => {
     const token = TOKEN();
     const fetchMock = askingServer(token);
     const onFailure = mock(() => {});
@@ -6398,7 +6288,7 @@ describe("the server's confirmation", () => {
       result.current.forceExecuteQuery(MERGE_STATEMENT);
     });
     await waitFor(() => expect(bodiesTo(fetchMock, "/api/db/query")).toHaveLength(2));
-    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask", { token }]);
+    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask-as-result", { token }]);
     expect(result.current.safetyCheckQuery).toBeNull();
   });
 
@@ -6418,10 +6308,13 @@ describe("the server's confirmation", () => {
       result.current.forceExecuteQuery(MERGE_STATEMENT);
     });
     await waitFor(() => expect(bodiesTo(fetchMock, "/api/db/query")).toHaveLength(2));
-    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask", "ask"]);
+    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual([
+      "ask-as-result",
+      "ask-as-result",
+    ]);
   });
 
-  test("a second 428 ends the run as a failure", async () => {
+  test("a confirmation result to the run that sent its token ends the run as a failure", async () => {
     const fetchMock = mockGlobalFetch({ "/api/db/query": ASKED(TOKEN()) });
     const onFailure = mock((_message: string) => {});
     const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
@@ -6435,12 +6328,59 @@ describe("the server's confirmation", () => {
     expect(result.current.safetyCheckQuery).toBeNull();
   });
 
+  test.each([
+    ["its sentence", { message: "asked" }, "asked"],
+    ["the editor's sentence where it has none", {}, "The server asked for a confirmation it gave no token for."],
+  ])(
+    "a confirmation result whose offer carries no token ends the run as a failure with %s and sends nothing more",
+    async (_case, said, expected) => {
+      const fetchMock = mockGlobalFetch({
+        "/api/db/query": {
+          ok: true,
+          json: { outcome: "confirmation-required", ...said, confirmation: { token: null, typedConfirmation: null } },
+        },
+      });
+      const onFailure = mock((_message: string) => {});
+      const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
+      let ran = true;
+      await act(async () => {
+        ran = await result.current.executeQuery("DELETE FROM users", undefined, false, { skipSafety: true, onFailure });
+      });
+      expect(ran).toBe(false);
+      expect(bodiesTo(fetchMock, "/api/db/query")).toHaveLength(1);
+      expect(onFailure).toHaveBeenCalledWith(expected);
+    },
+  );
+
+  test("a 428 to the run that sent its token ends the run as a failure", async () => {
+    const token = TOKEN();
+    const fetchMock = mockGlobalFetch({
+      "/api/db/query": async (req) => {
+        const body = (await req.json()) as Record<string, unknown>;
+        if (body.confirmation === "ask-as-result") return ASKED(token);
+        return {
+          status: 428,
+          json: { error: "This statement needs a typed confirmation before it runs.", code: "CONFIRMATION_REQUIRED" },
+        };
+      },
+    });
+    const onFailure = mock((_message: string) => {});
+    const { result } = renderHook(() => useQueryExecution(createDefaultParams()));
+    let ran = true;
+    await act(async () => {
+      ran = await result.current.executeQuery("DELETE FROM users", undefined, false, { skipSafety: true, onFailure });
+    });
+    expect(ran).toBe(false);
+    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask-as-result", { token }]);
+    expect(onFailure).toHaveBeenCalledWith("This statement needs a typed confirmation before it runs.");
+  });
+
   test("CONFIRMATION_INVALID ends the run with the server's sentence", async () => {
     const token = TOKEN();
     const fetchMock = mockGlobalFetch({
       "/api/db/query": async (req) => {
         const body = (await req.json()) as Record<string, unknown>;
-        if (body.confirmation === "ask") return ASKED(token);
+        if (body.confirmation === "ask-as-result") return ASKED(token);
         return {
           status: 400,
           json: { error: "this confirmation was issued for another connection", code: "CONFIRMATION_INVALID" },
@@ -6452,12 +6392,12 @@ describe("the server's confirmation", () => {
     await act(async () => {
       await result.current.executeQuery("DELETE FROM users", undefined, false, { skipSafety: true, onFailure });
     });
-    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask", { token }]);
+    expect(bodiesTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask-as-result", { token }]);
     expect(onFailure).toHaveBeenCalledWith("this confirmation was issued for another connection");
   });
 });
 
-describe("the server's typed confirmation", () => {
+describe("control 3.47: the server's typed confirmation", () => {
   const MISMATCH = "the typed confirmation does not match what this statement asks to be typed";
   let name: string;
   let production: DatabaseConnection;
@@ -6500,10 +6440,10 @@ describe("the server's typed confirmation", () => {
         const token = crypto.randomUUID();
         tokens.push(token);
         return {
-          status: 428,
+          ok: true,
           json: {
-            error: "This statement needs a typed confirmation before it runs.",
-            code: "CONFIRMATION_REQUIRED",
+            outcome: "confirmation-required",
+            message: "This statement needs a typed confirmation before it runs.",
             confirmation: {
               token,
               expiresAt: "2026-11-23T12:05:00.000Z",
@@ -6560,7 +6500,7 @@ describe("the server's typed confirmation", () => {
     expect(hook.result.current.safetyCheckTypedConfirmation).toBeUndefined();
   });
 
-  test("Proceed resends a typed 428 with the token and what was typed", async () => {
+  test("Proceed resends a typed ask with the token and what was typed", async () => {
     const { fetchMock, tokens } = typedServer();
     const { result } = renderHook(() => useQueryExecution(createDefaultParams({ activeConnection: production })));
     await act(async () => {
@@ -6572,7 +6512,7 @@ describe("the server's typed confirmation", () => {
     });
     await waitFor(() => expect(runsTo(fetchMock, "/api/db/query")).toHaveLength(2));
     expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual([
-      "ask",
+      "ask-as-result",
       { token: tokens[0], typed: name },
     ]);
     expect(result.current.safetyCheckQuery).toBeNull();
@@ -6631,7 +6571,7 @@ describe("the server's typed confirmation", () => {
   ];
 
   test.each(CASES.map((c) => [c.label, c] as const))(
-    "a typed 428 to %s opens the dialog and waits: Proceed resends in the same run",
+    "a typed ask to %s opens the dialog and waits: Proceed resends in the same run",
     async (_label, c) => {
       const { fetchMock, tokens } = typedServer(c.route);
       const onFailure = mock((_message: string) => {});
@@ -6644,7 +6584,7 @@ describe("the server's typed confirmation", () => {
       });
       await waitFor(() => expect(result.current.safetyCheckQuery).toBe(c.query));
       expect(result.current.safetyCheckTypedConfirmation).toEqual(nameAsk());
-      expect(runsTo(fetchMock, c.route).map((body) => body.confirmation)).toEqual(["ask"]);
+      expect(runsTo(fetchMock, c.route).map((body) => body.confirmation)).toEqual(["ask-as-result"]);
       await act(async () => {
         result.current.forceExecuteQuery(c.query, name);
       });
@@ -6654,7 +6594,7 @@ describe("the server's typed confirmation", () => {
       });
       expect(ran).toBe(true);
       expect(runsTo(fetchMock, c.route).map((body) => body.confirmation)).toEqual([
-        "ask",
+        "ask-as-result",
         { token: tokens[0], typed: name },
       ]);
       expect(result.current.safetyCheckQuery).toBeNull();
@@ -6709,7 +6649,7 @@ describe("the server's typed confirmation", () => {
     expect(ran).toBe(false);
     expect(bodiesTo(fetchMock, "/api/db/transaction").map((body) => [body.action, body.confirmation ?? null])).toEqual([
       ["begin", null],
-      ["query", "ask"],
+      ["query", "ask-as-result"],
       ["rollback", null],
     ]);
   });
@@ -6723,10 +6663,10 @@ describe("the server's typed confirmation", () => {
         if (body.action === "rollback") return { status: 500, json: { error: "gone" } };
         asked = true;
         return {
-          status: 428,
+          ok: true,
           json: {
-            error: "typed",
-            code: "CONFIRMATION_REQUIRED",
+            outcome: "confirmation-required",
+            message: "typed",
             confirmation: { token: crypto.randomUUID(), typedConfirmation: nameAsk() },
           },
         };
@@ -6771,8 +6711,8 @@ describe("the server's typed confirmation", () => {
     expect(mockToastError).not.toHaveBeenCalled();
   });
 
-  test("a run aborted while it read the typed 428 opens no dialog and sends nothing more", async () => {
-    // The 428's body is handed over only when the test says so, after a newer run of the tab aborted this one.
+  test("a run aborted while it read the typed ask opens no dialog and sends nothing more", async () => {
+    // The ask's body is handed over only when the test says so, after a newer run of the tab aborted this one.
     let answer: (body: unknown) => void = () => {};
     const body = new Promise<unknown>((resolve) => {
       answer = resolve;
@@ -6782,7 +6722,7 @@ describe("the server's typed confirmation", () => {
       const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
       sent.push(request);
       if (String(request.sql).startsWith("SELECT")) return new Response(JSON.stringify(mockQueryResult));
-      return { status: 428, ok: false, clone: () => ({ json: () => body }) } as unknown as Response;
+      return { status: 200, ok: true, json: () => body } as unknown as Response;
     }) as unknown as typeof fetch;
     const { result } = renderHook(() => useQueryExecution(createDefaultParams({ activeConnection: production })));
     let pending: Promise<boolean> = Promise.resolve(true);
@@ -6794,7 +6734,7 @@ describe("the server's typed confirmation", () => {
       await result.current.executeQuery("SELECT 1");
     });
     answer({
-      code: "CONFIRMATION_REQUIRED",
+      outcome: "confirmation-required",
       confirmation: { token: crypto.randomUUID(), typedConfirmation: nameAsk() },
     });
     let ran = true;
@@ -6856,9 +6796,9 @@ describe("the server's typed confirmation", () => {
     });
     expect(outcomes).toEqual([true, true]);
     expect(runsTo(fetchMock, "/api/db/query").map((body) => [body.params, body.confirmation])).toEqual([
-      [["Ada", 1], "ask"],
+      [["Ada", 1], "ask-as-result"],
       [["Ada", 1], { token: tokens[0], typed: name }],
-      [["Ada", 2], "ask"],
+      [["Ada", 2], "ask-as-result"],
       [["Ada", 2], { token: tokens[1], typed: name }],
     ]);
   });
@@ -6885,7 +6825,7 @@ describe("the server's typed confirmation", () => {
       result.current.forceExecuteQuery("DELETE FROM users");
     });
     await waitFor(() => expect(runsTo(fetchMock, "/api/db/query")).toHaveLength(3));
-    expect(runsTo(fetchMock, "/api/db/query")[2].confirmation).toBe("ask");
+    expect(runsTo(fetchMock, "/api/db/query")[2].confirmation).toBe("ask-as-result");
     await waitFor(() => expect(result.current.safetyCheckTypedConfirmation).toEqual(nameAsk()));
     act(() => result.current.setSafetyCheckQuery(null));
   });
@@ -6905,7 +6845,7 @@ describe("the server's typed confirmation", () => {
     });
     expect(ran).toBe(false);
     expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual([
-      "ask",
+      "ask-as-result",
       { token: tokens[0], typed: wrong },
     ]);
     expect(onFailure).toHaveBeenCalledWith(MISMATCH);
@@ -7239,11 +7179,11 @@ describe("a planted package engine's connection", () => {
 // =============================================================================
 //
 // Such a reader runs on the server only, so this editor's own gate cannot tell what a statement of the engine runs: the
-// hook skips it and takes the verdict from the run's own answer, a 428 that asks (with a typed ask or without) or a 400
+// hook skips it and takes the verdict from the run's own answer, a confirmation result that asks (with a typed ask or without) or a 400
 // `STATEMENT_REFUSED` with the reader's sentence. The server here is a fetch mock that answers as the server's run gate
 // answers each reading of the planted reader (tests/unit/lib/api/run-confirmation-package-reader.test.ts holds the
 // gate).
-describe("an engine whose confirmation reader is its package's", () => {
+describe("control 3.47: an engine whose confirmation reader is its package's", () => {
   let key: string;
   let sentence: string;
   let tokens: string[];
@@ -7262,15 +7202,15 @@ describe("an engine whose confirmation reader is its package's", () => {
       .map((call) => JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>);
   }
 
-  /** A 428 for `typedConfirmation`, with a fresh token that `tokens` lists. */
+  /** The confirmation result for `typedConfirmation`, with a fresh token that `tokens` lists. */
   function asked(typedConfirmation: TypedConfirmation | null): MockFetchResponse {
     const token = crypto.randomUUID();
     tokens.push(token);
     return {
-      status: 428,
+      ok: true,
       json: {
-        error: "This statement needs a confirmation before it runs.",
-        code: "CONFIRMATION_REQUIRED",
+        outcome: "confirmation-required",
+        message: "This statement needs a confirmation before it runs.",
         confirmation: { token, expiresAt: "2026-12-03T12:05:00.000Z", unreadable: false, typedConfirmation },
       },
     };
@@ -7288,7 +7228,7 @@ describe("an engine whose confirmation reader is its package's", () => {
         const sql = String(body.sql);
         if (sql.startsWith("refuse")) return { status: 400, json: { error: sentence, code: "STATEMENT_REFUSED" } };
         const confirmation = body.confirmation as { token?: string; typed?: string } | string | undefined;
-        if (body.explain === undefined && confirmation === "ask") {
+        if (body.explain === undefined && confirmation === "ask-as-result") {
           if (sql.startsWith("drop all")) return asked({ type: "text", expected: key });
           if (sql.startsWith("drop")) return asked(null);
         }
@@ -7337,12 +7277,12 @@ describe("an engine whose confirmation reader is its package's", () => {
     expect(isDangerousQueryMock).not.toHaveBeenCalled();
     expect(result.current.safetyCheckQuery).toBeNull();
     expect(runsTo(fetchMock, "/api/db/query").map((body) => [body.sql, body.confirmation])).toEqual([
-      ["DROP TABLE kept", "ask"],
+      ["DROP TABLE kept", "ask-as-result"],
     ]);
     expect(addToHistorySpy).toHaveBeenCalledTimes(1);
   });
 
-  test("its 428 opens the dialog and Proceed sends the token", async () => {
+  test("its ask opens the dialog and Proceed sends the token", async () => {
     const fetchMock = readerServer();
     const { catalog, connection } = plantedReaderEngine();
     const onFailure = mock((_message: string) => {});
@@ -7352,8 +7292,8 @@ describe("an engine whose confirmation reader is its package's", () => {
     await act(async () => {
       expect(await result.current.executeQuery("drop x", undefined, false, { onFailure })).toBe(false);
     });
-    // The server's 428 opened the dialog, not this editor's gate.
-    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask"]);
+    // The server's ask opened the dialog, not this editor's gate.
+    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask-as-result"]);
     expect(result.current.safetyCheckQuery).toBe("drop x");
     expect(result.current.safetyCheckTypedConfirmation).toBeNull();
     expect(onFailure).not.toHaveBeenCalled();
@@ -7361,12 +7301,15 @@ describe("an engine whose confirmation reader is its package's", () => {
       result.current.forceExecuteQuery("drop x");
     });
     await waitFor(() => expect(runsTo(fetchMock, "/api/db/query")).toHaveLength(2));
-    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask", { token: tokens[0] }]);
+    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual([
+      "ask-as-result",
+      { token: tokens[0] },
+    ]);
     expect(result.current.safetyCheckQuery).toBeNull();
     expect(mockToastError).not.toHaveBeenCalled();
   });
 
-  test("its typed 428 waits for the typed value", async () => {
+  test("its typed ask waits for the typed value", async () => {
     const fetchMock = readerServer();
     const { catalog, connection } = plantedReaderEngine();
     const { result } = renderHook(() => useQueryExecution(createDefaultParams({ activeConnection: connection })), {
@@ -7378,13 +7321,13 @@ describe("an engine whose confirmation reader is its package's", () => {
     });
     await waitFor(() => expect(result.current.safetyCheckQuery).toBe("drop all"));
     expect(result.current.safetyCheckTypedConfirmation).toEqual({ type: "text", expected: key });
-    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask"]);
+    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask-as-result"]);
     await act(async () => {
       result.current.forceExecuteQuery("drop all", key);
     });
     expect(await pending).toBe(true);
     expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual([
-      "ask",
+      "ask-as-result",
       { token: tokens[0], typed: key },
     ]);
     expect(mockToastError).not.toHaveBeenCalled();
@@ -7406,7 +7349,7 @@ describe("an engine whose confirmation reader is its package's", () => {
     await act(async () => {
       expect(await result.current.executeQuery("refuse x", undefined, false, { onFailure })).toBe(false);
     });
-    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask"]);
+    expect(runsTo(fetchMock, "/api/db/query").map((body) => body.confirmation)).toEqual(["ask-as-result"]);
     expect([tabs[0].runError, tabs[0].result, tabs[0].isExecuting]).toEqual([sentence, null, false]);
     expect(mockToastError).toHaveBeenCalledWith("Statement Refused", { description: sentence });
     expect(onFailure).toHaveBeenCalledWith(sentence);
@@ -7443,7 +7386,7 @@ describe("an engine whose confirmation reader is its package's", () => {
       expect(await result.current.executeQuery()).toBe(false);
     });
     expect(runsTo(fetchMock, "/api/db/query").map((body) => [body.sql, body.confirmation])).toEqual([
-      ["drop x", "ask"],
+      ["drop x", "ask-as-result"],
     ]);
   });
 });
@@ -7453,7 +7396,7 @@ describe("an engine whose confirmation reader is its package's", () => {
  * connection, or a storage sync drops it), so Proceed (`proceedSafetyCheck`) runs the statement only on the connection
  * it was raised on, and otherwise sends nothing, closes the dialog and says why (#2362, U211).
  */
-describe("the safety confirmation and the connection it was raised on", () => {
+describe("control 3.47: the safety confirmation and the connection it was raised on", () => {
   const elsewhere: DatabaseConnection = { ...mockConnection, id: "qe-pg-2", name: "Reporting" };
 
   /** Every run request body sent to `/api/db/query`, in order: no explain. */
@@ -7491,12 +7434,13 @@ describe("the safety confirmation and the connection it was raised on", () => {
     const fetchMock = mockGlobalFetch({
       "/api/db/query": async (req) => {
         const body = (await req.json()) as Record<string, unknown>;
-        if (body.confirmation !== "ask" || body.explain !== undefined) return { ok: true, json: mockQueryResult };
+        if (body.confirmation !== "ask-as-result" || body.explain !== undefined)
+          return { ok: true, json: mockQueryResult };
         return {
-          status: 428,
+          ok: true,
           json: {
-            error: "This statement needs a typed confirmation before it runs.",
-            code: "CONFIRMATION_REQUIRED",
+            outcome: "confirmation-required",
+            message: "This statement needs a typed confirmation before it runs.",
             confirmation: {
               token,
               expiresAt: "2026-12-08T12:05:00.000Z",
@@ -7524,7 +7468,7 @@ describe("the safety confirmation and the connection it was raised on", () => {
       mockConnection.id,
     ]);
     expect(sent.map((body) => body.sql)).toEqual(["DROP TABLE users", "DROP TABLE users"]);
-    expect(sent.map((body) => body.confirmation)).toEqual(["ask", { token, typed }]);
+    expect(sent.map((body) => body.confirmation)).toEqual(["ask-as-result", { token, typed }]);
     expect(result.current.safetyCheckQuery).toBeNull();
     expect(mockToastError).not.toHaveBeenCalled();
   });
@@ -7593,14 +7537,50 @@ describe("the safety confirmation and the connection it was raised on", () => {
     });
   });
 
+  /**
+   * Another tab can come to the front while the dialog is open (#3881). The statement was raised in the first one, and
+   * Proceed is an answer about that one.
+   */
+  test("Proceed runs the statement in the tab it was raised in, though another one is in front", async () => {
+    const [raisedIn, inFrontNow] = [createTab(), createTab({ id: "tab-2", name: "Query 2" })];
+    let tabs = [raisedIn, inFrontNow];
+    const setTabs = (update: SetStateAction<QueryTab[]>) => {
+      tabs = typeof update === "function" ? update(tabs) : update;
+    };
+    mockGlobalFetch({ "/api/db/query": { ok: true, json: mockQueryResult } });
+    const inFront = (tab: QueryTab) =>
+      createDefaultParams({ tabs, setTabs, activeTabId: tab.id, currentTab: tab }) as Parameters<
+        typeof useQueryExecution
+      >[0];
+    const { result, rerender } = renderHook((props) => useQueryExecution(props), { initialProps: inFront(raisedIn) });
+    await act(async () => {
+      await result.current.executeQuery("DROP TABLE users");
+    });
+    expect(result.current.safetyCheckQuery).toBe("DROP TABLE users");
+
+    rerender(inFront(inFrontNow));
+    await act(async () => {
+      result.current.proceedSafetyCheck();
+    });
+
+    await waitFor(() => expect(addToHistorySpy).toHaveBeenCalledTimes(1));
+    const entries = (addToHistorySpy.mock.calls as [{ tabName: string; query: string }][]).map(([entry]) => [
+      entry.tabName,
+      entry.query,
+    ]);
+    expect(entries).toEqual([["Query 1", "DROP TABLE users"]]);
+    await waitFor(() => expect(tabs[0].resultQuery).toBe("DROP TABLE users"));
+    expect(tabs[1].result).toBeNull();
+  });
+
   test("a run waiting on the server's typed ask is ended, not sent, when Proceed comes after the move", async () => {
     const production: DatabaseConnection = { ...mockConnection, name: randomUUID(), environment: "production" };
     const fetchMock = mockGlobalFetch({
       "/api/db/query": {
-        status: 428,
+        ok: true,
         json: {
-          error: "This statement needs a typed confirmation before it runs.",
-          code: "CONFIRMATION_REQUIRED",
+          outcome: "confirmation-required",
+          message: "This statement needs a typed confirmation before it runs.",
           confirmation: {
             token: randomUUID(),
             expiresAt: "2026-12-08T12:05:00.000Z",
@@ -7631,7 +7611,7 @@ describe("the safety confirmation and the connection it was raised on", () => {
     });
 
     expect(ran).toBe(false);
-    expect(runsSent(fetchMock).map((body) => body.confirmation)).toEqual(["ask"]);
+    expect(runsSent(fetchMock).map((body) => body.confirmation)).toEqual(["ask-as-result"]);
     expect(result.current.safetyCheckQuery).toBeNull();
     expect(onFailure).not.toHaveBeenCalled();
     expect(mockToastError).toHaveBeenCalledWith(CONFIRMATION_REFUSED_TITLE, {
@@ -7645,14 +7625,14 @@ describe("the safety confirmation and the connection it was raised on", () => {
     const fetchMock = mockGlobalFetch({
       "/api/db/query": async (req) => {
         const body = (await req.json()) as Record<string, unknown>;
-        if (body.confirmation === "ask" && body.explain === undefined) {
+        if (body.confirmation === "ask-as-result" && body.explain === undefined) {
           const token = randomUUID();
           tokens.push(token);
           return {
-            status: 428,
+            ok: true,
             json: {
-              error: "This statement needs a confirmation before it runs.",
-              code: "CONFIRMATION_REQUIRED",
+              outcome: "confirmation-required",
+              message: "This statement needs a confirmation before it runs.",
               confirmation: {
                 token,
                 expiresAt: "2026-12-08T12:05:00.000Z",
@@ -7669,7 +7649,7 @@ describe("the safety confirmation and the connection it was raised on", () => {
     await act(async () => {
       await result.current.executeQuery(statement);
     });
-    // The server's 428 opened the dialog, not this editor's gate.
+    // The server's ask opened the dialog, not this editor's gate.
     expect(result.current.safetyCheckQuery).toBe(statement);
     openNow(elsewhere);
 
@@ -7677,7 +7657,7 @@ describe("the safety confirmation and the connection it was raised on", () => {
       result.current.proceedSafetyCheck();
     });
 
-    expect(runsSent(fetchMock).map((body) => body.confirmation)).toEqual(["ask"]);
+    expect(runsSent(fetchMock).map((body) => body.confirmation)).toEqual(["ask-as-result"]);
     expect(result.current.safetyCheckQuery).toBeNull();
     expect(mockToastError).toHaveBeenCalledWith(CONFIRMATION_REFUSED_TITLE, {
       description: confirmationRefusal(raisedOn(mockConnection), elsewhere),
@@ -7689,6 +7669,10 @@ describe("the safety confirmation and the connection it was raised on", () => {
       result.current.forceExecuteQuery(statement);
     });
     await waitFor(() => expect(runsSent(fetchMock)).toHaveLength(3));
-    expect(runsSent(fetchMock).map((body) => body.confirmation)).toEqual(["ask", "ask", { token: tokens[1] }]);
+    expect(runsSent(fetchMock).map((body) => body.confirmation)).toEqual([
+      "ask-as-result",
+      "ask-as-result",
+      { token: tokens[1] },
+    ]);
   });
 });

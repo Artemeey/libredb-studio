@@ -17,10 +17,14 @@ import {
   Lock,
   WrapText,
 } from "lucide-react";
+import { AskAgentButton } from "@/components/ask-agent-button";
 import { Button } from "@/components/ui/button";
 import type { CellChange } from "@/components/results-grid/ResultsGridView";
 import { describeWarning } from "@/components/results-grid/utils";
 import { queryStatsDetail, queryStatsParts } from "@/lib/results/query-stats";
+
+/** The entry to the agent, drawn here and where a result has no rows and so no strip. */
+export const ASK_ABOUT_RESULT = "Ask about this result";
 
 const MASKED_LABEL = "masked";
 const LOADING_LABEL = "Loading...";
@@ -77,7 +81,7 @@ const ORDER_NOTICE = "Without an ORDER BY the engine may return rows that repeat
  * depending on a tooltip.
  *
  * "10 of 50" and not "10 of 50 loaded", MEASURED in the running app rather than chosen:
- * with the agent rail open, the longer wording wrapped this strip from 55px to 71px while
+ * with the agent panel open, the longer wording wrapped this strip from 55px to 71px while
  * every shorter candidate held 55px, and a strip whose height changes with the query is
  * what the footer was deleted to stop. The count it is "of" is the loaded row count, which
  * the strip already names as "50 rows" at its left edge, and the sentence below says which
@@ -106,11 +110,7 @@ const AUTO_LIMIT_NOTICE = "Studio bounded this result. Anything beyond the bound
 /** What the duration beside it is, for anyone who hovers or listens. */
 const EXEC_TIME_NOTICE = "Execution time";
 
-/**
- * How many of the inline figures share the first block of the strip: the rows and the bytes the statement
- * read, the two Tabix's footer carries. Every further inline figure (ClickHouse's memory usage) joins the
- * duration in the second block, and all figures the provider described are named in both blocks' titles.
- */
+/** How many inline figures make the first block: the rows and the bytes the statement read. The rest join the duration. */
 const READ_STATS = 2;
 
 const FILTER_SCOPE_NOTICE = "Filtering runs over the rows loaded so far. Rows not yet loaded are not searched.";
@@ -177,6 +177,8 @@ export interface StatsBarProps {
    */
   hiddenColumns?: ReadonlySet<string>;
   onToggleColumn?: (field: string) => void;
+  /** Asks the agent about this result (#3892). Absent, nothing is drawn. */
+  onAskAgent?: () => void;
 }
 
 export function StatsBar({
@@ -201,6 +203,7 @@ export function StatsBar({
   isLoadingMore,
   hiddenColumns,
   onToggleColumn,
+  onAskAgent,
 }: StatsBarProps) {
   const [columnMenuOpen, setColumnMenuOpen] = useState(false);
   /*
@@ -209,11 +212,7 @@ export function StatsBar({
   */
   const columnMenuRef = useDismissOnOutsideClick<HTMLSpanElement>(columnMenuOpen, () => setColumnMenuOpen(false));
   const warnings = result.warnings ?? [];
-  /*
-   * The provider's figures for the statement: the rows and bytes the statement read make the first
-   * block, the rest of the inline figures (memory usage) join the duration in the second. Apart from
-   * the duration's block, nothing is drawn for an engine whose provider reported no figure.
-   */
+  /* The provider's figures: the read pair in one block, the rest with the duration. None drawn when the provider reported none. */
   const statsParts = queryStatsParts(result.stats);
   const statsDetail = queryStatsDetail(result.stats);
   const readParts = statsParts.slice(0, READ_STATS);
@@ -243,8 +242,8 @@ export function StatsBar({
 
   return (
     <div className="border-b border-hairline bg-surface text-xs text-fg-muted font-mono">
-      <div className="flex items-center justify-between px-4 py-2">
-        <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-success-tint/50" />
             {result.rows.length} rows
@@ -412,7 +411,8 @@ export function StatsBar({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          {onAskAgent && <AskAgentButton label={ASK_ABOUT_RESULT} onPress={onAskAgent} className="h-6 px-2 gap-1" />}
           {hasSensitive &&
             (userCanToggle && onToggleMasking ? (
               <Button
@@ -467,7 +467,7 @@ export function StatsBar({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-6 px-1.5 text-xs text-success hover:bg-success-tint/10"
+                className="h-6 px-1.5 text-xs text-success hover:bg-success-tint/10 dark:hover:bg-success-tint/10"
                 aria-label="Apply changes"
                 onClick={onApplyChanges}
               >
@@ -476,7 +476,7 @@ export function StatsBar({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-6 px-1.5 text-xs text-danger hover:bg-danger-tint/10"
+                className="h-6 px-1.5 text-xs text-danger hover:bg-danger-tint/10 dark:hover:bg-danger-tint/10"
                 aria-label="Discard changes"
                 onClick={onDiscardChanges}
               >

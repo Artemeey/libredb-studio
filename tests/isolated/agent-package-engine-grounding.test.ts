@@ -22,12 +22,8 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import type { OpenContext, TreeRequest } from "@libredb/provider-sdk/calls";
 import type { ObjectModel } from "@libredb/provider-sdk/manifest";
-import { createLocalWorld } from "@workflow/world-local";
 import { persistedRunFacts } from "@/lib/agent/agent-manifest";
 import { forgetHeldSnapshots } from "@/lib/agent/context-snapshot";
 import { AgentRunDeadline } from "@/lib/agent/deadline";
@@ -51,6 +47,7 @@ import { logger } from "@/lib/logger";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
 import type { QueryResult } from "@/lib/types";
+import { listedCapture } from "../helpers/captured-inventory";
 import { type EditableEngine, plantedAgentCredential } from "../helpers/package-catalog";
 import { CONSOLE_ROUTE_DATA, CONSOLE_ROUTE_MONACO_ID } from "../helpers/console-route-engine";
 import { admitSessionPackages, setHooks } from "../helpers/package-session-fixture";
@@ -58,6 +55,7 @@ import { statementCompletion, statementTokenizer } from "../helpers/planted-comp
 import { removeScratch, scratchDirectory } from "../helpers/provider-artifacts";
 import { answersProse, modelOver, promptText, scriptedModel } from "./fixtures/agent-scripted-model";
 import { workflowAvailability } from "../helpers/bundled-agent-registry";
+import { ledgerFolder, localWorldAt, releaseLedgerFolders } from "../helpers/local-world";
 
 /** One container level and one relation kind, in words no engine of Studio's uses. */
 const TREE_MODEL: ObjectModel = {
@@ -155,7 +153,6 @@ const withSpelling = (engine: EditableEngine) => {
 /** A row that opens the engine for a caller whose file access is denied, the run's actor being no administrator. */
 const ROW = { deniedFileAccessRefusal: null } as const;
 const providers = scratchDirectory("studio-agent-package-grounding-");
-const dataDirs: string[] = [];
 
 beforeAll(async () => {
   installHostCore(createHostCore(), "test");
@@ -201,7 +198,7 @@ afterAll(async () => {
   forgetServerCatalog();
   forgetHostCore();
   removeScratch(providers);
-  for (const dir of dataDirs) fs.rmSync(dir, { recursive: true, force: true });
+  expect(await releaseLedgerFolders()).toEqual([]);
 });
 
 /** The answer a tree hook gives each action unless a case gives its own: two collections in one folder. */
@@ -279,9 +276,8 @@ async function openRun(
   workflowType: AgentRunWorkflowType,
   facts: { readonly statementLanguage?: "sql" } = {},
 ) {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-package-grounding-"));
-  dataDirs.push(dataDir);
-  const store = new AgentRunStore({ world: createLocalWorld({ dataDir, recoverActiveRuns: false }) });
+  const dataDir = ledgerFolder("agent-package-grounding-");
+  const store = new AgentRunStore({ world: localWorldAt(dataDir) });
   const tracker = new ExecutionBudgetTracker();
   const artifacts = new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 16 });
   const service = new AgentRunService({ store, resources: { tracker, artifacts } });
@@ -298,7 +294,7 @@ async function openRun(
     if (!availability.open) throw new Error(`a ${mode} ${workflowType} run does not open on ${connection.type}`);
     started = await service.start({
       ...base,
-      ...persistedRunFacts(mode, workflowType, connection.type, availability),
+      ...persistedRunFacts(mode, connection.type, availability),
       objective: "Which collections hold the orders?",
     });
   } else {
@@ -361,7 +357,7 @@ describe("an agent run's grounding on a provider package's engine", () => {
     const closing = "Read the orders collection.\n\n```sql\nSELECT * FROM main.orders\n```";
     const run = await planRun(connectionOf(TREE), closing);
 
-    const captured = run.events.find((event) => event.kind === "context-captured");
+    const captured = await listedCapture(run.events);
     expect(captured).toMatchObject({
       kind: "context-captured",
       tableCount: 2,
@@ -378,7 +374,7 @@ describe("an agent run's grounding on a provider package's engine", () => {
     expect(seen.filter((call) => call === "open")).toEqual(["open"]);
     expect(policies).toEqual([expect.objectContaining({ readOnly: true, sendsStatements: false })]);
     // The run's prose names the rows by the package's own noun.
-    expect(promptText(run.turns[0] as never)).toContain("2 collection(s)");
+    expect(promptText(run.turns[0] as never)).toContain("2 collections. All of them are described above.");
     // The closing statement is drafted for the engine by its id.
     expect(run.events.find((event) => event.kind === "plan-statement-drafted")).toMatchObject({
       sql: "SELECT * FROM main.orders",
@@ -391,7 +387,7 @@ describe("an agent run's grounding on a provider package's engine", () => {
     hooksFor(SPELLED);
     const run = await planRun(connectionOf(SPELLED));
 
-    expect(run.events.find((event) => event.kind === "context-captured")).toMatchObject({
+    expect(await listedCapture(run.events)).toMatchObject({
       kind: "context-captured",
       tableCount: 2,
       snapshot: {
@@ -458,7 +454,7 @@ describe("an agent run's grounding on a provider package's engine", () => {
         // oxlint-disable-next-line no-await-in-loop -- one engine at a time, so each case's log spy reads only its run.
         const run = await planRun(connectionOf(engine));
         const granted = engine === WORDS;
-        const captured = run.events.find((event) => event.kind === "context-captured");
+        const captured = await listedCapture(run.events);
         expect(captured).toMatchObject({
           snapshot: { kinds: [{ id: "collection", sampledFrom: granted ? own : PACKAGE_SENTENCE_WITHHELD }] },
         });
@@ -488,7 +484,7 @@ describe("an agent run's grounding on a provider package's engine", () => {
     const run = await planRun(connectionOf(WORDS));
 
     expect(asked).toEqual(["containers"]);
-    expect(run.events.find((event) => event.kind === "context-captured")).toMatchObject({
+    expect(await listedCapture(run.events)).toMatchObject({
       tableCount: 0,
       snapshot: { objects: [], kinds: [{ id: "collection", unavailable: why }] },
     });

@@ -2,14 +2,15 @@
  * No package code runs in the browser: the modules that write a tree click's and Generate Query's request in the
  * browser (the tab manager, the dispatcher and the query generators' registry) reach, through their VALUE imports (a
  * type-only import is erased), no module of Studio's provider host, which calls a package's functions on the server
- * (src/lib/provider-host/dialect-requests.ts), and no provider package's code: of the workspace packages, only the SDK.
+ * (src/lib/provider-host/dialect-requests.ts), and no provider package's code: of the `@libredb` packages, only the SDK.
  *
  * The published library's browser entries (its workspace and components entries) hold the same line for the request
  * writer of the library's server: the embedded workspace asks its host, so neither entry reaches the module that calls a
  * package's request function, the module that calls any package function, or the library's server admission.
  *
  * The scanner is the one tests/unit/lib/agent/client-import-boundary.test.ts walks with: double-quoted specifiers only
- * (`biome.json` sets `quoteStyle: "double"`), comments stripped first, and an import whose every name is a type erased.
+ * (the formatter writes double quotes, bun fmt's default, held by `bun run format`), comments stripped first, and an
+ * import whose every name is a type erased.
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";

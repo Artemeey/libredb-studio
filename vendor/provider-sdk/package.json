@@ -1,0 +1,121 @@
+{
+  "name": "@libredb/provider-sdk",
+  "version": "0.21.0",
+  "description": "The provider contract of LibreDB Studio: the provider manifest schema, its generated types and its validator, the smallest valid manifest a provider starts from, the value each optional manifest member's absence reads as, an engine's object model and maintenance composed at those readings, the digests a grant register row keys an engine's SQL grammar and statement language data by, the value codec, the error record's contract, the calls the host makes into a provider package, the SQL grammar facts, Studio's shared SQL writing functions, the declared column types collector, Studio's SQL span and word readers and the grammar compiler, Studio's statement splitter and its leading and operative keyword readers, the confirmation forms reader Studio's confirmation gate and a package's plan statement function share, the agent's composed statement building blocks, catalog cell readers and catalog capture helpers, the row helpers, the JSON values a console body is read into, the console grammar and the shell word reader, the vector family's pure layer, the order of object paths, the HTTP request a provider dials with, the gRPC channel a provider dials with, its credentials and its TLS reader, the bounded XML reader a provider reads a service's XML answers with, the tokenizer an engine states as data for its editor language and its interpreter, the completions an engine states as data for its editor language and their interpreter, the plan tree a plan reader answers with the text plan reader's pieces and the formatters of a plan's amounts, and the memory test transport its tests and the kit call a provider through.",
+  "license": "MIT",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./manifest": {
+      "types": "./dist/manifest/index.d.ts",
+      "default": "./dist/manifest/index.js"
+    },
+    "./manifest.schema.json": "./dist/manifest/manifest.schema.json",
+    "./smallest-manifest.json": "./dist/manifest/smallest-manifest.json",
+    "./absent-readings": {
+      "types": "./dist/manifest/absent-readings.d.ts",
+      "default": "./dist/manifest/absent-readings.js"
+    },
+    "./compose": {
+      "types": "./dist/manifest/compose.d.ts",
+      "default": "./dist/manifest/compose.js"
+    },
+    "./digests": {
+      "types": "./dist/manifest/digests.d.ts",
+      "default": "./dist/manifest/digests.js"
+    },
+    "./manifest-schema": {
+      "types": "./dist/manifest/manifest-schema.generated.d.ts",
+      "default": "./dist/manifest/manifest-schema.generated.js"
+    },
+    "./values": {
+      "types": "./dist/values/index.d.ts",
+      "default": "./dist/values/index.js"
+    },
+    "./errors": {
+      "types": "./dist/errors/index.d.ts",
+      "default": "./dist/errors/index.js"
+    },
+    "./calls": {
+      "types": "./dist/calls/index.d.ts",
+      "default": "./dist/calls/index.js"
+    },
+    "./sql": {
+      "types": "./dist/sql/index.d.ts",
+      "default": "./dist/sql/index.js"
+    },
+    "./agent": {
+      "types": "./dist/agent/index.d.ts",
+      "default": "./dist/agent/index.js"
+    },
+    "./rows": {
+      "types": "./dist/rows/index.d.ts",
+      "default": "./dist/rows/index.js"
+    },
+    "./console": {
+      "types": "./dist/console/index.d.ts",
+      "default": "./dist/console/index.js"
+    },
+    "./vector": {
+      "types": "./dist/vector/index.d.ts",
+      "default": "./dist/vector/index.js"
+    },
+    "./objects": {
+      "types": "./dist/objects/index.d.ts",
+      "default": "./dist/objects/index.js"
+    },
+    "./net": {
+      "types": "./dist/net/index.d.ts",
+      "default": "./dist/net/index.js"
+    },
+    "./xml": {
+      "types": "./dist/xml/index.d.ts",
+      "default": "./dist/xml/index.js"
+    },
+    "./tokenizer": {
+      "types": "./dist/tokenizer/index.d.ts",
+      "default": "./dist/tokenizer/index.js"
+    },
+    "./completion": {
+      "types": "./dist/completion/index.d.ts",
+      "default": "./dist/completion/index.js"
+    },
+    "./plan": {
+      "types": "./dist/plan/index.d.ts",
+      "default": "./dist/plan/index.js"
+    },
+    "./grpc": {
+      "types": "./dist/grpc/index.d.ts",
+      "default": "./dist/grpc/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    },
+    "./fixtures/minimal-manifest.json": "./dist/fixtures/minimal-manifest.json",
+    "./fixtures/tokenizer/command-words.json": "./dist/fixtures/tokenizer/command-words.json",
+    "./fixtures/sql-writing-facts.json": "./dist/fixtures/sql-writing-facts.json"
+  },
+  "dependencies": {
+    "ajv": "^8.17.1"
+  },
+  "peerDependencies": {
+    "@grpc/grpc-js": "1.14.7"
+  },
+  "peerDependenciesMeta": {
+    "@grpc/grpc-js": {
+      "optional": true
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/libredb/libredb-studio-plugins.git",
+    "directory": "sdk"
+  },
+  "homepage": "https://github.com/libredb/libredb-studio-plugins/tree/main/sdk",
+  "bugs": "https://github.com/libredb/libredb-studio-plugins/issues"
+}

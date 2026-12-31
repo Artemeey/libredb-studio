@@ -11,7 +11,7 @@ import { openConnectionDialog } from "./helpers/connection-dialog";
  * second server (the chromium-snowflake project of playwright.config.ts): each test signs in and opens the dialog,
  * which spends the shared account's query budget. Snowflake is served from its provider package, which core imports
  * nothing of, so every label, placeholder and sentence it expects is written out as the package's manifest states it
- * (packages/provider-snowflake/libredb-provider.json).
+ * (libredb-studio-plugins/providers/snowflake/libredb-provider.json).
  */
 const ENGINE_LABEL = "Snowflake";
 const ACCOUNT_EMPTY = "Enter Account: an account identifier such as myorg-myaccount, or its URL. Nothing was sent.";
@@ -145,6 +145,8 @@ test.describe("Snowflake in the connection dialog", () => {
     );
     const dialog = await chooseSnowflake(page);
     await page.setViewportSize({ width: 390, height: 844 });
+    // The dialog becomes a drawer. A field filled before that is the closing dialog's, and the drawer opens without it.
+    await expect(page.locator('[data-slot="drawer-content"]')).toBeVisible();
     await dialog.locator("#host").fill("myorg-myacct");
     await dialog.locator("#user").fill("studio_svc");
     await dialog.locator("#role").fill("STUDIO_RO");

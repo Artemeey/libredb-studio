@@ -11,11 +11,12 @@
  * replaced by counters here, because its beats would share the pool whose connections these cases count;
  * tests/unit/lib/governance/heartbeat.test.ts drives the heartbeat itself.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { keyringFileOf, removeKeyringFiles, testKey } from "../../../helpers/governance/keyring-file";
 import { removeScratch, scratchDirectory, writeLock } from "../../../helpers/provider-artifacts";
 import { shutdownStandIn } from "../../../helpers/shutdown-stand-in";
 import { standInProcess } from "../../../helpers/uncaught-exception-stand-in";
+import { GOVERNED_ENGINE, governedCatalog } from "../../../helpers/governance/planted-engine";
 import {
   answerSnapshot,
   EMPTY_SOURCE,
@@ -40,20 +41,23 @@ mock.module("@/lib/governance/heartbeat", () => ({
   },
 }));
 
-const { requestFreshGovernanceLoad, requestGovernanceLoad, startGovernance, stopGovernance } = await import(
-  "@/lib/governance/start"
-);
+const { requestFreshGovernanceLoad, requestGovernanceLoad, startGovernance, stopGovernance } =
+  await import("@/lib/governance/start");
 const { governanceFreshness } = await import("@/lib/governance/freshness");
 const { governanceListenerStatus } = await import("@/lib/governance/listener");
 const { governanceState, resetGovernanceState } = await import("@/lib/governance/state");
 const { resetGovernanceKeyring } = await import("@/lib/governance/keyring");
 const { resetShutdownHooks, runShutdownHooks } = await import("@/lib/shutdown");
 const { register } = await import("@/instrumentation");
+const { forgetServerCatalog, installServerCatalog } = await import("@/lib/db/server-catalog");
 const { logger } = await import("@/lib/logger");
 const { installUncaughtExceptionExit, resetUncaughtExceptionExit } = await import("@/lib/uncaught-exception");
 const { installShutdownHandler, resetShutdownHandler } = await import("@/lib/shutdown-handler");
 
 const KEYRING_FILE = keyringFileOf(testKey());
+
+// register() checks GOVERNANCE_ALLOWED_ENGINES against the installed catalog, so one that serves the engine it names.
+beforeAll(() => installServerCatalog(governedCatalog()));
 
 /** A governance install that passes the boot preflight, as docs/GOVERNANCE.md#studio-configuration describes it. */
 const GOVERNED: Readonly<Record<string, string | undefined>> = {
@@ -71,7 +75,7 @@ const GOVERNED: Readonly<Record<string, string | undefined>> = {
   GOVERNANCE_POSTGRES_SCHEMA: undefined,
   GOVERNANCE_REFRESH_MS: undefined,
   GOVERNANCE_MAX_STALENESS_MS: undefined,
-  GOVERNANCE_ALLOWED_ENGINES: undefined,
+  GOVERNANCE_ALLOWED_ENGINES: GOVERNED_ENGINE,
   NEXT_RUNTIME: undefined,
   AUTH_BOOTSTRAP: undefined,
   LIBREDB_NO_BANNER: undefined,
@@ -129,6 +133,7 @@ afterEach(async () => {
 });
 
 afterAll(() => {
+  forgetServerCatalog();
   removeKeyringFiles();
 });
 

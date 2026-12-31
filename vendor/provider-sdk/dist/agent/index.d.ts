@@ -1,0 +1,14 @@
+/**
+ * `@libredb/provider-sdk/agent`: what a provider package's SQL dialect composes agent statements with: the composed statement building blocks (the refusal a
+ * composer throws and its reason codes, the catalog selector and its validation, `equalsClause`, the catalog read and
+ * plan estimate shapes), the catalog rows module a capture builder reads a catalog read's rows back with (the cell
+ * readers, the table index and its helpers, the kind resolver and the capture's shape), the statistics and profile
+ * types, the plan reading the agent weighs (the summary of an estimating plan, the tally of its steps' access and the
+ * reader of a reported number), and the signature of each function a package exports for a dialect slot Studio calls.
+ * Studio's own engine overlays use the same functions, so a provider package and Studio compose one statement for one
+ * selector. Each is pure and names no engine, and the entry imports no value from outside its own directory, so it
+ * loads in a browser as on a server. The package root re-exports it, as it does every entry but the testing one.
+ */
+import { AGENT_COMPOSED_SQL_DENY_CODES, AgentCaptureBuilder, AgentCatalogCapture, AgentCatalogComposer, AgentCatalogKind, AgentCatalogRead, AgentCatalogRows, AgentCatalogSelector, AgentColumnEstimate, AgentColumnValues, AgentColumnValuesBuilder, AgentColumnValuesComposer, AgentComposedSqlDenyCode, AgentComposedSqlError, AgentDeclaredSchemaFold, AgentDigitRunShapeTest, AgentEmailShapeTest, AgentPlanAccess, AgentPlanEstimate, AgentPlanSummary, AgentProfileComposition, AgentStatisticsBuilder, AgentStatisticsReading, AgentTableEstimate, CapturedTable, CatalogRows, ComposedKindResolver, MAX_CATALOG_SELECTOR_LENGTH, MutableTable, PlanAccessTally, TableIndex, assertSelector, attach, emptyTable, equalsClause, markPrimary, planAccessOf, reportedPlanNumber } from "../functions-f802fd36.js";
+import { numeric, qualified, text, truthy } from "../index-d23af351.js";
+export { AGENT_COMPOSED_SQL_DENY_CODES, type AgentCaptureBuilder, type AgentCatalogCapture, type AgentCatalogComposer, type AgentCatalogKind, type AgentCatalogRead, type AgentCatalogRows, type AgentCatalogSelector, type AgentColumnEstimate, type AgentColumnValues, type AgentColumnValuesBuilder, type AgentColumnValuesComposer, type AgentComposedSqlDenyCode, AgentComposedSqlError, type AgentDeclaredSchemaFold, type AgentDigitRunShapeTest, type AgentEmailShapeTest, type AgentPlanAccess, type AgentPlanEstimate, type AgentPlanSummary, type AgentProfileComposition, type AgentStatisticsBuilder, type AgentStatisticsReading, type AgentTableEstimate, type CapturedTable, type CatalogRows, type ComposedKindResolver, MAX_CATALOG_SELECTOR_LENGTH, type MutableTable, type PlanAccessTally, type TableIndex, assertSelector, attach, emptyTable, equalsClause, markPrimary, numeric, planAccessOf, qualified, reportedPlanNumber, text, truthy };

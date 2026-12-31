@@ -41,7 +41,7 @@ interface RenderedManifest {
   spec?: { template: { spec: { containers: Array<{ env?: EnvVar[] }> } } };
 }
 
-function template(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function template(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const run = Bun.spawnSync(["helm", "template", RELEASE, CHART_DIR, ...args], { stdout: "pipe", stderr: "pipe" });
   return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
 }
@@ -124,5 +124,32 @@ describe("the admin-email key follows its siblings (#170)", () => {
     ]);
     expect(Buffer.from(secret?.data?.["admin-email"] ?? "", "base64").toString()).toBe("ops@example.com");
     expect(env(deployment, "ADMIN_EMAIL")?.valueFrom?.secretKeyRef?.key).toBe("admin-email");
+  });
+});
+
+describe("config.oidcPublicUrl writes OIDC_PUBLIC_URL under oidc only (#3233)", () => {
+  const PUBLIC_URL = ["--set", "config.oidcPublicUrl=https://studio.example.com"];
+
+  function configMapData(args: string[]): Record<string, string> {
+    const run = template(args);
+    if (run.exitCode !== 0) {
+      throw new Error(`helm template ${howItFailed(run)}: ${run.stderr}`);
+    }
+    const docs = parseAllDocuments(run.stdout).map((doc) => doc.toJSON() as RenderedManifest);
+    const configMap = docs.find((doc) => doc?.kind === "ConfigMap" && doc.metadata.name === `${SECRET_NAME}-config`);
+    if (!configMap?.data) throw new Error("no ConfigMap with data found in rendered chart output");
+    return configMap.data;
+  }
+
+  test("authProvider=oidc with the value set writes the key", () => {
+    expect(configMapData([...OIDC, ...PUBLIC_URL]).OIDC_PUBLIC_URL).toBe("https://studio.example.com");
+  });
+
+  test("authProvider=oidc without the value writes no key", () => {
+    expect(configMapData(OIDC)).not.toHaveProperty("OIDC_PUBLIC_URL");
+  });
+
+  test("authProvider=local with the value set writes no key", () => {
+    expect(configMapData(PUBLIC_URL)).not.toHaveProperty("OIDC_PUBLIC_URL");
   });
 });

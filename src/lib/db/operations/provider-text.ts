@@ -1,19 +1,18 @@
 /**
- * The one core scrub of a provider's text on the agent, hand-over and MCP paths, every database route that resolves the
+ * The one core scrub of a provider's text on the agent and MCP paths, every database route that resolves the
  * calling connection and reaches its provider, the object routes, the fleet health check, the query events those
  * routes record, the provider factory's log lines about a provider's or a tunnel's failure and the VS Code extension's
  * backend child.
  *
- * A provider scrubs the server's text at its own entry with `serverText` (src/lib/db/utils/server-text.ts); this is
- * the pass core runs after it, over every error, warning and notice text a provider hands core on those paths, and over
+ * This is the pass core runs over every error, warning and notice text a provider hands core on those paths, and over
  * the sentences an object read answers in a provider's words (`scrubKindCounts`, `scrubObjectDetail` and `scrubSourceDocument`, which read
- * them under the record's grant of a package's own words, `providerSentence`) and a success answer writes in them (`scrubMonitoringData`, `scrubMaintenanceResult`,
+ * them under the record's grant of a package's own words, `providerSentence`) and a success answer writes in them (`scrubOverview`, `scrubMonitoringData`, `scrubMaintenanceResult`,
  * `scrubMaintenancePreview`, `scrubKeyScanPage`, and a provider package's object edit `readObjectEditRefusal`,
  * `readObjectEditPlan` and `readObjectEditOutcome`), before any fence, prompt, ledger row, response or log line.
  * A code a record keeps goes through `recordedProviderCode`. It reads the secret-class values
  * of the calling connection that its providers receive (`ScrubbedProviders`) through the central walk
  * (`secretFieldValues`) and expands them with `secretForms`. A text holding any form is replaced whole by
- * `PROVIDER_TEXT_WITHHELD`, matched exactly as `serverText` matches (`holdsSecretForm`).
+ * `PROVIDER_TEXT_WITHHELD`, matched by `holdsSecretForm`.
  *
  * What it does not catch, stated in docs/AGENT_DATA_FLOW.md: a secret that is part of a field's value rather than
  * the whole of it, an echo in a different case, and database content, which is never scrubbed.
@@ -55,6 +54,7 @@ import { logger } from "@/lib/logger";
 import { storedFieldClasses } from "@/lib/db/stored-field-classes";
 import { type SecretFieldRecord, secretFieldValues } from "@/lib/storage/secret-fields";
 import type {
+  DatabaseOverview,
   KeyScanPage,
   KindCount,
   MaintenancePreview,
@@ -69,9 +69,21 @@ import type {
 } from "@/lib/db/types";
 import type { QueryResult, QueryWarning } from "@/lib/types";
 
-/** Replaces a provider's text whole when it holds a credential of the calling connection; it echoes none of it. */
-export const PROVIDER_TEXT_WITHHELD =
-  "(Studio withheld this text because it contained a credential of this connection)";
+/**
+ * The fixed hint each withheld sentence ends with. A credential that is also a word the text holds anyway, as a
+ * password equal to the user name, withholds the whole text like any other, never masked in place: masking a copy
+ * keeps the rest of the text, which shows the secret where it is a word the server writes anyway, and keeps beside
+ * the mark any copy no list finds. So the sentence tells the person what to change instead. It is kept short enough
+ * that `PROVIDER_TEXT_WITHHELD` fits the 200 code points an agent's reason is cut at, so the hint is never cut.
+ */
+const WITHHELD_HINT =
+  "A password that is also a word of the text, such as the user name, causes this too: choose one used nowhere else";
+
+/**
+ * Replaces a provider's text whole when it holds a credential of the calling connection; it echoes none of it and
+ * ends with `WITHHELD_HINT`.
+ */
+export const PROVIDER_TEXT_WITHHELD = `(Studio withheld this text because it contained a credential of this connection. ${WITHHELD_HINT})`;
 
 /**
  * The forms of one connection's secret-class values, computed once per call site, and the type the withheld error
@@ -85,8 +97,8 @@ export interface ProviderTextScrub {
 /**
  * Which providers of a connection a scrub covers, so it holds only the values those providers receive: a value a
  * provider never received is no credential of its own text, and is left out.
- * - `"profiled"`: a provider `acquireExecutionProfileProvider` builds, the statement paths' (the agent's tools, the
- *   hand-over, MCP). Where the connection configures an agent password the factory hands that provider the agent
+ * - `"profiled"`: a provider `acquireExecutionProfileProvider` builds, the statement paths' (the agent's tools and
+ *   MCP). Where the connection configures an agent password the factory hands that provider the agent
  *   password in place of the connection's own (`resolveAgentCredential`), so the connection's own is left out.
  * - `"any"`: every provider core builds for the connection, the editor's handle and a capability read included, so
  *   the connection's own password is kept beside the agent's.
@@ -128,9 +140,39 @@ export function connectionTextScrub(
   return { type, forms: secretForms(values) };
 }
 
+/** The scrub of secrets that belong to no connection, such as the key of the model's server. */
+export function secretsTextScrub(secrets: readonly string[]): ProviderTextScrub {
+  return { type: undefined, forms: secretForms(secrets) };
+}
+
 /** The text itself, or `PROVIDER_TEXT_WITHHELD` when it holds any form of the connection's credential. */
 export function scrubProviderText(scrub: ProviderTextScrub, text: string): string {
   return holdsSecretForm(text, scrub.forms) ? PROVIDER_TEXT_WITHHELD : text;
+}
+
+/** An escape and what may belong to it at any level, or a control character the logger drops: what may read as less. */
+const MAY_READ_SHORTER = /\\[\\"/0-9A-Za-z\x00-\x1f]*|[\x00-\x08\x0b\x0c\x0e-\x1f]+/g;
+
+/**
+ * How many characters of a text that is still being written can be shown: no form of the connection's credential that
+ * a later character completes begins before that length.
+ *
+ * Such a form can only begin in the tail, the last characters, as many as the longest form has. The count leaves out
+ * what a reading of `holdsSecretForm` may drop or shorten, because a form written with escapes or control characters
+ * takes more of them. Where the tail holds none of those it reads as it is written, so the text ends at the first place
+ * from which all the rest is the beginning of a form, or is free to its end. Where it holds one, the whole tail is held.
+ */
+export function secretFreeLength(scrub: ProviderTextScrub, text: string): number {
+  const longest = scrub.forms.reduce((length, form) => Math.max(length, form.length), 0);
+  const kept = text.replace(MAY_READ_SHORTER, (match) => "\0".repeat(match.length));
+  let tail = text.length;
+  for (let counted = 0; counted < longest && tail > 0; tail -= 1) if (kept[tail - 1] !== "\0") counted += 1;
+  if (kept.includes("\0", tail)) return tail;
+  for (let from = tail; from < text.length; from += 1) {
+    const rest = text.slice(from);
+    if (scrub.forms.some((form) => form.startsWith(rest))) return from;
+  }
+  return text.length;
 }
 
 /** Each warning with its message, a string code and its severity scrubbed; a numeric code is kept. */
@@ -144,7 +186,10 @@ export function scrubProviderWarnings(scrub: ProviderTextScrub, warnings: readon
 }
 
 /** The same result when it carries no warnings, otherwise a copy whose warnings are scrubbed. */
-export function withScrubbedWarnings(scrub: ProviderTextScrub, result: QueryResult): QueryResult {
+export function withScrubbedWarnings<Result extends Pick<QueryResult, "warnings">>(
+  scrub: ProviderTextScrub,
+  result: Result,
+): Result {
   if (result.warnings === undefined) return result;
   return { ...result, warnings: scrubProviderWarnings(scrub, result.warnings) };
 }
@@ -211,7 +256,7 @@ export function scrubObjectDetail(words: ProviderWords, detail: ObjectDetail): O
 
 /**
  * Studio's own sentence on a source text the host core cut at `SOURCE_CHARACTER_LIMIT` (`boundSourceAnswer` in
- * packages/provider-sdk/src/calls/source.ts): no provider's words, so a source document keeps it on every grant.
+ * libredb-studio-plugins/sdk/src/calls/source.ts): no provider's words, so a source document keeps it on every grant.
  */
 const STUDIO_SOURCE_BOUND_REASON = sourceBoundTruncationReason(SOURCE_CHARACTER_LIMIT);
 
@@ -264,23 +309,42 @@ export function scrubSourceDocument(words: ProviderWords, document: ObjectSource
 }
 
 /**
- * Monitoring data with the two sentences a provider writes in a panel's answer, the overview's
- * `tableCountSampledFrom` and the performance panel's `cacheHitAdvice`, read under `words` (`providerSentence`), and
- * each panel's `errors` entry through core's scrub, since a failed panel's sentence is already the request's answer
- * of that failure (a package's through its `PackageAnswers`). Every panel key the provider answered is kept, no key is
- * added, and data holding none of the three is answered as given; the data given is never changed. The panels'
- * figures and statement texts are database content, never scrubbed.
+ * An overview with the sentences a provider writes in it, `tableCountSampledFrom` and the `detail` of each of its
+ * `metrics`, read under `words` (`providerSentence`). A metric's id, label, value, unit and status are data, kept as
+ * given, and an overview holding neither member is answered as given.
+ */
+export function scrubOverview(words: ProviderWords, overview: DatabaseOverview): DatabaseOverview {
+  const { tableCountSampledFrom: sampled, metrics } = overview;
+  if (sampled === undefined && metrics === undefined) return overview;
+  return {
+    ...overview,
+    ...(sampled === undefined ? {} : { tableCountSampledFrom: providerSentence(words, sampled) }),
+    ...(metrics === undefined
+      ? {}
+      : {
+          metrics: metrics.map((metric) =>
+            metric.detail === undefined ? metric : { ...metric, detail: providerSentence(words, metric.detail) },
+          ),
+        }),
+  };
+}
+
+/**
+ * Monitoring data with the sentences a provider writes in a panel's answer, the overview's (`scrubOverview`) and the
+ * performance panel's `cacheHitAdvice`, read under `words` (`providerSentence`), and each panel's `errors` entry
+ * through core's scrub, since a failed panel's sentence is already the request's answer of that failure (a package's
+ * through its `PackageAnswers`). Every panel key the provider answered is kept, no key is added, and data holding none
+ * of them is answered as given; the data given is never changed. The panels' figures and statement texts are database
+ * content, never scrubbed.
  */
 export function scrubMonitoringData(words: ProviderWords, data: MonitoringData): MonitoringData {
   const { overview, performance, errors } = data;
-  const sampled = overview?.tableCountSampledFrom;
+  const read = overview === undefined ? undefined : scrubOverview(words, overview);
   const advice = performance?.cacheHitAdvice;
-  if (errors === undefined && sampled === undefined && advice === undefined) return data;
+  if (errors === undefined && read === overview && advice === undefined) return data;
   return {
     ...data,
-    ...(overview === undefined || sampled === undefined
-      ? {}
-      : { overview: { ...overview, tableCountSampledFrom: providerSentence(words, sampled) } }),
+    ...(read === undefined ? {} : { overview: read }),
     ...(performance === undefined || advice === undefined
       ? {}
       : { performance: { ...performance, cacheHitAdvice: providerSentence(words, advice) } }),
@@ -500,9 +564,30 @@ function renderedTexts(error: unknown): string[] {
   return texts;
 }
 
-/** The message of the error `withholdProviderError` answers in place of one of class `replaced`. */
+/**
+ * The message of the error `withholdProviderError` answers in place of one of class `replaced`, ending with
+ * `WITHHELD_HINT`.
+ */
 export function withheldErrorMessage(replaced: string): string {
-  return `(Studio withheld the text of this ${replaced} because it contained a credential of this connection)`;
+  return `(Studio withheld the text of this ${replaced} because it contained a credential of this connection. ${WITHHELD_HINT})`;
+}
+
+/**
+ * Whether a thrown value is a withheld error exactly as `withheldProviderError` built it: core's
+ * `ProviderTextWithheldError` with the class it replaced recorded, its message the sentence naming that class, no
+ * SQLSTATE or engine code, and a recorded class holding no form of this scrub's credential. The hint holds ordinary
+ * words, so a password such as `password` occurs in that sentence; reading the recorded class instead of the sentence
+ * keeps a second pass from withholding the withheld error again and losing the class it names.
+ */
+function isWithheldError(scrub: ProviderTextScrub, error: unknown): boolean {
+  return (
+    error instanceof ProviderTextWithheldError &&
+    error.replaced !== undefined &&
+    error.message === withheldErrorMessage(error.replaced) &&
+    error.sqlstate === undefined &&
+    error.engineCode === undefined &&
+    !holdsSecretForm(error.replaced, scrub.forms)
+  );
 }
 
 /**
@@ -515,14 +600,17 @@ function replacedClass(scrub: ProviderTextScrub, error: unknown): string {
 }
 
 /**
- * The one detection over a thrown value leaving core: `null` when none of the texts a renderer reads holds a form,
- * otherwise a `ProviderTextWithheldError` naming the connection's type, whose message names the class it replaced and
+ * The one detection over a thrown value leaving core: `null` when none of the texts a renderer reads holds a form, or
+ * when the value is already a withheld error (`isWithheldError`), so a second pass keeps the class it names; otherwise
+ * a `ProviderTextWithheldError` naming the connection's type, whose message names the class it replaced and
  * says its text was withheld, and which keeps the replaced error's `outcome`: whether a statement reached the database
  * is no text of the error. The value given is never changed, because providers throw shared instances.
  */
 export function withheldProviderError(scrub: ProviderTextScrub, error: unknown): ProviderTextWithheldError | null {
+  if (isWithheldError(scrub, error)) return null;
   if (!renderedTexts(error).some((text) => holdsSecretForm(text, scrub.forms))) return null;
-  const withheld = new ProviderTextWithheldError(withheldErrorMessage(replacedClass(scrub, error)), scrub.type);
+  const replaced = replacedClass(scrub, error);
+  const withheld = new ProviderTextWithheldError(withheldErrorMessage(replaced), scrub.type, replaced);
   if (errorOutcome(error) === "not-sent") withheld.outcome = "not-sent";
   return withheld;
 }

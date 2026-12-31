@@ -1,5 +1,5 @@
 /**
- * The scoped MCP token (#246), in the shape of src/lib/agent/drive-token.ts: a key derived from
+ * The scoped MCP token (#246): a key derived from
  * JWT_SECRET under its own configured label, so a session never verifies as one and one never
  * verifies as a session; the owner's role, a lifetime and the canonical URL inside; and one closed
  * failure reason, which the audit line carries and the caller never sees.
@@ -8,7 +8,13 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { OAuthError, OAuthErrorCode } from "@modelcontextprotocol/server";
 import { decodeJwt, decodeProtectedHeader, SignJWT, UnsecuredJWT } from "jose";
 import { MCP_TEST_URL } from "../../helpers/mcp-harness";
-import { TEST_CHANNEL_LABEL, mintTestToken, useMcpChannel } from "../../helpers/mcp-token";
+import {
+  TEST_CHANNEL_LABEL,
+  mintTestToken,
+  useMcpChannel,
+  useStoredMcpChannel as setStoredMcpChannel,
+} from "../../helpers/mcp-token";
+import { unknownSettingSentence } from "@/lib/settings/unknown";
 
 let cookieStore: Record<string, { value: string } | undefined> = {};
 mock.module("next/headers", () => ({
@@ -18,7 +24,6 @@ mock.module("next/headers", () => ({
 
 const { getSession, signJWT, verifyJWT } = await import("@/lib/auth");
 const { AuthConfigError } = await import("@/lib/auth-errors");
-const { mintAgentDriveToken, verifyAgentDriveToken } = await import("@/lib/agent/drive-token");
 const { McpConfigError } = await import("@/lib/mcp/config");
 const {
   MCP_TOKEN_INVALID_MESSAGE,
@@ -59,6 +64,10 @@ interface Forged {
   readonly alg?: "HS256" | "HS512";
   readonly sv?: unknown;
   readonly claimRoles?: unknown;
+  readonly idpSubject?: unknown;
+  readonly idpIssuer?: unknown;
+  readonly aud?: string;
+  readonly label?: string;
 }
 
 async function forge(change: Forged = {}): Promise<string> {
@@ -69,15 +78,17 @@ async function forge(change: Forged = {}): Promise<string> {
     scope: change.scope ?? MCP_TOKEN_SCOPE,
     ...(change.sv === undefined ? {} : { sv: change.sv }),
     ...(change.claimRoles === undefined ? {} : { claimRoles: change.claimRoles }),
+    ...(change.idpSubject === undefined ? {} : { idpSubject: change.idpSubject }),
+    ...(change.idpIssuer === undefined ? {} : { idpIssuer: change.idpIssuer }),
   })
     .setProtectedHeader(typ === null ? { alg } : { alg, typ })
     .setSubject(change.sub ?? "alice")
     .setIssuedAt()
     .setExpirationTime("1h")
-    .setAudience(MCP_TEST_URL);
+    .setAudience(change.aud ?? MCP_TEST_URL);
   const jti = change.jti === undefined ? crypto.randomUUID() : change.jti;
   if (jti !== null) jwt = jwt.setJti(jti);
-  return jwt.sign(await deriveKey(TEST_CHANNEL_LABEL));
+  return jwt.sign(await deriveKey(change.label ?? TEST_CHANNEL_LABEL));
 }
 
 async function expectRefused(token: string, reason: "invalid" | "channel_unconfigured" = "invalid"): Promise<void> {
@@ -156,11 +167,6 @@ describe("verification", () => {
     expect(await getSession()).toMatchObject({ username: "alice", role: "admin" });
   });
 
-  test("refuses a drive token, and a drive verifier refuses an MCP token", async () => {
-    await expectRefused(await mintAgentDriveToken("arun_0123456789abcdef"));
-    expect(await verifyAgentDriveToken(await mintTestToken())).toBeNull();
-  });
-
   test("refuses a token past its exp", async () => {
     await expectRefused(await mintTestToken(alice, () => Date.now() - 31 * 86_400_000));
   });
@@ -231,6 +237,56 @@ describe("verification", () => {
   });
 });
 
+describe("with the address and the label only in the store", () => {
+  const store = (...channel: Parameters<typeof setStoredMcpChannel>): void => {
+    restore();
+    restore = setStoredMcpChannel(...channel);
+  };
+
+  test("a minted token carries the stored address and lifetime, and verifies", async () => {
+    store({ LIBREDB_MCP_URL: "https://stored.test/api/mcp", LIBREDB_MCP_TOKEN_TTL_DAYS: "7" });
+    const { token, url } = await mintMcpToken(alice);
+    expect(url).toBe("https://stored.test/api/mcp");
+    const claims = await verifyMcpToken(token);
+    expect(claims).toMatchObject({ sub: "alice", aud: "https://stored.test/api/mcp" });
+    expect(claims.exp - claims.iat).toBe(7 * 86_400);
+  });
+
+  test("another stored label or address refuses the tokens of the one before", async () => {
+    store();
+    const token = await mintTestToken();
+    store({ LIBREDB_MCP_TOKEN_LABEL: "the-next-channel-label" });
+    await expectRefused(token);
+    store({ LIBREDB_MCP_URL: "https://stored.test/api/mcp" });
+    await expectRefused(token);
+  });
+
+  test("a token is judged by the label and the address of one moment", async () => {
+    store();
+    // Signed under the label of now and made for an address that is stored only while the signature is checked.
+    const token = await forge({ label: "stored-channel-label", aud: "https://stored.test/api/mcp" });
+    const verdict = verifyMcpToken(token).catch((error: unknown) => error);
+    store({ LIBREDB_MCP_TOKEN_LABEL: "the-next-channel-label", LIBREDB_MCP_URL: "https://stored.test/api/mcp" });
+    expect(await verdict).toMatchObject({ reason: "invalid" });
+  });
+
+  test.each([
+    ["LIBREDB_MCP_TOKEN_LABEL", "channel_unconfigured"],
+    ["LIBREDB_MCP_URL", "channel_unconfigured"],
+    ["LIBREDB_MCP_TOKEN_TTL_DAYS", null],
+  ] as const)("without knowing %s no token is made, and one that was made is judged by %p", async (name, reason) => {
+    store();
+    const token = await mintTestToken();
+    store({ [name]: { unknown: "invalid" } });
+    const error = await mintMcpToken(alice).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(McpConfigError);
+    expect((error as Error).message).toBe(unknownSettingSentence(name, "invalid"));
+    // Checking a token does not ask for the lifetime of the next one.
+    if (reason === null) expect(await verifyMcpToken(token)).toMatchObject({ sub: "alice" });
+    else await expectRefused(token, reason);
+  });
+});
+
 describe("the SDK token verifier", () => {
   test("carries a stored account's session version from mint to AuthInfo", async () => {
     const token = await mintTestToken({ username: "bob", role: "user", sessionVersion: 41 });
@@ -253,6 +309,24 @@ describe("the SDK token verifier", () => {
       role: "user",
       claimRoles: ["team-billing", "team-dev"],
     });
+  });
+
+  test("carries the owner's provider subject and issuer from mint to AuthInfo, beside the display name", async () => {
+    const identity = { idpSubject: "s-1", idpIssuer: "https://idp.example.test" };
+    const token = await mintTestToken({ username: "chef", role: "user", ...identity });
+    expect(decodeJwt(token)).toMatchObject({ sub: "chef", ...identity });
+    expect((await mcpTokenVerifier.verifyAccessToken(token)).extra).toEqual({
+      username: "chef",
+      role: "user",
+      ...identity,
+    });
+  });
+
+  test("refuses a token that carries half an identity, or one that is not text", async () => {
+    await expectRefused(await forge({ idpSubject: "s-1" }));
+    await expectRefused(await forge({ idpIssuer: "https://idp.example.test" }));
+    await expectRefused(await forge({ idpSubject: "", idpIssuer: "https://idp.example.test" }));
+    await expectRefused(await forge({ idpSubject: 1, idpIssuer: "https://idp.example.test" }));
   });
 
   test("refuses a token with malformed claimRoles", async () => {

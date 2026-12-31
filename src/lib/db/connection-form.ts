@@ -20,20 +20,20 @@ import type {
   DeclaredFieldName,
   DialogFieldName,
   EngineDeclaration,
+  ServerLevel,
 } from "@libredb/provider-sdk/manifest";
 import type { HostUriScheme } from "@/lib/connection-host-uri";
 import type { ConnectionImportDeclaration } from "@/lib/connection-import";
 import {
   type BodyFieldDescriptor,
-  bodyFieldDescriptor,
   CONNECTION_FIELD_DESCRIPTORS,
   type ConnectionFieldInput,
-  isBodyConnectionField,
   savedValueBy,
   type ConnectionField,
 } from "@/lib/db/connection-fields";
 import { type ComposedFieldRule, type ComposedFormEntry, composeFormEntry } from "@/lib/db/connection-compose";
 import type { CredentialWarning } from "@/lib/db/credential-warnings";
+import { compileHostReading, type HostReading } from "@/lib/db/connection-field-rules";
 import type { ClientDeclaredField, ClientFactsEntry } from "@/lib/db/engine-catalog/projection";
 import type { SSLMode } from "@/lib/types";
 
@@ -111,12 +111,12 @@ export interface ConnectionFormSpec {
    */
   fieldPlaceholders?: Partial<Record<DialogField, string>>;
   /**
-   * The checks the connection dialog runs on a field before Test Connection and Save send anything, each refusal a
+   * The checks the connection dialog runs on a field before Test Connection, Save and List send anything, each refusal a
    * sentence that names the field and never repeats its value. Read through `connectionFieldRefusal` in
-   * ./connection-field-rules, the one module that evaluates them, in the dialog and again on the test-connection path
-   * Test Connection and Save post to, before a tunnel opens or a provider is built. The provider runs the same checks
-   * again at connect, because a seed opened in the editor or an API call never passes either; so each rule takes every
-   * value the provider takes.
+   * ./connection-field-rules, the one module that evaluates them, in the dialog and again in the one-shot run
+   * each of them posts to (`withOneShotSession` in src/lib/api/one-shot-session.ts), before a tunnel opens or a
+   * provider is built. The provider runs the same checks again at connect, because a seed opened in the editor or an
+   * API call never passes either; so each rule takes every value the provider takes.
    */
   fieldRules?: Partial<Record<DialogField, ConnectionFieldRule>>;
   /**
@@ -147,6 +147,25 @@ export interface ConnectionFormSpec {
    */
   fieldDefaults?: Partial<Record<DialogField, string>>;
   /**
+   * The field whose value is a container at the top of the engine's object tree, such as its database, which the dialog
+   * may offer to fill from the server's own list: the entry's `connection.dialog.containerField`. Absent for an engine
+   * that declares none.
+   */
+  containerField?: DialogField;
+  /**
+   * `true` where the server's list is read without what `containerField` holds: the field is the engine's server
+   * level's (`serverLevelAtCatalogChoice` of its grants), whose names are read on the server's own session (`listedOn`
+   * in src/lib/api/connection-containers.ts). Absent otherwise.
+   */
+  containerFieldLeftOut?: true;
+  /**
+   * Where the server looks a login up: in the container `field` names, else in the one `containerField` names, else in
+   * `unnamed`. A name chosen from the server's list would move the login while `field` is empty, so the dialog writes
+   * into it where that list's login was looked up. The entry's `connection.dialog.loginContainer`, absent for an engine
+   * that declares none.
+   */
+  loginContainer?: { readonly field: DialogField; readonly unnamed: string };
+  /**
    * `false` where the engine's declaration lists no TLS mode (`connection.tls.modes` empty), since its endpoint fixes
    * its own TLS, so an SSL mode would be read by nothing. Absent means the dialog offers the panel. Read through
    * `sslPanelOffered` (or `offersSslPanel` by type), never directly.
@@ -164,6 +183,13 @@ export interface ConnectionFormSpec {
    * `http://` and `https://` for an engine reached over HTTP.
    */
   hostAcceptsUri?: readonly HostUriScheme[];
+  /**
+   * That the Host box holds a name of the engine's own, such as an account identifier or its URL, which names the one
+   * host Studio connects to: the entry's `connection.hostReading`, each pattern compiled once (`compileHostReading` in
+   * ./connection-field-rules). The dialog refuses a text it does not read before anything is sent, draws the host it reads under
+   * the box and compares that host, not the text, when a paste names a host. Absent means the box takes a bare host.
+   */
+  hostReading?: HostReading;
   /**
    * The credentials this engine warns about, present only where it declares at least one: the catalog entry's
    * `connection.credentialWarnings` (`connectionFormOf`), which the seed loader's refusal reads from the engine's record.
@@ -189,7 +215,7 @@ export type FieldRuleSpec = Pick<
   "connectionFields" | "fieldRules" | "fieldShownWhen" | "fieldDefaults" | "fieldClasses"
 >;
 
-/** A check the connection dialog runs on one field before Test Connection and Save (`fieldRules`). */
+/** A check the connection dialog runs on one field before Test Connection, Save and List (`fieldRules`). */
 export interface ConnectionFieldRule {
   /**
    * The refusal of a blank field; absent, a blank field passes. A field is blank when it holds no value, being absent
@@ -240,29 +266,35 @@ interface GrantedFieldClass {
   readonly class: DeclaredFieldClass;
 }
 
+/** A field an engine declares for itself that the connection dialog draws, with the class Studio grants it. */
+interface DrawnDeclaredField {
+  readonly field: ClientDeclaredField;
+  readonly class: DeclaredFieldClass;
+}
+
 /**
- * The class `classes`, an engine's granted list, grants each of `declared`, the fields it declares for itself, as a
- * frozen record keyed in declaration order.
- *
- * @throws {Error} Naming the engine and the field, for a declared field the list grants no class, which Studio's grant
- * never leaves out (it grants `secret` to every field no register row loosens).
+ * The fields of `classes`, an engine's granted list, which lists every field it declares for itself in declaration
+ * order, that `declared`, the declared fields the dialog draws, gives a dialog, each with its granted class, in
+ * declaration order. A field declared with no dialog is no entry: the catalog leaves it out of `declared` and lists it
+ * among the operator-only fields. So the class of a drawn field is carried with it, never looked up by its name. A drawn
+ * field the list grants no class, which Studio's grant never leaves out (it grants `secret` to every field no register
+ * row loosens), is no entry either, so every form entry naming it is refused by name (`dialogField`), its declared
+ * label among them, which every drawn field has.
  */
-function grantedClasses(
-  id: string,
-  declared: readonly { readonly name: string }[],
+function drawnDeclaredFields(
+  declared: readonly ClientDeclaredField[],
   classes: readonly GrantedFieldClass[],
-): Readonly<Record<DeclaredFieldName, DeclaredFieldClass>> {
-  return Object.freeze(
-    Object.fromEntries(
-      declared.map(({ name }) => {
-        const granted = classes.find((entry) => entry.field === name);
-        if (granted === undefined) {
-          throw new Error(`${id} declares the connection field ${name}, which its grants give no storage class.`);
-        }
-        return [name, granted.class];
-      }),
-    ),
-  );
+): readonly DrawnDeclaredField[] {
+  const dialogs = new Map(declared.map((field) => [field.name, field]));
+  return classes.flatMap(({ field, class: granted }) => {
+    const drawn = dialogs.get(field);
+    return drawn === undefined ? [] : [{ field: drawn, class: granted }];
+  });
+}
+
+/** The class each entry of `classes` grants its field, as a frozen record keyed in the list's order. */
+function classRecord(classes: readonly GrantedFieldClass[]): Readonly<Record<DeclaredFieldName, DeclaredFieldClass>> {
+  return Object.freeze(Object.fromEntries(classes.map((entry) => [entry.field, entry.class])));
 }
 
 /**
@@ -344,10 +376,11 @@ interface FormMembers {
   readonly entry: ComposedFormEntry;
   readonly fields: readonly DialogField[];
   readonly offersUri: boolean;
-  readonly declared: readonly ClientDeclaredField[];
-  /** The names of the fields the engine declares for itself, which its dialog entries and field rules may name. */
-  readonly declaredNames: readonly string[];
-  readonly classes: readonly GrantedFieldClass[];
+  /**
+   * The fields the engine declares for itself that the dialog draws, with their classes: the only declared fields its
+   * dialog entries and field rules may name.
+   */
+  readonly drawn: readonly DrawnDeclaredField[];
 }
 
 /**
@@ -355,12 +388,9 @@ interface FormMembers {
  * the one composer of a served engine's form. A declared import is read on the server by the importer the engine's
  * package exports (src/app/api/connections/import/route.ts).
  */
-function composedForm(
-  id: string,
-  { entry, fields, offersUri, declared, declaredNames, classes }: FormMembers,
-): ConnectionFormSpec {
+function composedForm(id: string, { entry, fields, offersUri, drawn }: FormMembers): ConnectionFormSpec {
   const { dialog, defaults } = entry;
-  const names = new Set(declaredNames);
+  const names = new Set(drawn.map(({ field }) => field.name));
   const fieldLabels = perField(id, dialog.labels, ({ text }) => text, names);
   const fieldHints = perField(id, dialog.hints, ({ text }) => text, names);
   const fieldPlaceholders = perField(id, dialog.placeholders, ({ text }) => text, names);
@@ -373,15 +403,19 @@ function composedForm(
     names,
   );
   const fieldDefaults = perField(id, dialog.absentValues, ({ value }) => value, names);
-  const fieldClasses = declared.length === 0 ? undefined : grantedClasses(id, declared, classes);
+  const hostReading = compileHostReading(entry.hostReading);
+  const fieldClasses =
+    drawn.length === 0
+      ? undefined
+      : classRecord(drawn.map(({ field, class: granted }) => ({ field: field.name, class: granted })));
   const declaredFields =
-    fieldClasses === undefined
+    drawn.length === 0
       ? undefined
       : Object.freeze(
           Object.fromEntries(
-            declared.map((field) => [
+            drawn.map(({ field, class: granted }) => [
               field.name,
-              declaredDescriptor(id, field, fieldLabels?.[field.name], fieldClasses[field.name]),
+              declaredDescriptor(id, field, fieldLabels?.[field.name], granted),
             ]),
           ),
         );
@@ -403,9 +437,19 @@ function composedForm(
     ...(fieldOptions === undefined ? {} : { fieldOptions }),
     ...(fieldShownWhen === undefined ? {} : { fieldShownWhen }),
     ...(fieldDefaults === undefined ? {} : { fieldDefaults }),
+    ...(dialog.containerField === null ? {} : { containerField: dialogField(id, dialog.containerField, names) }),
+    ...(dialog.loginContainer === null
+      ? {}
+      : {
+          loginContainer: Object.freeze({
+            field: dialogField(id, dialog.loginContainer.field, names),
+            unnamed: dialog.loginContainer.unnamed,
+          }),
+        }),
     ...(entry.tls.modes.length === 0 ? { showSslPanel: false as const } : {}),
     tlsModes: entry.tls.modes,
     ...(entry.hostUriSchemes.length === 0 ? {} : { hostAcceptsUri: entry.hostUriSchemes }),
+    ...(hostReading === null ? {} : { hostReading }),
     ...(entry.import === null
       ? {}
       : {
@@ -416,43 +460,49 @@ function composedForm(
 
 /**
  * What a served engine's form is composed from: its id, the connection facts of its client facts (`ClientFactsEntry`
- * in ./engine-catalog/projection) and the class Studio grants each field it declares for itself, as an engine of the
- * page's engine catalog (`ClientEngine` in src/lib/catalog/client-catalog.ts) holds them for every served engine.
- * Stated here rather than imported from the catalog module, whose type graph reaches
- * the server catalog.
+ * in ./engine-catalog/projection), the class Studio grants each field it declares for itself and the server level it
+ * grants, null where it grants none, as an engine of the page's engine catalog (`ClientEngine` in
+ * src/lib/catalog/client-catalog.ts) holds them for every served engine. Stated here rather than imported from the
+ * catalog module, whose type graph reaches the server catalog.
  */
 interface FormSource {
   readonly id: string;
   readonly client: Pick<ClientFactsEntry, "connection">;
-  readonly grants: { readonly connectionFieldClasses: readonly GrantedFieldClass[] };
+  readonly grants: {
+    readonly connectionFieldClasses: readonly GrantedFieldClass[];
+    readonly serverLevelAtCatalogChoice: ServerLevel | null;
+  };
 }
 
 /**
  * `engine`'s connection form, composed from its catalog entry: the fields are its `connection.fields`, each a field Studio's dialog draws or one it declares
  * for itself in `connection.declaredFields`, whose descriptor (`declaredFields`) and granted class (`fieldClasses`,
- * from its grants' `connectionFieldClasses`) the form carries only where it declares any; the connection string toggle
+ * from its grants' `connectionFieldClasses`) the form carries only where it declares any; `containerFieldLeftOut` its
+ * grants' `serverLevelAtCatalogChoice`, only where that level's field is the container field; the connection string toggle
  * its `connection.dialogOffersUri`; the label, defaults, TLS modes, dialog entries, Host URI schemes and field rules
  * its `connection.form`; the credential warnings its `connection.credentialWarnings`, and the fields it declares with
  * no dialog its `connection.operatorOnlyFields`, each only where it declares any. No function the entry names is bound
  * (`composedForm`). Frozen.
  *
  * @throws {Error} Naming the engine and the field, for a field or a dialog entry of a field Studio's dialog does not
- * draw, for a declared field its grants give no class, and for a declared field with no label.
+ * draw, a drawn declared field its grants give no class among them (`drawnDeclaredFields`), and for a declared field
+ * with no label.
  */
 export function composeServedForm(engine: FormSource): ConnectionFormSpec {
   const { id } = engine;
   const { connection } = engine.client;
-  const declared = new Set(connection.declaredFields.map(({ name }) => name));
+  const drawn = drawnDeclaredFields(connection.declaredFields, engine.grants.connectionFieldClasses);
+  const declared = new Set(drawn.map(({ field }) => field.name));
+  const serverLevel = engine.grants.serverLevelAtCatalogChoice;
   const spec = composedForm(id, {
     entry: composeFormEntry(connection.form),
     fields: Object.freeze(connection.fields.map((field) => dialogField(id, field, declared))),
     offersUri: connection.dialogOffersUri,
-    declared: connection.declaredFields,
-    declaredNames: connection.declaredFields.map(({ name }) => name),
-    classes: engine.grants.connectionFieldClasses,
+    drawn,
   });
   return Object.freeze({
     ...spec,
+    ...(serverLevel !== null && serverLevel.field === spec.containerField ? { containerFieldLeftOut: true } : {}),
     ...(connection.credentialWarnings.length === 0 ? {} : { credentialWarnings: connection.credentialWarnings }),
     ...(connection.operatorOnlyFields.length === 0 ? {} : { operatorOnlyFields: connection.operatorOnlyFields }),
   });
@@ -479,7 +529,7 @@ export function connectionFormOf(engine: FormSource): ConnectionFormSpec {
 /**
  * The field rules of engine `id`, an admitted provider package's engine, composed from `entry`, its composed
  * connection form (`composeFormEntry`), `fields`, its declared connection fields, and `classes`, the class Studio grants each field it
- * declares for itself, for the server's open and test-connection checks: each rule's pattern compiled once,
+ * declares for itself, for the server's open check and its one-shot runs: each rule's pattern compiled once,
  * `fieldShownWhen` and `fieldDefaults` from its dialog's conditions and absent values, and `fieldClasses` from
  * `classes`, only where it declares a field of its own, so a declared secret is blank as a core secret is. `connectionFields` is the declared fields a rule names, in declared order, which is the order the rules are
  * checked in; a field no rule names is never checked, so it is not listed. The dialog's form reads the same rules
@@ -505,14 +555,7 @@ export function packageFieldRules(
     names,
   );
   const fieldDefaults = perField(id, entry.dialog.absentValues, ({ value }) => value, names);
-  const fieldClasses =
-    classes.length === 0
-      ? undefined
-      : grantedClasses(
-          id,
-          classes.map(({ field }) => ({ name: field })),
-          classes,
-        );
+  const fieldClasses = classes.length === 0 ? undefined : classRecord(classes);
   return Object.freeze({
     connectionFields: Object.freeze(
       fields.filter((field) => ruled.has(field)).map((field) => dialogField(id, field, names)),
@@ -568,22 +611,17 @@ export function isDeclaredField(config: Pick<ConnectionFormSpec, "declaredFields
 }
 
 /**
- * How the dialog draws `field` for the engine of `config`: a core field's descriptor row (`bodyFieldDescriptor`), or
- * the descriptor the form composed for a field its engine declares for itself (`declaredFields`). The one reader of a
- * drawn field's descriptor, so a declared name never indexes a core table.
- *
- * @throws {Error} Naming the form and the field, for a field that is neither one the renderer draws nor one the
- * engine declares.
+ * How the dialog draws `field` where the engine of `config` declares it for itself: the descriptor the form composed
+ * for it (`declaredFields`), or undefined for any other field. The one reader of a declared field's descriptor, so a
+ * declared name never indexes a core table; a core field's is its descriptor row (`bodyFieldDescriptor`).
  */
-export function dialogFieldDescriptor(
-  config: Pick<ConnectionFormSpec, "label" | "declaredFields">,
-  field: DialogField,
-): BodyFieldDescriptor {
-  if (isBodyConnectionField(field)) return bodyFieldDescriptor(field);
-  if (config.declaredFields !== undefined && Object.hasOwn(config.declaredFields, field)) {
-    return config.declaredFields[field];
-  }
-  throw new Error(`${config.label} draws no connection field ${field}.`);
+export function declaredFieldDescriptor(
+  config: Pick<ConnectionFormSpec, "declaredFields">,
+  field: string,
+): BodyFieldDescriptor | undefined {
+  return config.declaredFields !== undefined && Object.hasOwn(config.declaredFields, field)
+    ? config.declaredFields[field]
+    : undefined;
 }
 
 /** Whether the dialog offers the SSL / TLS panel for the form `config`: false only where it says `showSslPanel: false`. */

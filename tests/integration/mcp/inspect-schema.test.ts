@@ -33,7 +33,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CallContext, ProviderImpl, TreeAnswer, TreeRequest } from "@libredb/provider-sdk/calls";
 import { providerError } from "@libredb/provider-sdk/errors";
-import { parseGrantRegister, type RegisterGrants } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterGrants } from "@/lib/grant-register";
 import { getServerAuditBuffer } from "@/lib/audit";
 import type { Container, DatabaseProvider } from "@/lib/db/types";
 import { logger } from "@/lib/logger";
@@ -440,7 +440,7 @@ const handlerBytes = (result: Inspected) =>
 const tableNamed = (result: Inspected, name: string) =>
   (result.structuredContent?.tables as Array<Record<string, any>> | undefined)?.find((entry) => entry.name === name);
 
-describe("the answer", () => {
+describe("control 3.43: the answer", () => {
   test.each(["legacy", "pinned"] as const)(
     "is the notice, then the compact JSON of the structured page (%s)",
     async (negotiation) => {
@@ -630,7 +630,7 @@ describe("the 32 KiB cap", () => {
   });
 });
 
-describe("failures", () => {
+describe("control 3.43: failures", () => {
   test("a result's notice names the provider that relayed it", async () => {
     const result = await inspect({ connection_id: "seed:shop" });
     expect(result.content[0]).toEqual({
@@ -678,7 +678,7 @@ describe("failures", () => {
   });
 });
 
-describe("the audit sequence", () => {
+describe("control 3.7: the audit sequence", () => {
   test("writes the decision, with the bare seed id, before the outcome, under one correlation id", async () => {
     await direct({ connection_id: "seed:shop" });
     const [decision, outcome] = mcpEvents();
@@ -1237,11 +1237,11 @@ describe("the host core", () => {
           expect(ctx.studioVersion).toBe(APP_VERSION);
           expect(ctx.deadline).toBe(frozen + 5_000);
         }
-        expect(new Set(calls.map(({ ctx }) => ctx.signal)).size).toBe(1);
-        const [{ ctx }] = calls;
-        expect(ctx.signal.aborted).toBe(false);
+        // A signal of its own per read, each released once its read settled (#3531), so a client that leaves after the
+        // call ends none of them.
+        expect(new Set(calls.map(({ ctx }) => ctx.signal)).size).toBe(calls.length);
         request.abort(new DOMException("The client left.", "AbortError"));
-        expect(ctx.signal.aborted).toBe(true);
+        expect(calls.map(({ ctx }) => ctx.signal.aborted)).toEqual(calls.map(() => false));
       });
     } finally {
       setSystemTime();
@@ -1559,7 +1559,7 @@ describe("default arguments", () => {
   });
 });
 
-describe("a provider's text on inspect_schema", () => {
+describe("control 3.43: a provider's text on inspect_schema", () => {
   const password = fixedcredential;
 
   /** A one-table provider whose index read is refused with `sentence`, as ClickHouse refuses it on ACCESS_DENIED. */

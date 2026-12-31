@@ -1,5 +1,5 @@
 /**
- * The read-only execute facade (src/lib/api/read-only-execute.ts): one agent or hand-over statement runs through the
+ * The read-only execute facade (src/lib/api/read-only-execute.ts): one agent statement runs through the
  * host core's execute on a provider package's read-only statement session the provider factory opened through its
  * package, under a deadline of the statement timeout from its own start and the caller's signal, and keeps today's
  * answers: the review gate and the budget check first, the row and byte refusals in the providers' sentences, the time
@@ -29,7 +29,7 @@ import { type CachedSession, clearProviderCache, getOrCreateReadOnlyStatementSes
 import { connectionTextScrub, PROVIDER_TEXT_WITHHELD } from "@/lib/db/operations/provider-text";
 import type { EngineConnection, EngineRecord } from "@/lib/db/server-catalog";
 import { PACKAGE_DEFECT_PREFIX } from "@/lib/api/package-errors";
-import { PAGE_MAX_BYTES, sparseRowsSource } from "@libredb/provider-sdk/calls";
+import { encodedRowBytes, PAGE_MAX_BYTES, sparseRowsSource } from "@libredb/provider-sdk/calls";
 import {
   admitSessionPackages,
   declaredGrammarSha256,
@@ -52,7 +52,7 @@ import { byteBudgetSentence, measureRowBytes, rowBudgetSentence } from "@/lib/db
 import { READ_ALLOWANCE_PREFIX, RunReadAllowance } from "@/lib/db/read-allowance";
 import type { ReadOnlyStatementBudget } from "@/lib/db/types";
 import { logger } from "@/lib/logger";
-import { rowsWithNonFiniteWords } from "@/lib/non-finite";
+import { rowsWithNonFiniteWords } from "@/lib/api/non-finite-rows";
 import { createHostCore, type HostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, HostCoreBootOrderError, hostCore, installHostCore } from "@/lib/provider-host/instance";
 import type { QueryResult } from "@/lib/types";
@@ -422,7 +422,7 @@ const answerOf = (columns: readonly Column[], rows: unknown[][], over: Record<st
     ...over,
   });
 
-describe("a provider package's read-only statement session", () => {
+describe("control 3.42, 3.43: a provider package's read-only statement session", () => {
   test("the read-only execute runs a statement on a provider package's read-only statement session through one host core execute call, held to the budget it sends", async () => {
     const columns = [{ name: "key" }, { name: "value", type: "text" }];
     const { entry, seen, target } = await packageSession(PKG, () =>
@@ -542,6 +542,79 @@ describe("a provider package's read-only statement session", () => {
 
     const { target: plain } = await packageSession(PKG, () => answerOf([{ name: "key" }], [["alpha"]]));
     expect(Object.hasOwn(await runReadOnlyExecute(plain, callOf({ type: PKG })), "vectorColumns")).toBe(false);
+  });
+
+  test("a read-only execute on a package's session answers its documents' texts where the byte budget holds them with the rows, and the rows alone where it does not", async () => {
+    const rows = [[{ n: "9007199254740993" }], [{ n: 1 }]];
+    const jsonTexts = [{ row: 0, column: 0, text: '{"n": 9007199254740993}' }];
+    const { target } = await packageSession(PKG, () =>
+      answerOf([], [], { results: [{ ...sourceOf([{ name: "doc" }], rows), jsonTexts }] }),
+    );
+    const answered = await runReadOnlyExecute(target, callOf({ type: PKG }));
+    expect(answered.jsonTexts).toEqual(jsonTexts);
+    expect(answered.rows).toEqual(rows.map(([doc]) => ({ doc })));
+
+    // The rows as the pump measured them, then their text as the answer holds it and the comma after it.
+    const bytes = rows.reduce((sum, row) => sum + encodedRowBytes(row), JSON.stringify(jsonTexts[0]).length + 1);
+    const held = await runReadOnlyExecute(target, callOf({ type: PKG, budget: budgetOf({ maxResultBytes: bytes }) }));
+    expect(held).toEqual({ ...answered, executionTime: held.executionTime });
+    const bare = await runReadOnlyExecute(
+      target,
+      callOf({ type: PKG, budget: budgetOf({ maxResultBytes: bytes - 1 }) }),
+    );
+    expect(Object.hasOwn(bare, "jsonTexts")).toBe(false);
+    expect(bare.rows).toEqual(answered.rows);
+    // A reader of this answer may carry no text at all, so none is told that one is missing.
+    expect(Object.hasOwn(bare, "warnings")).toBe(false);
+  });
+
+  test("a failure of a package's JSON texts while Studio walks them is answered as one of its execute, in the words its record grants", async () => {
+    const jsonTexts = {
+      [Symbol.iterator](): never {
+        throw new Error(randomUUID());
+      },
+    };
+    const { target } = await packageSession(PKG, () =>
+      answerOf([], [], { results: [{ ...sourceOf([{ name: "doc" }], [[{ n: 1 }]]), jsonTexts }] }),
+    );
+    const handed: unknown[] = [];
+    const logged = spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      const failed = await failure(() =>
+        runReadOnlyExecute(target, { ...callOf({ type: PKG }), packageAnswered: (answer) => handed.push(answer) }),
+      );
+      expect((failed as Error).message).toBe(
+        "The provider package's execute failed (INTERNAL_ERROR); the server's log holds its words.",
+      );
+      expect(handed).toEqual([failed]);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test("a read-only execute answers its documents' texts beside the package's warnings, and within a page's bytes under a larger budget", async () => {
+    const half = "x".repeat(PAGE_MAX_BYTES / 2);
+    const text = `{"n": 9007199254740993, "s": "${half}"}`;
+    const doc = { n: "9007199254740993", s: half };
+    const budget = budgetOf({ maxResultBytes: 2 * PAGE_MAX_BYTES });
+    const read = async (rows: unknown[][], jsonTexts: unknown) => {
+      const { target } = await packageSession(PKG, () =>
+        answerOf([], [], {
+          results: [{ ...sourceOf([{ name: "doc" }], rows), jsonTexts }],
+          warnings: [{ message: "a notice" }],
+        } as never),
+      );
+      return runReadOnlyExecute(target, callOf({ type: PKG, budget }));
+    };
+
+    const small = [{ row: 0, column: 0, text: '{"n": 9007199254740993}' }];
+    const answered = await read([[{ n: "9007199254740993" }]], small);
+    expect(answered.jsonTexts).toEqual(small);
+    expect(answered.warnings).toHaveLength(1);
+
+    const large = await read([[doc]], [{ row: 0, column: 0, text }]);
+    expect(large.rows).toEqual([{ doc }]);
+    expect(Object.hasOwn(large, "jsonTexts")).toBe(false);
   });
 
   test("an estimating plan of every row on a provider package's session asks every row and answers a plan longer than the row budget whole", async () => {

@@ -12,7 +12,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import { AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
 import { engineServerDialect } from "@/lib/agent/package-dialect";
 import { MODULE_CLIENT_PACKS } from "@/lib/agent/languages/client";
@@ -28,8 +28,9 @@ import {
   servedClientCatalog,
 } from "@/lib/catalog/served-client-catalog";
 import { canonicalJsonText } from "@/lib/db/canonical-json";
-import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
+import { type ReviewedGrammarGrant, STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { grammarSha256 } from "@/lib/db/grammar-digest";
+import { questionLimitOf } from "@/lib/db/question-limit";
 import {
   beginServerCatalogBoot,
   endServerCatalogBootUnfinished,
@@ -37,6 +38,7 @@ import {
   installServerCatalog,
   type EngineRecord,
   servedEngines,
+  servedPackage,
 } from "@/lib/db/server-catalog";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import { manifestGrantRows } from "@/lib/provider-host/manifest-grants";
@@ -52,9 +54,12 @@ import {
   withDeclaredFields,
   withDeclaredRelative,
   withEngineRecord,
+  withStatementLanguageData,
 } from "../../../helpers/package-catalog";
 import { agentRailOfRecords } from "../../../helpers/bundled-agent-registry";
+import { acmetextData } from "../../../helpers/declared-agent-language";
 import { plantedSqlOverlay } from "../../../helpers/planted-sql-overlay";
+import { SCHEMA_MODEL } from "../../../helpers/server-level-package";
 import { publishedPackagesAdmitted, publishedServerCatalog } from "../../../helpers/planted-client-catalog";
 
 /** The showcase order the distribution states. */
@@ -64,14 +69,19 @@ const SHOWCASE_ORDER = readShowcaseOrder(
 
 /** The grants of an engine the browser reads, each Studio's grant from the engine's record. */
 const CLIENT_GRANT_KEYS = [
+  "agentCredential",
+  "agentCredentialRequired",
   "agentExecution",
   "agentReadings",
   "confirmExemptForms",
   "connectionFieldClasses",
   "decidesAlone",
+  "exposable",
   "maskingExemptColumns",
+  "readRootsRequired",
   "readsSqlText",
   "reviewedGrammar",
+  "serverLevelAtCatalogChoice",
   "sshTunnel",
   "statementLanguage",
   "writeReach",
@@ -80,6 +90,18 @@ const CLIENT_GRANT_KEYS = [
 afterEach(() => {
   forgetServerCatalog();
 });
+
+/**
+ * The reviewed grammar grant of `engine` flipped: none where its row reviewed its grammar, and its own statement grammar
+ * granted as reviewed where none did.
+ *
+ * @throws {Error} Naming the engine, for an engine whose grammar no row reviewed that states no grammar to grant.
+ */
+function flippedReview(engine: EngineRecord): ReviewedGrammarGrant {
+  if (engine.grants.reviewedGrammar) return { reviewedGrammar: false, reviewedStatementGrammar: null };
+  if (engine.statementGrammar === null) throw new Error(`${engine.id} states no grammar to grant as reviewed`);
+  return { reviewedGrammar: true, reviewedStatementGrammar: engine.statementGrammar };
+}
 
 describe("served client catalog", () => {
   test("the client catalog of a crafted catalog takes each record's client facts by reference and its grants member by member", () => {
@@ -102,7 +124,7 @@ describe("served client catalog", () => {
         agentExecution: !engine.grants.agentExecution,
         decidesAlone: !engine.grants.decidesAlone,
         readsSqlText: !engine.grants.readsSqlText,
-        reviewedGrammar: !engine.grants.reviewedGrammar,
+        ...flippedReview(engine),
         confirmExemptForms: Object.freeze([Object.freeze(["ACMECRAFTED", "FORM"])]),
       }),
     }));
@@ -121,9 +143,12 @@ describe("served client catalog", () => {
       const record = crafted.engines.get(engine.id);
       if (record === undefined) throw new Error(`no record of ${engine.id}`);
       expect(Object.keys(engine).sort()).toEqual([
+        "agentContainers",
         "agentRail",
         "client",
         "declaredCatalogCapture",
+        "declaredColumnValues",
+        "declaredObjectTree",
         "grants",
         "id",
         "presentation",
@@ -199,6 +224,126 @@ describe("served client catalog", () => {
         )?.declaredCatalogCapture,
     );
     expect(declaring).toEqual([true, false, false]);
+  });
+
+  test("an entry states that column values are declared exactly where the granted dialect declares their reading", () => {
+    const { engines, unavailable } = publishedServerCatalog();
+    const statedOf = (records: typeof engines) =>
+      clientCatalogOf(records, unavailable, () => null).engines.filter((entry) => entry.declaredColumnValues);
+    const declaring = [...engines.values()].filter(
+      ({ declaration }) => declaration.agent?.overlay?.dialect?.columnValues !== undefined,
+    );
+    expect(declaring.length).toBeGreaterThan(0);
+    expect(declaring.length).toBeLessThan(engines.size);
+    expect(statedOf(engines).map(({ id }) => id)).toEqual(declaring.map(({ id }) => id as string));
+    // A dialect no register row grants is read by nobody, so its reading counts for nothing.
+    const ungranted = declaring.map((record): [string, EngineRecord] => [
+      record.id as string,
+      { ...record, grants: { ...record.grants, statementLanguage: null } },
+    ]);
+    expect(statedOf(new Map(ungranted))).toEqual([]);
+  });
+
+  test("an entry states the object tree exactly where the engine's package offers it", () => {
+    const { engines, unavailable } = publishedServerCatalog();
+    const stated = clientCatalogOf(engines, unavailable, () => null).engines.map(
+      ({ id, declaredObjectTree }): [string, boolean] => [id, declaredObjectTree],
+    );
+    const offered = [...engines.values()].map((record): [string, boolean] => [
+      record.id as string,
+      servedPackage(record).manifest.calls.objects?.tree === "offered",
+    ]);
+    expect(stated).toEqual(offered);
+    // Both answers are among the published engines, one with an object model and no tree included.
+    expect(new Set(stated.map(([, tree]) => tree))).toEqual(new Set([true, false]));
+    const modelled = stated.filter(([id, tree]) => !tree && engines.get(id)?.client.objectModel !== null);
+    expect(modelled.length).toBeGreaterThan(0);
+  });
+
+  describe("what a question to the agent can be limited to", () => {
+    const DATABASE = { id: "catalog", label: "Database", labelPlural: "Databases" };
+    const SCHEMA = { id: "schema", label: "Schema", labelPlural: "Schemas" };
+    const words = ({ label, labelPlural }: typeof SCHEMA) => ({ label, labelPlural });
+    /** The entry of an engine whose object model is the planted one with `model` over it. */
+    const limited = (model: Record<string, unknown> | null) => {
+      const id = "acmelimited";
+      const manifest = admittedManifest(id, (declared) => {
+        if (model !== null) declared.objects = { ...structuredClone(SCHEMA_MODEL), ...model } as never;
+      });
+      const { engines } = composeServerCatalog([admittedFor(`${id}-package`, manifest)], [], STUDIO_GRANT_REGISTER);
+      return clientCatalogOf(engines, new Map(), () => null).engines[0]?.agentContainers;
+    };
+
+    test.each([
+      ["one level", { containerLevels: [SCHEMA] }, { levels: [words(SCHEMA)], reads: "all" }],
+      [
+        "two levels, the outer one first",
+        { containerLevels: [DATABASE, SCHEMA] },
+        { levels: [words(DATABASE), words(SCHEMA)], reads: "all" },
+      ],
+      ["no level", { containerLevels: [] }, null],
+      ["no object model", null, null],
+      [
+        "a session that reads its own container",
+        { containerLevels: [SCHEMA], agentWalkScope: { mode: "session-default" } },
+        { levels: [words(SCHEMA)], reads: "default" },
+      ],
+      ["a session that lists nothing", { containerLevels: [SCHEMA], agentWalkScope: { mode: "none" } }, null],
+    ])("%s", (_, model, stated) => {
+      expect(limited(model)).toEqual(stated as never);
+    });
+
+    test("the database of a connection that reaches a whole server is no level", () => {
+      const { engines, unavailable } = publishedServerCatalog();
+      const whole = clientCatalogOf(engines, unavailable, () => null).engines.flatMap(
+        ({ id, grants, agentContainers }) =>
+          grants.serverLevelAtCatalogChoice === null || agentContainers === null
+            ? []
+            : [{ id, grants, agentContainers }],
+      );
+      expect(whole.length).toBeGreaterThan(0);
+      for (const { id, grants, agentContainers } of whole) {
+        const labels = agentContainers.levels.map(({ label }) => label);
+        expect([id, labels.includes(grants.serverLevelAtCatalogChoice?.label ?? "")]).toEqual([id, false]);
+      }
+    });
+
+    test("every published engine states what the route takes a choice by, and nothing where that is nothing", () => {
+      const { engines, unavailable } = publishedServerCatalog();
+      const stated = clientCatalogOf(engines, unavailable, () => null).engines;
+      const limitOf = (id: string) => questionLimitOf(engines.get(id) as EngineRecord);
+      const without = (ids: readonly { readonly id: string }[]) => ids.map(({ id }) => id);
+      expect(without(stated.filter(({ agentContainers }) => agentContainers === null))).toEqual(
+        without(stated.filter(({ id }) => limitOf(id).kind === "none")),
+      );
+      expect(stated.some(({ id }) => limitOf(id).kind === "none")).toBe(true);
+      for (const { id, agentContainers } of stated) {
+        const limit = limitOf(id);
+        if (limit.kind === "none") continue;
+        const levels = limit.levels.map(({ label, labelPlural }) => ({ label, labelPlural }));
+        expect([id, agentContainers]).toEqual([id, { levels, reads: limit.reads }]);
+      }
+    });
+
+    test("an engine with levels whose requests Studio cannot read for names states nothing", () => {
+      const data = acmetextData("acmelimitedtext", "run_acmelimited_read");
+      const manifest = admittedManifest("acmeunread", (declared) => {
+        declared.objects = { ...structuredClone(SCHEMA_MODEL), containerLevels: [SCHEMA] } as never;
+        declared.agent = { statementLanguage: data.name };
+        withStatementLanguageData(declared, data);
+      });
+      const { engines } = composeServerCatalog(
+        [admittedFor("acmeunread-package", manifest)],
+        [],
+        STUDIO_GRANT_REGISTER,
+      );
+      const granted = [...engines].map(([id, record]): [string, EngineRecord] => [
+        id,
+        { ...record, grants: { ...record.grants, statementLanguage: data.name } },
+      ]);
+      expect(granted.map(([, record]) => record.statementLanguageData?.name)).toEqual([data.name]);
+      expect(clientCatalogOf(new Map(granted), new Map(), () => null).engines[0].agentContainers).toBeNull();
+    });
   });
 
   test("the client catalog composes each engine's rail words from the server's registry of client facets", () => {

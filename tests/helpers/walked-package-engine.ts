@@ -10,7 +10,7 @@
  */
 import type { CallContext, TreeAnswer, TreeRequest } from "@libredb/provider-sdk/calls";
 import type { ObjectKind } from "@libredb/provider-sdk/manifest";
-import type { RegisterGrants } from "@libredb/grant-register";
+import type { RegisterGrants } from "@/lib/grant-register";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import type { EngineConnection, EngineRecord, ServerCatalog } from "@/lib/db/server-catalog";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
@@ -35,7 +35,7 @@ function plantedKind(spec: ObjectKindSpec): ObjectKind {
  * scope and the kinds whose names its machine readers mask; every other required member at its absent value, and every
  * member the manifest may leave out left out where `capabilities` states none.
  */
-export function walkedModel(capabilities: ProviderCapabilities): Record<string, unknown> {
+function walkedModel(capabilities: ProviderCapabilities): Record<string, unknown> {
   const scope = capabilities.agentWalkScope;
   return {
     containerLevels: (capabilities.containerLevels ?? []).map(({ id, label, labelPlural }) => ({

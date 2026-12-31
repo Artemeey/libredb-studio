@@ -1,13 +1,13 @@
 # MCP server
 
-Studio serves the Model Context Protocol at `/api/mcp`, so an AI client of your own reads schemas and runs bounded, read-only statements, each in its engine's own language, on the connections an operator opts in.
+Studio serves the Model Context Protocol at `/api/mcp`, so an AI client of your own reads schemas and runs bounded, read-only statements, each in its engine's own language, on the connections an operator opts in, and, where the operator allows it, on the connections a user ticks for their own tokens.
 The database credentials stay on the server, and no answer carries them.
 Studio runs no model for MCP: the model runs in your client, so MCP needs no LLM provider.
 MCP is separate from Studio's in-app agent ([AGENT.md](./AGENT.md)); the two share the read-only execution path.
 
 ## Enabling it
 
-MCP is off by default and is set by four variables, read on every request:
+MCP is off by default and has four settings, read on every request:
 
 | Variable | What it sets |
 | --- | --- |
@@ -16,13 +16,19 @@ MCP is off by default and is set by four variables, read on every request:
 | `LIBREDB_MCP_TOKEN_LABEL` | Any non-empty value; the token signing key is derived from `JWT_SECRET` under it. |
 | `LIBREDB_MCP_TOKEN_TTL_DAYS` | How many days a token is valid, 1 to 365, 30 by default. |
 
-The npx launcher derives `LIBREDB_MCP_URL` from `--host` and `--port` when it is unset.
+Each is a variable of the environment, or a value an administrator saves on Admin, Settings, which needs server storage ([STORAGE.md](STORAGE.md)); a variable wins over a saved value and locks its field.
+On that page **Turn on** needs nothing else: with the switch it saves the address in your browser and a new label, unless you type others or they are set already.
+Where it saves either of them it needs a sign-in from the last ten minutes; **Turn off** never does.
+A program saves the same with `POST /api/admin/settings` ([API_DOCS.md](API_DOCS.md#saving-settings)).
+While `LIBREDB_MCP_URL` is neither set nor saved, a Studio started with `npx` uses the launcher's own address, made from `--host` and `--port`.
+While the settings store has not answered since the start, or the record found at the start is refused, Studio does not use that address: every token gets HTTP 401 and minting one answers 409.
 The Helm chart writes all four from `mcp.enabled`, `mcp.url`, `mcp.tokenLabel` and `mcp.tokenTtlDays`, and refuses to render with `mcp.enabled=true` and no URL or label.
-Governance mode, the Kubernetes access review and a sign-in mode other than `local` or `oidc` in `NEXT_PUBLIC_AUTH_PROVIDER` each hold MCP off, whatever the variables say.
+The desktop app listens on another port after every start, so an address saved there is wrong after the next start: save the new one, and every token made before stops working.
+Governance mode, the Kubernetes access review and a sign-in mode other than `local` or `oidc` in `NEXT_PUBLIC_AUTH_PROVIDER` each hold MCP off, whatever the settings say.
 
 ## Opting connections in
 
-MCP reaches seed connections only, and only those whose entry says `mcp: true` and whose `roles` admit the role of the caller's token:
+MCP reaches seed connections whose entry says `mcp: true` and whose `roles` admit the role of the caller's token, and a user's own connections ticked for MCP ([A user's own connections](#a-users-own-connections)):
 
 ```yaml
 version: "1"
@@ -42,26 +48,65 @@ connections:
 ```
 
 The opt-in is per connection; `defaults.mcp` is refused.
-The seed file refuses `mcp: true` on an engine whose record does not expose it to MCP clients, and on an engine whose record requires a read credential (`agentUser` and `agentPassword`) or read roots (`agentReadRoots`) the entry does not give.
+The seed file keeps `mcp: true` as written, also on an engine whose record does not expose it to MCP clients: `list_connections` lists such a connection with `unavailable`, and no MCP tool opens it.
+On an engine whose record requires a read credential (`agentUser` and `agentPassword`) or read roots (`agentReadRoots`) the entry does not give, an MCP tool refuses the connection when it opens it.
 Where a connection has an agent credential, MCP reads under it.
 Which engines are exposed, and which run statements for MCP clients, is in [DATABASE_PROVIDERS.md](./DATABASE_PROVIDERS.md); the seed fields are in [SEED_CONNECTIONS.md](./SEED_CONNECTIONS.md).
 
 A connection no MCP read can serve is still listed, with `unavailable` set to a sentence saying what an operator changes.
-After the seed file changes, a client reconnects to read the new tool list.
+After the seed file or a ticked connection changes, a client reconnects to read the new tool list.
+
+### A user's own connections
+
+A user who keeps connections in Studio's server storage can expose one to their own MCP tokens.
+The server allows it only while all of these hold, and `/settings/mcp` names each one that does not:
+
+- `LIBREDB_AI_ON_USER_CONNECTIONS` is `true`, in the environment or saved on **Admin, Settings**; it is off by default and takes the spellings `ALLOW_CUSTOM_CONNECTIONS` takes.
+  It is off too while Studio does not know its stored value, and the screen says that.
+- `STORAGE_PROVIDER` is `sqlite`, `libredb` or `postgres`, so the server holds the connection ([STORAGE.md](./STORAGE.md)).
+- Custom connections are on (`ALLOW_CUSTOM_CONNECTIONS`, [SEED_CONNECTIONS.md](./SEED_CONNECTIONS.md#custom-connections)).
+- None of the holds in [Enabling it](#enabling-it) applies.
+
+The switch only adds reach: MCP still needs the settings above.
+In the standalone app the user ticks Expose to MCP clients in the connection dialog's AI access panel; it is off by default.
+Editing a connection loads its own tick, and a save writes what the box shows; where no panel is drawn, as in the published library, an edit saves the tick as it was loaded.
+A duplicate starts unticked and keeps the source's agent credential.
+An import fills only a new connection; while a connection is being edited it fills nothing.
+It keeps the type, the environment, a name already typed, the read-only and object scan choices and the query timeout, clears every other field, the tick and the agent credential included, then fills the entry's fields and its SSL mode, and never sets the tick.
+A ticked connection is listed after the seeds, under the id `own:<id>`, to its owner's tokens alone: no other user's token lists or opens it, an admin's included.
+Every call reads the owner's stored connections again and checks the ticked ones as the agent does: the agent credential against its engine's form, each secret the server could not open, and the engine's grants.
+One that fails a check is still listed, with `unavailable` saying what keeps it from being read.
 
 ## Getting a token
 
-A signed-in user mints a token on the MCP settings screen, `/settings/mcp`, which also shows whether MCP is ready and, when it is not, which variable is wrong.
+A signed-in user mints a token on the MCP settings screen, `/settings/mcp`, which also shows whether MCP is ready and, when it is not, which setting is wrong.
 The screen calls `POST /api/mcp/token`, which:
 
-- mints only for a browser session signed in within the last ten minutes, and answers 403 otherwise;
+- mints only for a browser session signed in within the last ten minutes, and answers 403 otherwise; changing your own account does not count as a sign-in;
 - answers 409 with the configuration's problems while MCP is not ready;
 - records the mint in the audit log, then shows the token once.
 
-A token carries its owner's role at minting time and is valid until it expires or the label changes.
+The screen reads its status from `GET /api/mcp/token`, which reads the seed file and the caller's stored connections on each request.
+Its count of the connections a token reaches includes the user's own ticked connections while the server allows them.
+When a read fails the count is unknown, and the answer's problems name the read that failed, the seed file or the stored connections; the count sentence on the screen does not say which.
+
+A token carries its owner's role at minting time and is valid at most until it expires or the label or the address changes.
+Turning MCP off refuses every token, and turning it on again accepts the same ones.
+With OIDC sign-in it also names its owner's subject at the identity provider, and a token without one, such as one 2.3.0 or an earlier release minted, answers 401: mint another.
 Nothing about a token is stored, so there is no list of tokens and no per-token revocation.
-Changing `LIBREDB_MCP_TOKEN_LABEL` revokes every token at once.
-A token outlives a deleted or disabled account, so to offboard a person, stop them signing in, then change the label once ten minutes have passed.
+Changing the label or the address, in the environment or on Admin, Settings, ends every token; the MCP card asks before it saves such a change, and the preview of going back to a version and the panel for stored settings that are not in force say so too.
+A label that was used before makes its old, unexpired tokens work again, so choose a new one each time.
+Saving another address on the server replaces a saved label with a new one, unless the same save names a label.
+So does saving an address while none is in force, also the one from before.
+Saving another address or label there needs a sign-in from the last ten minutes.
+While a variable holds the label, Studio cannot replace it: an address that was used before accepts the unexpired tokens of its time again.
+Change the variable to end them.
+Another replica on the same store follows a saved change with the first request more than 5 seconds after its last check, and a token made there in the meantime stops working too.
+A replica that cannot reach the store keeps the label it has.
+With local sign-in it then answers 503 to every token; with OIDC sign-in it goes on accepting the old tokens until the store answers again.
+To end them at once, set the label's variable and restart.
+Without server storage, or with OIDC sign-in, a token outlives the person's removal, so to offboard one, stop them signing in, then change the label once ten minutes have passed.
+A token of an account in the server store ends sooner, at its next call once the account is deleted, disabled, given another role, has its password reset or has a passkey removed.
 A token is a bearer credential: give an https address unless Studio runs on the same computer.
 
 ## Tools
@@ -115,18 +160,25 @@ The plugin's [README](../plugins/libredb-studio/README.md) is its privacy statem
 
 | Status | Meaning |
 | --- | --- |
-| 200 `-32603` | `tools/list` answered with a JSON-RPC internal error: Studio cannot read its seed file; the server log says why. |
+| 200 `-32603` | `tools/list` answered with a JSON-RPC internal error: Studio cannot read its seed file, or the user's stored connections; the server log says why. |
 | 307 | A redirect to the sign-in page: the configured address is outside `/api`, so it is not the MCP address. |
 | 400 | A malformed request: invalid JSON, a batch, or a missing or invalid MCP protocol header. |
-| 401 | The token is missing, expired, revoked or minted for another address, or the configured address is not exactly `LIBREDB_MCP_URL`. |
+| 401 | The token is missing, expired, revoked or minted for another address, or the address in the client is not exactly the MCP address of the server. |
 | 403 | The request's `Origin`, or on a loopback bind its `Host`, is not allowed; a browser-based client needs its origin in `ALLOWED_ORIGINS`. |
-| 404 | MCP is off on that server, or the address is not its MCP address. |
+| 404 | MCP is off on that server, Studio does not know its stored switch, or the address is not its MCP address. |
 | 405 | A `GET` or `DELETE`: only `POST` is served. |
 | 413 | The request body is too large. |
 | 415 | The request is not JSON. |
 | 429 | The per-user rate limit is spent; wait as long as `Retry-After` says. |
 | 500 | `LIBREDB_MCP_ENABLED` has an unrecognized value, or the server has no version; the body names which. |
 | 503 | The account store cannot be read, so the token's owner cannot be checked. |
+
+A user's own connection that `list_connections` does not show is not ticked, is outside the call's `environment` filter, or the server does not allow user connections, which `/settings/mcp` names by condition.
+A token whose caller has no owner key on this server, such as one minted under another sign-in mode or issuer, lists none of the user's own connections.
+A ticked record without a text `id`, `type` or `name`, with an empty `id`, or with an `environment` or `database` that is not text, cannot be listed, so it is left out with a warning in the server log; so is a stored element that is not an object.
+A ticked id in the `seed:` namespace is an editable seed copy, never a user's connection, and is left out without a warning.
+Every other ticked connection that fails a check is listed, with its refusal as `unavailable`.
+Any other error of a check, and a store that cannot be read, fails the whole listing, seed connections included: `tools/list` answers the `-32603` above, every tool answers that the connection configuration could not be read, and the server log has a line.
 
 A tool answer that starts with "The database refused or failed the call:" carries the engine's own error.
 An answer saying a statement was refused before it was sent means nothing reached the database.

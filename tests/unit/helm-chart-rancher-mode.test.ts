@@ -61,7 +61,7 @@ interface RenderedManifest {
   };
 }
 
-function template(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function template(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const run = Bun.spawnSync(["helm", "template", RELEASE, CHART_DIR, "--namespace", NAMESPACE, ...args], {
     stdout: "pipe",
     stderr: "pipe",
@@ -160,6 +160,8 @@ describe("config.allowCustomConnections renders three-state", () => {
         "--set",
         "governance.enabled=true",
         "--set",
+        "governance.allowedEngines=postgres",
+        "--set",
         "config.allowCustomConnections=true",
         ...OIDC,
         "--set",
@@ -179,6 +181,23 @@ describe("config.allowCustomConnections renders three-state", () => {
       ],
       "config.allowCustomConnections",
     );
+  });
+});
+
+describe("config.aiOnUserConnections", () => {
+  test("true writes LIBREDB_AI_ON_USER_CONNECTIONS", () => {
+    expect(configMapData(["--set", "config.aiOnUserConnections=true"]).LIBREDB_AI_ON_USER_CONNECTIONS).toBe("true");
+  });
+
+  test("the default and false write nothing", () => {
+    expect(configMapData([])).not.toHaveProperty("LIBREDB_AI_ON_USER_CONNECTIONS");
+    expect(configMapData(["--set", "config.aiOnUserConnections=false"])).not.toHaveProperty(
+      "LIBREDB_AI_ON_USER_CONNECTIONS",
+    );
+  });
+
+  test("a string is refused by the schema", () => {
+    refused(["--set-string", "config.aiOnUserConnections=yes"], "/config/aiOnUserConnections");
   });
 });
 

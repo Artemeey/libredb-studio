@@ -32,6 +32,7 @@ import {
   transactionOffered,
   type UnansweredCall,
 } from "@/lib/api/editor-transaction";
+import { VALUE_ROWS } from "@/lib/api/page-rows";
 import { entryConsoleTarget } from "@/lib/api/session-target";
 import type { CachedSession } from "@/lib/db/factory";
 import {
@@ -58,7 +59,7 @@ import type { ConsoleSession } from "@/lib/provider-host/core/console";
 import type { HostCore } from "@/lib/provider-host/core/host-core";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, hostCore, installHostCore } from "@/lib/provider-host/instance";
-import type { DatabaseConnection, QueryResult } from "@/lib/types";
+import type { DatabaseConnection, JsonCellText, QueryResult } from "@/lib/types";
 import { createMockProvider, mockProviderSessions, statementTimeoutOf } from "../../../helpers/mock-provider";
 import { withHostPaging } from "../../../helpers/package-catalog";
 import { plantedSqlEngine } from "../../../helpers/planted-sql-engine";
@@ -203,7 +204,7 @@ describe("the transaction facade's calls", () => {
         await beginInTransaction(await sessions.console(fx.provider), false, callerOf(), now);
         await runInTransaction(
           await sessions.console(fx.provider),
-          { statement: "SELECT n FROM t", options: {}, scrub },
+          { statement: "SELECT n FROM t", options: {}, rows: VALUE_ROWS, scrub },
           callerOf(),
           now,
         );
@@ -412,12 +413,13 @@ describe("the transaction facade's calls", () => {
 
     const outcome = await runInTransaction(
       await sessions.console(fx.provider),
-      { statement: "SELECT n FROM t", params: [value], options: { limit: 100 }, scrub },
+      { statement: "SELECT n FROM t", params: [value], options: { limit: 100 }, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     const editor = await runEditorQuery(await sessions.console(plain), {
       statement: "SELECT n FROM t",
       options: { limit: 100 },
+      rows: VALUE_ROWS,
       signal: new AbortController().signal,
       route: ROUTE,
       scrub,
@@ -448,7 +450,7 @@ describe("the transaction facade's calls", () => {
       const controller = new AbortController();
       const running = runInTransaction(
         await sessions.console(fx.provider),
-        { statement: "UPDATE t SET n = 1", options: {}, scrub },
+        { statement: "UPDATE t SET n = 1", options: {}, rows: VALUE_ROWS, scrub },
         callerOf(controller.signal),
       );
       await statement.reached;
@@ -486,17 +488,17 @@ describe("the transaction facade's calls", () => {
 
     const failed = await runInTransaction(
       await sessions.console(fx.provider),
-      { statement: "UPDATE t SET n = 1", options: {}, scrub },
+      { statement: "UPDATE t SET n = 1", options: {}, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     const notSent = await runInTransaction(
       await pastDeadline(late.provider),
-      { statement: "SELECT 1", options: {}, scrub },
+      { statement: "SELECT 1", options: {}, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     const refused = await runInTransaction(
       await sessions.console(huge.provider),
-      { statement: "SELECT n FROM t LIMIT 5", options: {}, scrub },
+      { statement: "SELECT n FROM t LIMIT 5", options: {}, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
 
@@ -711,6 +713,7 @@ describe("the transaction facade on a provider package's session", () => {
       seen: [] as { request: unknown; ctx: CallContext; running: number }[],
       hold: undefined as (() => Promise<TransactionAnswer>) | undefined,
       fail: undefined as Error | undefined,
+      jsonTexts: undefined as Iterable<JsonCellText> | undefined,
     };
     const env = envReader([], () => undefined);
     const socketEgress: SocketEgress = { lookup: () => () => undefined };
@@ -720,8 +723,9 @@ describe("the transaction facade on a provider package's session", () => {
       execute: async (request, ctx) => {
         fx.seen.push({ request, ctx, running: entry.running });
         if (fx.fail !== undefined) throw fx.fail;
+        const source = rowsSource([{ name: "n", type: "int4" }], [[1], [2], [3]], 3);
         return {
-          results: [rowsSource([{ name: "n", type: "int4" }], [[1], [2], [3]], 3)],
+          results: [{ ...source, ...(fx.jsonTexts && { jsonTexts: fx.jsonTexts }) }],
           warnings: [],
           executionTimeMs: 5,
           // The session honours offset and applies the page it is sent.
@@ -808,12 +812,13 @@ describe("the transaction facade on a provider package's session", () => {
 
     const outcome = await runInTransaction(
       target,
-      { statement: "SELECT n FROM t", options: { limit: 2 }, scrub },
+      { statement: "SELECT n FROM t", options: { limit: 2 }, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     const editor = await runEditorQuery(target, {
       statement: "SELECT n FROM t",
       options: { limit: 2 },
+      rows: VALUE_ROWS,
       signal: new AbortController().signal,
       route: ROUTE,
       scrub,
@@ -848,7 +853,7 @@ describe("the transaction facade on a provider package's session", () => {
 
     const refused = await runInTransaction(
       target,
-      { statement: `SELECT n FROM t${" FOR SHARE".repeat(70)}`, options: { limit: 2 }, scrub },
+      { statement: `SELECT n FROM t${" FOR SHARE".repeat(70)}`, options: { limit: 2 }, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     expect(refused.kind).toBe("failed");
@@ -869,7 +874,7 @@ describe("the transaction facade on a provider package's session", () => {
 
     const outcome = await runInTransaction(
       target,
-      { statement: "SELECT n FROM t", options: { limit: 2 }, scrub },
+      { statement: "SELECT n FROM t", options: { limit: 2 }, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     expect(outcome.kind).toBe("answered");
@@ -882,11 +887,15 @@ describe("the transaction facade on a provider package's session", () => {
     });
     // A write that returns rows runs once, as written; at a non-zero offset it is refused before anything is sent.
     const write = "UPDATE t SET n = n + 1 RETURNING n";
-    const asWritten = await runInTransaction(target, { statement: write, options: { limit: 2 }, scrub }, callerOf());
+    const asWritten = await runInTransaction(
+      target,
+      { statement: write, options: { limit: 2 }, rows: VALUE_ROWS, scrub },
+      callerOf(),
+    );
     expect((asWritten as { body: { rows: unknown[] } }).body.rows).toHaveLength(3);
     const refused = await runInTransaction(
       target,
-      { statement: write, options: { limit: 2, offset: 2 }, scrub },
+      { statement: write, options: { limit: 2, offset: 2 }, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     expect(refused.kind).toBe("not-sent");
@@ -906,7 +915,7 @@ describe("the transaction facade on a provider package's session", () => {
     fx.fail = Object.freeze(new Error(message));
     const written = await runInTransaction(
       target,
-      { statement: "SELECT n FROM t", options: { limit: 2 }, scrub },
+      { statement: "SELECT n FROM t", options: { limit: 2 }, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     expect(written.kind).toBe("failed");
@@ -916,11 +925,28 @@ describe("the transaction facade on a provider package's session", () => {
     fx.fail = new Error(message);
     const asWritten = await runInTransaction(
       target,
-      { statement: "SELECT n FROM t LIMIT 1", options: { limit: 2 }, scrub },
+      { statement: "SELECT n FROM t LIMIT 1", options: { limit: 2 }, rows: VALUE_ROWS, scrub },
       callerOf(),
     );
     expect(asWritten.kind).toBe("failed");
     expect(((asWritten as { error: unknown }).error as Error).message).toBe(message);
+  });
+
+  test("a statement inside a package's transaction whose JSON texts fail while Studio walks them is a failed statement, with the session state read after it", async () => {
+    const { fx, target } = packageTransactional();
+    fx.state = "in-transaction";
+    const thrown = new Error(marker());
+    fx.jsonTexts = {
+      [Symbol.iterator](): never {
+        throw thrown;
+      },
+    };
+    const failed = await runInTransaction(
+      target,
+      { statement: "SELECT n FROM t", options: { limit: 2 }, rows: VALUE_ROWS, scrub },
+      callerOf(),
+    );
+    expect(failed).toEqual({ kind: "failed", error: thrown, sessionState: "in-transaction" });
   });
 
   test("a package transaction call Studio stopped waiting for stays counted on the entry until the call it stopped waiting for settled", async () => {

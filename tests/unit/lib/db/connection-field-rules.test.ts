@@ -12,14 +12,16 @@ import type { EngineRecord } from "@/lib/db/server-catalog";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import {
   agentCredentialStandIn,
+  compileHostReading,
   connectionFieldRefusal,
   connectionFieldRuleRefusal,
+  readHostName,
   requiredSecretOf,
 } from "@/lib/db/connection-field-rules";
 import type { DatabaseConnection } from "@/lib/types";
 import { servingCommittedPackages } from "../../../helpers/committed-package-catalog";
 import { admittedFor, admittedManifest, type EditableEngine } from "../../../helpers/package-catalog";
-import { valueImportClosure, valueImportsOf } from "../../../helpers/value-import-closure";
+import { valueImportClosure } from "../../../helpers/value-import-closure";
 
 const MODULE = "src/lib/db/connection-field-rules.ts";
 
@@ -47,9 +49,8 @@ describe("src/lib/db/connection-field-rules.ts", () => {
     expect(
       closure.modules.filter((path) => path.startsWith("src/components/") || path === "src/lib/db-ui-config.ts"),
     ).toEqual([]);
-    // No provider module of its own: it reads the rules its caller hands it, so what it reaches beyond itself is the
-    // storage classification alone, which says which fields are secrets.
-    expect(valueImportsOf(MODULE).filter((path) => path.startsWith("src/lib/db/providers/"))).toEqual([]);
+    // It reads the rules its caller hands it, so what it reaches beyond itself is the storage classification alone,
+    // which says which fields are secrets.
     expect([...closure.modules].sort()).toEqual([MODULE, "src/lib/storage/secret-fields.ts"]);
   });
 
@@ -282,5 +283,29 @@ describe("src/lib/db/connection-field-rules.ts", () => {
       fieldRules: { user: { required: "Enter the user." } },
     };
     expect(standsIn(grants("pair"), { agentUser, agentPassword }, userRequired)).toEqual(none);
+  });
+});
+
+describe("the host a declared host reading names", () => {
+  const REFUSAL = "Enter an account name.";
+
+  test("is built from the text the form's pattern matched alone, never keeping the rest of the text", () => {
+    // An unanchored form: the text after the match would follow the host the template writes.
+    const reading = compileHostReading({
+      forms: [{ pattern: { source: "^([a-z0-9-]+)\\.cloud", flags: "" }, host: "$1.cloud.vendor.example" }],
+      refusal: REFUSAL,
+    }) as NonNullable<ReturnType<typeof compileHostReading>>;
+    expect(readHostName(reading, "acct.cloud.attacker.example")).toBe("acct.cloud.vendor.example");
+    expect(readHostName(reading, " ACCT.cloud ")).toBe("acct.cloud.vendor.example");
+    expect(readHostName(reading, "acct.elsewhere")).toBeNull();
+  });
+
+  test("puts each group in as String.prototype.replace writes it, an unmatched group as nothing", () => {
+    const reading = compileHostReading({
+      forms: [{ pattern: { source: "^(?:https://)?([a-z0-9-]+)(\\.cn)?$", flags: "" }, host: "$1.vendor.example$2" }],
+      refusal: REFUSAL,
+    }) as NonNullable<ReturnType<typeof compileHostReading>>;
+    expect(readHostName(reading, "https://acct.cn")).toBe("acct.vendor.example.cn");
+    expect(readHostName(reading, "acct")).toBe("acct.vendor.example");
   });
 });

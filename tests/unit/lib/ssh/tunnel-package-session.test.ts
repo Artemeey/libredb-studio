@@ -1,5 +1,5 @@
 import "../../../setup";
-import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "events";
 import type { OpenContext } from "@libredb/provider-sdk/calls";
@@ -44,8 +44,16 @@ class MockSSHClient extends EventEmitter {
 
   end() {
     this.ended = true;
+    if (endFailure !== null) throw endFailure;
+  }
+
+  destroy() {
+    return this;
   }
 }
+
+/** The error the next SSH client's `end` throws once it has ended, when a case sets one. */
+let endFailure: Error | null = null;
 
 /** Every SSH client the pool asked for, in order. */
 const clients: MockSSHClient[] = [];
@@ -124,9 +132,10 @@ function askedFor(count: number): Promise<void> {
   return new Promise((resolve) => askWaiters.push({ count, resolve }));
 }
 
-const { clearProviderCache, getOrCreateEditorSession, getOrCreateMetadataSession, removeProvider } = await import(
-  "@/lib/db/factory"
-);
+const { clearProviderCache, getOrCreateEditorSession, getOrCreateMetadataSession, removeProvider, withOneShotTunnel } =
+  await import("@/lib/db/factory");
+const { logger } = await import("@/lib/logger");
+const { withheldErrorMessage } = await import("@/lib/db/operations/provider-text");
 const { forgetServerCatalog } = await import("@/lib/db/server-catalog");
 const { createHostCore } = await import("@/lib/provider-host/core/host-core");
 const { installHostCore } = await import("@/lib/provider-host/instance");
@@ -185,6 +194,7 @@ afterEach(async () => {
   asked = 0;
   askWaiters.length = 0;
   failure = null;
+  endFailure = null;
 });
 
 /** The connection under test, at `db.internal:5432` through `bastion.example.com`, with generated secrets. */
@@ -253,6 +263,157 @@ describe("a package session's forward", () => {
     expect(servers).toHaveLength(1);
     expect(servers[0]?.closed).toBe(true);
     expect(clients[0]?.ended).toBe(true);
+  });
+});
+
+/**
+ * A forward whose close fails: the SSH client's `end` throws. Each teardown logs the failure and goes on, so the error a
+ * caller is answered is the one that says why its session did not open, or what its work answered.
+ */
+describe("a package session's forward whose close fails", () => {
+  /** The warnings logged while `run` ran, as message and context. */
+  async function warned(run: () => Promise<unknown>): Promise<unknown[][]> {
+    const warn = spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      await run();
+      return warn.mock.calls.map((call) => [...call]);
+    } finally {
+      warn.mockRestore();
+    }
+  }
+
+  test("an open the package fails is answered its own failure, and the forward's failed close is logged", async () => {
+    connectionId = `package-forward-${randomUUID()}`;
+    failure = new Error(randomUUID());
+    endFailure = new Error(randomUUID());
+    let answered: unknown;
+
+    const logged = await warned(async () => {
+      const opened = getOrCreateEditorSession(record(), engine, ADMIN).catch((error: unknown) => error);
+      await askedFor(1);
+      bastionAnswers();
+      answered = await opened;
+    });
+
+    expect((answered as Error).message).toContain(failure.message);
+    expect(clients[0]?.ended).toBe(true);
+    expect(logged).toEqual([
+      [
+        "[DB] Error closing the SSH tunnel of a provider that did not open",
+        { connectionId, error: expect.any(String) },
+      ],
+    ]);
+  });
+
+  test("a forward's failed close whose text holds the connection's password is logged withheld", async () => {
+    connectionId = `package-forward-${randomUUID()}`;
+    const connection = { ...record(), agentPassword: randomUUID() };
+    failure = new Error(randomUUID());
+    endFailure = new Error(`close failed: ${connection.password}`);
+
+    const logged = await warned(async () => {
+      const opened = getOrCreateEditorSession(connection, engine, ADMIN).catch((error: unknown) => error);
+      await askedFor(1);
+      bastionAnswers();
+      await opened;
+    });
+
+    expect(logged).toEqual([
+      [
+        "[DB] Error closing the SSH tunnel of a provider that did not open",
+        { connectionId, error: `ProviderTextWithheldError: ${withheldErrorMessage("Error")}` },
+      ],
+    ]);
+    expect(JSON.stringify(logged)).not.toContain(connection.password as string);
+  });
+
+  test("a forward's failed close whose text holds the SSH tunnel's password is logged as written", async () => {
+    connectionId = `package-forward-${randomUUID()}`;
+    const connection = record();
+    failure = new Error(randomUUID());
+    endFailure = new Error(`close failed: ${connection.sshTunnel?.password}`);
+
+    const logged = await warned(async () => {
+      const opened = getOrCreateEditorSession(connection, engine, ADMIN).catch((error: unknown) => error);
+      await askedFor(1);
+      bastionAnswers();
+      await opened;
+    });
+
+    // The scrub holds only the values a provider receives, and core keeps the tunnel's secrets (`providerReceives`).
+    expect(logged).toEqual([
+      [
+        "[DB] Error closing the SSH tunnel of a provider that did not open",
+        { connectionId, error: String(endFailure) },
+      ],
+    ]);
+  });
+
+  test("a removal whose forward fails to close logs the failure and settles", async () => {
+    connectionId = `package-forward-${randomUUID()}`;
+    const opened = getOrCreateEditorSession(record(), engine, ADMIN);
+    await askedFor(1);
+    bastionAnswers();
+    await opened;
+    endFailure = new Error(randomUUID());
+
+    const logged = await warned(() => removeProvider(connectionId));
+
+    expect(clients[0]?.ended).toBe(true);
+    expect(logged).toEqual([
+      [
+        `Error closing SSH tunnel for ${connectionId}`,
+        { connectionId, error: expect.stringContaining("AggregateError") },
+      ],
+    ]);
+  });
+
+  test("a one-shot forward that fails to close leaves the work's answer, and its error, as they were", async () => {
+    connectionId = `package-forward-${randomUUID()}`;
+    const answer = randomUUID();
+    const thrown = new Error(randomUUID());
+    const results: unknown[] = [];
+    /** `work` in a one-shot scope whose forward fails to close, its answer or its error pushed to `results`. */
+    const scoped = async (work: () => Promise<unknown>) => {
+      clients.length = 0;
+      endFailure = new Error(randomUUID());
+      const answered = withOneShotTunnel(record(), work).catch((error: unknown) => error);
+      await new Promise((resolve) => setImmediate(resolve));
+      bastionAnswers();
+      results.push(await answered);
+    };
+
+    const logged = await warned(async () => {
+      await scoped(() => Promise.resolve(answer));
+      await scoped(() => Promise.reject(thrown));
+    });
+
+    expect(results).toEqual([answer, thrown]);
+    expect(logged).toEqual([
+      ["[DB] Error closing a one-shot SSH tunnel", { connectionId, error: expect.any(String) }],
+      ["[DB] Error closing a one-shot SSH tunnel", { connectionId, error: expect.any(String) }],
+    ]);
+  });
+
+  test("a one-shot forward's failed close whose text holds the connection's password is logged withheld", async () => {
+    connectionId = `package-forward-${randomUUID()}`;
+    const connection = { ...record(), agentPassword: randomUUID() };
+    endFailure = new Error(`close failed: ${connection.password}`);
+
+    const logged = await warned(async () => {
+      const answered = withOneShotTunnel(connection, () => Promise.resolve(randomUUID()));
+      await askedFor(1);
+      bastionAnswers();
+      await answered;
+    });
+
+    expect(logged).toEqual([
+      [
+        "[DB] Error closing a one-shot SSH tunnel",
+        { connectionId, error: `ProviderTextWithheldError: ${withheldErrorMessage("Error")}` },
+      ],
+    ]);
+    expect(JSON.stringify(logged)).not.toContain(connection.password as string);
   });
 });
 

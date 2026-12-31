@@ -55,8 +55,6 @@ function sandboxWith(fixture: string): string {
   sandboxes.push(sandbox);
   cpSync(path.join(root, "tests/run-tests.ts"), path.join(sandbox, "tests/run-tests.ts"));
   cpSync(path.join(root, "tests/runner"), path.join(sandbox, "tests/runner"), { recursive: true });
-  // Discovery reads the workspace package layout from this module (packages/README.md).
-  cpSync(path.join(root, "scripts/workspace-packages.mjs"), path.join(sandbox, "scripts/workspace-packages.mjs"));
   mkdirSync(path.join(sandbox, "tests/unit"), { recursive: true });
   // writeFileSync, not Bun.write: Bun.write returns a promise, and leaving it
   // unawaited let the runner start against a file that was still empty. bun then
@@ -70,7 +68,7 @@ function runInSandbox(
   sandbox: string,
   selectors: string[] = ["tests/unit/fixture.test.ts"],
   env: Record<string, string | undefined> = withoutRequirements(),
-): { exitCode: number; stdout: string; stderr: string } {
+): { exitCode: number | null; stdout: string; stderr: string } {
   const result = Bun.spawnSync([process.execPath, "tests/run-tests.ts", ...selectors], { cwd: sandbox, env });
   return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
@@ -353,7 +351,7 @@ async function runWithAReaderThatLeaves(
   return { exitCode, firstChunk: new TextDecoder().decode(value), stderr };
 }
 
-function runRunner(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function runRunner(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const result = Bun.spawnSync([process.execPath, RUNNER, ...args], { cwd: root });
   return {
     exitCode: result.exitCode,
@@ -409,23 +407,6 @@ describe("the test runner, end to end", () => {
 
     expect(exitCode).toBe(2);
     expect(stderr).toContain("--parallel");
-  });
-
-  test("a workspace package's test runs with the root's, and the run names both roots", () => {
-    const sandbox = sandboxWith('import { expect, test } from "bun:test";\ntest("root", () => expect(1).toBe(1));\n');
-    mkdirSync(path.join(sandbox, "packages/planted/tests"), { recursive: true });
-    writeFileSync(path.join(sandbox, "packages/planted/package.json"), '{ "name": "@libredb/planted" }\n');
-    writeFileSync(
-      path.join(sandbox, "packages/planted/tests/a.test.ts"),
-      'import { expect, test } from "bun:test";\ntest("package", () => expect(2).toBe(2));\n',
-    );
-
-    const { exitCode, stdout } = runInSandbox(sandbox, []);
-
-    expect(exitCode).toBe(0);
-    expect(stdout).toContain("2 files from tests/ and packages/*/tests/");
-    expect(stdout).toContain("packages/planted/tests/a.test.ts");
-    expect(stdout).toContain("2 files: 2 passed");
   });
 
   test("a failing test file makes the runner exit 1 and prints the child's own failure output", () => {
@@ -592,12 +573,13 @@ describe("the test runner, end to end", () => {
 
   test("a file that registers no test but prints a count line is still a failure", () => {
     // Measured on 1.4.2 before the counts came from the junit report: this was PASS, exit 0.
+    // Since Bun 1.5.0 such a file writes a report that counts no test, where 1.4 wrote none.
     const sandbox = sandboxWith('console.log(" 1 pass");\n');
     const { exitCode, stdout, stderr } = runInSandbox(sandbox);
 
     expect(exitCode, `runner stderr: ${stderr}`).toBe(1);
     expect(stdout).toContain("FAIL");
-    expect(stdout).toContain("wrote no test report");
+    expect(stdout).toContain("registered no test");
   });
 
   test("a test that prints a whole summary on stderr and then exits 0 cannot turn the file green", () => {
@@ -946,7 +928,7 @@ describe("the test runner, end to end", () => {
 
     const first = runInSandbox(sandbox, ["--shard=1/2", "--coverage", `--coverage-dir=${at("s1")}`]);
     expect(first.exitCode).toBe(0);
-    expect(first.stdout).toContain("2 files, shard 1 of 2 of 3 from tests/ and packages/*/tests/");
+    expect(first.stdout).toContain("2 files, shard 1 of 2 of 3 from tests/");
     const second = runInSandbox(sandbox, ["--shard=2/2", "--coverage", `--coverage-dir=${at("s2")}`]);
     expect(second.exitCode).toBe(0);
     expect(readFileSync(at("s2/shard-2-of-2.txt"), "utf8")).toBe("tests/unit/second.test.ts\n");

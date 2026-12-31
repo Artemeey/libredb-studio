@@ -4,6 +4,7 @@ import { logger } from "@/lib/logger";
 import { derivedSigningKey } from "@/lib/config/auth-env";
 import { getBasePath } from "@/lib/config/base-path";
 import { AuthConfigError } from "@/lib/auth-errors";
+import { configuredHosts } from "@/lib/api/origin-check";
 import { readTrustProxyHeaders } from "@/lib/security/config";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -132,6 +133,10 @@ let cachedConfig: client.Configuration | null = null;
 let cacheExpiry = 0;
 const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 
+/**
+ * The provider's discovery document as openid-client's Configuration, cached for five minutes per process, so a sign-in
+ * does not fetch `/.well-known/openid-configuration` each time. A changed provider setting reaches Studio within that.
+ */
 export async function discoverProvider(oidcConfig?: OIDCConfig): Promise<client.Configuration> {
   const now = Date.now();
   if (cachedConfig && now < cacheExpiry) {
@@ -378,6 +383,13 @@ export async function decryptState(token: string): Promise<OIDCState> {
 
 // ─── Public Origin (reverse proxy / PaaS) ──────────────────────────────────
 
+let warnedUnlistedForwardedHost = false;
+
+/** Test seam: clears the warn-once latch so each case observes a fresh process. */
+export function resetOidcOriginWarnings(): void {
+  warnedUnlistedForwardedHost = false;
+}
+
 /** Read the browser-facing Studio URL and return its origin for use with withBasePath(). */
 export function readOidcPublicOrigin(): string | undefined {
   const configured = process.env.OIDC_PUBLIC_URL?.trim();
@@ -427,9 +439,26 @@ export function getPublicOrigin(request: Request): string {
     : undefined;
   const proto = forwardedProto === "http" || forwardedProto === "https" ? forwardedProto : null;
 
+  const requestHost = request.headers.get("host")?.trim();
+  if (forwardedHost && !warnedUnlistedForwardedHost) {
+    const allowedHosts = configuredHosts();
+    const normalizedForwarded = forwardedHost.toLowerCase();
+    if (
+      allowedHosts.length > 0 &&
+      normalizedForwarded !== requestHost?.toLowerCase() &&
+      !allowedHosts.includes(normalizedForwarded)
+    ) {
+      warnedUnlistedForwardedHost = true;
+      logger.warn(
+        "Derived OIDC redirect origin from X-Forwarded-Host outside ALLOWED_ORIGINS; set OIDC_PUBLIC_URL to pin the public origin.",
+        { route: "oidc", forwardedHost },
+      );
+    }
+  }
+
   const candidates = [
     [forwardedHost, "https"],
-    [request.headers.get("host")?.trim(), requestUrl.protocol === "https:" ? "https" : "http"],
+    [requestHost, requestUrl.protocol === "https:" ? "https" : "http"],
   ] as const;
 
   for (const [host, fallbackProto] of candidates) {
@@ -448,8 +477,10 @@ export function getPublicOrigin(request: Request): string {
 
 /**
  * Build the OIDC provider's logout URL.
- * Auth0: /v2/logout?client_id=...&returnTo=...
- * Generic: use the discovered end_session_endpoint.
+ * Auth0, recognised by an issuer host on auth0.com: /v2/logout?client_id=...&returnTo=...
+ * Zitadel, recognised by a role claim that names `zitadel` (its project-roles URN), not by host: /oidc/v1/end_session.
+ * Generic: the discovered end_session_endpoint. A provider that advertises none, such as Google, makes openid-client
+ * throw, so the answer is null and logout ends Studio's session only.
  * `idTokenHint` is added as `id_token_hint` on the Zitadel and generic end-session paths; Auth0's /v2/logout takes
  * no such parameter, so its URL stays the same.
  */

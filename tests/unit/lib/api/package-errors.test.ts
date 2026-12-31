@@ -18,6 +18,7 @@ import { type CallRefusal, callRefusalSentence } from "@libredb/provider-sdk/cal
 import { createErrorResponse } from "@/lib/api/errors";
 import {
   isPackageFailure,
+  notePackageBound,
   PACKAGE_DEFECT_PREFIX,
   packageAnswers,
   packageFailureAnswer,
@@ -27,6 +28,7 @@ import {
 import {
   PROVIDER_ERROR_KEY,
   PROVIDER_ERROR_KINDS,
+  PROVIDER_ERROR_POSITION_KEY,
   PROVIDER_PROFILE_DENY_CODES,
   type ProviderErrorKind,
   providerError,
@@ -57,6 +59,7 @@ import { errorCode, errorKind, errorOutcome } from "@/lib/db/error-record";
 import { PROVIDER_TEXT_WITHHELD } from "@/lib/db/operations/provider-text";
 import type { EngineRecord } from "@/lib/db/server-catalog";
 import { providerTextScrub } from "@/lib/db/operations/provider-text";
+import { appendedBoundNote } from "@/lib/db/utils/query-limiter";
 import { logger } from "@/lib/logger";
 import { HOST_DEFECT_PREFIX, HostDefectError, refusalError } from "@/lib/provider-host/access";
 import type { DatabaseConnection } from "@/lib/types";
@@ -111,7 +114,7 @@ function errorLines(run: () => void): string[] {
   }
 }
 
-describe("packageFailureAnswer", () => {
+describe("control 3.43: packageFailureAnswer", () => {
   test("packageFailureAnswer answers a Studio failure as itself, a package's host defect as its defect on both grants, and a package's open failure as a not-sent connection error by grant", () => {
     const studioRefusal = new StudioOffsetRefusal(randomUUID());
     const studioDefect = refused([{ rule: "request-scope-not-offered", pointer: "/scope" }]);
@@ -545,7 +548,7 @@ describe("packageFailureAnswer", () => {
   });
 });
 
-describe("a provider package's raised kind", () => {
+describe("control 3.43: a provider package's raised kind", () => {
   /** A Studio instance of each provider kind's class, whose code and kind the answer of that kind must have. */
   const STUDIO_CLASS: Readonly<Record<ProviderErrorKind, () => Error>> = {
     database: () => new DatabaseError("d"),
@@ -569,6 +572,8 @@ describe("a provider package's raised kind", () => {
   };
   /** The kinds whose record may claim not-sent. */
   const NOT_SENT = new Set<ProviderErrorKind>(["transaction-lost", "refused-before-send"]);
+  /** The kinds answered not-sent whatever the call: those, and an offset refusal, whose class says it. */
+  const ANSWERED_NOT_SENT = new Set<ProviderErrorKind>([...NOT_SENT, "offset-unsupported"]);
   const sentence = (call: string, code: string) =>
     `The provider package's ${call} failed (${code}); the server's log holds its words.`;
 
@@ -642,6 +647,74 @@ describe("a provider package's raised kind", () => {
     expect([withheld.message, Object.hasOwn(withheld, "fixStatement")]).toEqual([words, false]);
   });
 
+  test("the position a package's query error states is answered as a place in the request's text, only where a row grants its words, and never for a statement no request wrote", async () => {
+    const written = "\nSELECT nocol FROM t";
+    const sent = "SELECT nocol FROM t LIMIT 501";
+    const raised = () =>
+      providerError("query", { message: `no such column ${randomUUID()}`, position: sent.indexOf("nocol") + 1 });
+    const answerOf = (engine: EngineRecord, error: unknown) => answered(engine, "execute", error).answer as QueryError;
+
+    const granted = answerOf(GRANTED, notePackageBound(raised(), written, sent));
+    const response = createErrorResponse(granted, { route: ROUTE, scrub, logged: true });
+    const body = await parseResponseJSON<Record<string, unknown>>(response as Response);
+    expect([response.status, body.code, body.details]).toEqual([
+      400,
+      "QUERY_ERROR",
+      { position: written.indexOf("nocol") + 1 },
+    ]);
+
+    // Studio's sentence carries nothing the package chose.
+    expect(answerOf(CODE_ONLY, notePackageBound(raised(), written, sent)).position).toBeUndefined();
+    // No text of the request's was named, as for a read the data profile composed.
+    expect(answerOf(GRANTED, raised()).position).toBeUndefined();
+    // One error thrown for two statements keeps nothing of the first.
+    const again = raised();
+    notePackageBound(again, written, sent);
+    expect(answerOf(GRANTED, notePackageBound(again, "SELECT 1", "SELECT 2")).position).toBeUndefined();
+  });
+
+  test("the position a package states on a statement it refused before sending is answered as a query error's is, with not-sent", async () => {
+    const written = "\nSELECT nocol FROM t";
+    const sent = "SELECT nocol FROM t LIMIT 501";
+    const refused = providerError("refused-before-send", { message: "the package's words", outcome: "not-sent" });
+    // Set by hand: SDK 0.11.0's `providerError` takes a position on a query error alone.
+    Object.defineProperty(refused, PROVIDER_ERROR_POSITION_KEY, { value: sent.indexOf("nocol") + 1 });
+    notePackageBound(refused, written, sent);
+
+    const granted = answered(GRANTED, "execute", refused).answer;
+    expect(granted).toBeInstanceOf(RefusedBeforeSendError);
+    const response = createErrorResponse(granted, { route: ROUTE, scrub, logged: true });
+    const body = await parseResponseJSON<Record<string, unknown>>(response as Response);
+    expect([response.status, body.code, body.kind, body.outcome, body.details]).toEqual([
+      400,
+      "QUERY_ERROR",
+      "refused-before-send",
+      "not-sent",
+      { position: written.indexOf("nocol") + 1 },
+    ]);
+    expect((answered(CODE_ONLY, "execute", refused).answer as QueryError).position).toBeUndefined();
+  });
+
+  test("a fault a package places at a word of the request's own is not blamed on the clause Studio added, though the clause holds that word", () => {
+    const written = "SELECT id, LIMIT FROM t";
+    const sent = `${written} LIMIT 501`;
+    const message = 'syntax error at or near "LIMIT"';
+    const own = providerError("query", { message, position: sent.indexOf("LIMIT") + 1 });
+    expect(notePackageBound(own, written, sent)).toBe(own);
+    const added = providerError("query", { message, position: sent.lastIndexOf("LIMIT") + 1 });
+    expect((notePackageBound(added, written, sent) as Error).message).toBe(
+      `${message} ${appendedBoundNote("LIMIT 501")}`,
+    );
+  });
+
+  test("Studio's own failure, and an error whose message is no string, are answered as themselves, with no note", () => {
+    const own = new QueryError('syntax error at or near "LIMIT"');
+    const wordless = Object.assign(new Error(), { message: 7 });
+    for (const error of [own, wordless]) {
+      expect(notePackageBound(error, "SELECT * FROM", "SELECT * FROM LIMIT 501")).toBe(error);
+    }
+  });
+
   test("a package's error of each provider kind answers that kind's class and code on open and execute, by grant", () => {
     const engineCode = `E${randomUUID().slice(0, 8)}`;
     // A SQLSTATE and an engine code that are a form of the connection's password, dropped on a granted engine.
@@ -658,7 +731,7 @@ describe("a provider package's raised kind", () => {
         const granted = engine === GRANTED;
         for (const call of ["open", "execute"] as const) {
           const { answer, lines } = answered(engine, call, thrown);
-          const outcome = call === "open" || NOT_SENT.has(kind) ? "not-sent" : "unknown";
+          const outcome = call === "open" || ANSWERED_NOT_SENT.has(kind) ? "not-sent" : "unknown";
           const database = answer instanceof DatabaseError;
           expect({
             kind,
@@ -803,7 +876,7 @@ describe("a provider package's raised kind", () => {
   });
 });
 
-describe("packageStatementFailure", () => {
+describe("control 3.43: packageStatementFailure", () => {
   /** What `packageStatementFailure` answers for `error` of `engine`, and the error lines it logged. */
   function statementAnswer(engine: EngineRecord, error: unknown): { answered: unknown; lines: string[] } {
     let answered: unknown;
@@ -898,7 +971,7 @@ describe("packageAnswers", () => {
   });
 });
 
-describe("packageWarnings", () => {
+describe("control 3.43: packageWarnings", () => {
   test("answers nothing for no warning, and Studio's sentence naming the count for one, logged once", () => {
     const warn = spyOn(logger, "warn").mockImplementation(() => undefined);
     spies.push(warn);

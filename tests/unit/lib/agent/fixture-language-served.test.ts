@@ -30,10 +30,9 @@
  */
 import { afterAll, afterEach, beforeAll, expect, mock, test } from "bun:test";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import {
   type CallContext,
   encodedRowBytes,
@@ -43,7 +42,6 @@ import {
   type ProviderModule,
 } from "@libredb/provider-sdk/calls";
 import type { StatementLanguageData } from "@libredb/provider-sdk/manifest";
-import { createLocalWorld } from "@workflow/world-local";
 import { notReviewedSentence } from "@/lib/agent/agent-manifest";
 import { forgetHeldSnapshots } from "@/lib/agent/context-snapshot";
 import { agentLanguageMcpFacets, MODULE_MCP_TOOLS } from "@/lib/agent/languages/mcp";
@@ -52,15 +50,13 @@ import type { AgentModel } from "@/lib/agent/model-adapter";
 import type { AgentRunEvent } from "@/lib/agent/types";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
-import { languageDataSha256 } from "@/lib/db/language-digest";
+import { languageDataSha256 } from "@libredb/provider-sdk/digests";
 import { admitDeclaredRequest } from "@libredb/provider-sdk/manifest";
 import { engineAuthor } from "@/lib/db/operations/provider-text";
 import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import { McpConnectionContext } from "@/lib/mcp/context";
 import { databaseContentNotice } from "@/lib/mcp/output";
-import type { McpStatementInput } from "@/lib/mcp/tools/run-statement";
-import { runStatement } from "@/lib/mcp/tools/run-statement";
 import {
   mcpStatementArm,
   mcpStatementSurface,
@@ -71,12 +67,14 @@ import { type BootAdmission, bootAdmission, PROVIDER_IMPORT_DEADLINE_MS } from "
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
 import { MANIFEST_FILE_NAME } from "@/lib/provider-host/provider-artifact";
+import { listedCapture } from "../../../helpers/captured-inventory";
 import { readFixture } from "../../../../scripts/out-of-tree-acceptance";
 import { configureAgentModel, restoreAgentModel } from "../../../helpers/agent-model-env";
 import { mcpPackageLanguageRow, offByOneByte } from "../../../helpers/agent-package-catalog";
 import { pinMcpTestEnvironment, resetMcpTestState, writeSeedFile } from "../../../helpers/mcp-fixtures";
 import { packageRow } from "../../../helpers/package-catalog";
 import { placeOutOfTreeFixture } from "../../../helpers/out-of-tree-fixture";
+import { runArmStatement } from "../../../helpers/run-arm-statement";
 import { removeScratch, scratchDirectory } from "../../../helpers/provider-artifacts";
 import {
   answersProse,
@@ -86,8 +84,11 @@ import {
   scriptedModel,
 } from "../../../isolated/fixtures/agent-scripted-model";
 import { workflowAvailability } from "../../../helpers/bundled-agent-registry";
+import { ledgerFolder, localWorldAt, releaseLedgerFolders } from "../../../helpers/local-world";
 
 pinMcpTestEnvironment();
+// The fixture refuses a handle denied file access, so an administrator opens it only where the server grants it.
+process.env.LIBREDB_ADMIN_FILE_ACCESS = "full";
 const SESSION = { role: "admin" as const, username: "admin", iat: 1_700_000_000 };
 const realAuth = { ...(await import("@/lib/auth")) };
 mock.module("@/lib/auth", () => ({
@@ -95,8 +96,8 @@ mock.module("@/lib/auth", () => ({
   getSession: mock(async () => SESSION),
   readSession: mock(async () => ({ kind: "authenticated", session: SESSION })),
 }));
-const ledger = fs.mkdtempSync(path.join(os.tmpdir(), "fixture-language-served-"));
-const world = createLocalWorld({ dataDir: ledger, recoverActiveRuns: false });
+const ledger = ledgerFolder("fixture-language-served-");
+const world = localWorldAt(ledger);
 /** The model the drive builds, set by the agent case; null outside a drive. */
 let model: Promise<AgentModel> | null = null;
 const realRunStore = { ...(await import("@/lib/agent/run-store")) };
@@ -190,7 +191,7 @@ afterEach(async () => {
 });
 
 const savedSeedPath = process.env.SEED_CONFIG_PATH;
-afterAll(() => {
+afterAll(async () => {
   restoreAgentModel();
   if (savedSeedPath === undefined) delete process.env.SEED_CONFIG_PATH;
   else process.env.SEED_CONFIG_PATH = savedSeedPath;
@@ -198,7 +199,7 @@ afterAll(() => {
   forgetHostCore();
   removeScratch(providers);
   removeScratch(seeds);
-  fs.rmSync(ledger, { recursive: true, force: true });
+  expect(await releaseLedgerFolders()).toEqual([]);
 });
 
 /** The query route's answer to `statement` on the seed connection, asking to be confirmed when `confirmation` says so. */
@@ -217,11 +218,14 @@ async function gate(statement: string, confirmation: "ask") {
 /** The language's MCP statement tool's answer to `request` on the seed connection, called by an admin. */
 async function mcp(request: string) {
   const arm = mcpStatementArm(tool);
-  const args = arm.inputSchema.parse({ connection_id: CONNECTION_ID, [arm.argument]: request });
-  return runStatement(arm, args as McpStatementInput, {
-    context: new McpConnectionContext({ username: SESSION.username, role: SESSION.role }),
-    signal: new AbortController().signal,
-  });
+  return runArmStatement(
+    arm,
+    { connection_id: CONNECTION_ID, [arm.argument]: request },
+    {
+      context: new McpConnectionContext({ username: SESSION.username, role: SESSION.role }),
+      signal: new AbortController().signal,
+    },
+  );
 }
 
 test("the out-of-tree fixture's own language, granted by a planted row, is served on the confirmation gate, in agent mode and on MCP with no composer change", async () => {
@@ -279,8 +283,7 @@ test("the out-of-tree fixture's own language, granted by a planted row, is serve
   expect(kinds.indexOf("context-captured")).toBeLessThan(kinds.indexOf("tool-completed"));
   expect(kinds).not.toContain("context-unavailable");
   // The run grounds on the fixture's tree: its inventory is the names the store holds, each of the fixture's kind.
-  const captured = events.find((event) => event.kind === "context-captured");
-  const snapshot = captured?.kind === "context-captured" ? captured.snapshot : undefined;
+  const snapshot = (await listedCapture(events))?.snapshot;
   expect(snapshot?.readVia).toBe("provider-inventory");
   expect(snapshot?.objects.map((object) => [object.name, object.kind])).toEqual(
     fixture.acceptance.tree.names.map((name) => [name, fixture.objectKind]),
@@ -363,8 +366,7 @@ test("with the row's digest off by one byte it is served on none", async () => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        mode: "agent",
-        workflowType: "investigation",
+        permission: "read-data",
         objective: "Which names does the store hold?",
         connectionId: CONNECTION_ID,
       }),

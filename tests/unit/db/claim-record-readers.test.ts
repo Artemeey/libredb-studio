@@ -5,12 +5,12 @@
  * declaration.
  *
  * Studio's review of each policy, MCP and connection claim and of the statement language claim, and the two host review
- * records, is the grant register, `@libredb/grant-register`, and no longer a record of core: no module but the grant
- * reader loads the register, by an import declaration, a side-effect import, a re-export, an `export *`, a dynamic
- * `import()` or a `require()` of its package name, a subpath of it or a relative path into packages/grant-register/,
- * while a type-only import or export, which loads nothing, passes. One module is listed by path with the two subpaths
+ * records, is the grant register, `@/lib/grant-register`, and no longer a record of core: no module but the grant
+ * reader and the register's own loads the register, by an import declaration, a side-effect import, a re-export, an
+ * `export *`, a dynamic `import()` or a `require()` of its module path, a subpath of it or a relative path into
+ * src/lib/grant-register/, while a type-only import or export, which loads nothing, passes. One module is listed by path with the two subpaths
  * it may load, `REGISTER_FORM_READERS`: the providers lock format, which reads a lock entry's grant by the register's
- * schema and row reader (`@libredb/grant-register/parse` and its `register.schema.json`), neither of which holds a row. The grant reader imports none of the records whose
+ * schema and row reader (`@/lib/grant-register/parse` and its `register.schema.json`), neither of which holds a row. The grant reader imports none of the records whose
  * rows moved there, `MOVED_TO_REGISTER`, and no module of `MOVED_FROM_MODULES` exports one; `STUDIO_CLAIM_RECORDS`, the
  * table form the grant reader once composed from the register's legacy rows, is among them, since every engine is now
  * granted against its own row by one call.
@@ -36,7 +36,8 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { parseSources } from "../../../scripts/typescript-syntax.mjs";
 
 const ROOT = path.resolve(import.meta.dir, "../../..");
 
@@ -80,9 +81,9 @@ const MOVED_FROM_MODULES: readonly string[] = [
   "src/lib/db/claim-grants",
 ];
 
-/** The grant register's package name, and its directory in this repository. */
-const GRANT_REGISTER_PACKAGE = "@libredb/grant-register";
-const GRANT_REGISTER_DIRECTORY = "packages/grant-register";
+/** The grant register's module path, and its directory in this repository. */
+const GRANT_REGISTER_MODULE = "@/lib/grant-register";
+const GRANT_REGISTER_DIRECTORY = "src/lib/grant-register";
 
 /**
  * The modules that load the register's form but no row of it, each with the subpaths it may load and the reason; any
@@ -92,7 +93,7 @@ const REGISTER_FORM_READERS: Readonly<
   Record<string, { readonly subpaths: readonly string[]; readonly reason: string }>
 > = {
   "src/lib/provider-host/providers-lock-format.ts": {
-    subpaths: [`${GRANT_REGISTER_PACKAGE}/parse`, `${GRANT_REGISTER_PACKAGE}/register.schema.json`],
+    subpaths: [`${GRANT_REGISTER_MODULE}/parse`, `${GRANT_REGISTER_MODULE}/register.schema.json`],
     reason:
       "reads a lock entry's grant by the register's row schema and reader, which hold no row (an operator package's grant is its lock entry's)",
   },
@@ -101,6 +102,13 @@ const REGISTER_FORM_READERS: Readonly<
 interface SourceText {
   readonly path: string;
   readonly text: string;
+}
+
+/** The trees of `files`, each read as TSX when its path ends in `.tsx` and as TypeScript otherwise, from one parse. */
+function parseFiles(files: readonly SourceText[]): Promise<ts.SourceFile[]> {
+  return parseSources(
+    files.map((file) => ({ ...file, kind: file.path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS })),
+  );
 }
 
 /** Every `.ts` and `.tsx` file under `directory`, a repository path, read as text. */
@@ -151,55 +159,57 @@ const CATALOG_READ_COMMAND_SHAPED_READERS: Readonly<Record<string, string>> = {
 };
 
 /** Each read `file` makes of a member named `member`, as `<file> reads <member>`, once per file. */
-function memberReads(file: SourceText, member: string): string[] {
+async function memberReads(file: SourceText, member: string): Promise<string[]> {
   if (!file.text.includes(member)) return [];
-  const source = ts.createSourceFile(
-    file.path,
-    file.text,
-    ts.ScriptTarget.Latest,
-    true,
-    file.path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-  );
+  const [source] = await parseFiles([file]);
+  return memberReadsIn(file, source, member);
+}
+
+/** Each read the parsed `file` makes of a member named `member`, as `memberReads` names it. */
+function memberReadsIn(file: SourceText, source: ts.SourceFile, member: string): string[] {
   let reads = false;
   const visit = (node: ts.Node): void => {
     if (ts.isPropertyAccessExpression(node) && node.name.text === member) reads = true;
     else if (
       ts.isElementAccessExpression(node) &&
-      ts.isStringLiteralLike(node.argumentExpression) &&
+      ts.isStringLiteralLikeNode(node.argumentExpression) &&
       node.argumentExpression.text === member
     )
       reads = true;
     else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
       const key = node.propertyName ?? node.name;
-      if ((ts.isIdentifier(key) || ts.isStringLiteral(key)) && key.text === member) reads = true;
+      if (key !== undefined && (ts.isIdentifier(key) || ts.isStringLiteral(key)) && key.text === member) reads = true;
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(source);
   return reads ? [`${file.path} reads ${member}`] : [];
 }
 
 /** Each read of a member named `member` in `files` that no module of `readers` makes. */
-function memberReaders(
+async function memberReaders(
   files: readonly SourceText[],
   member: string,
   readers: Readonly<Record<string, string>>,
-): string[] {
-  return files.filter((file) => !Object.hasOwn(readers, file.path)).flatMap((file) => memberReads(file, member));
+): Promise<string[]> {
+  // A file that does not hold the name reads nothing, as `memberReads` answers, so only the others are parsed.
+  const read = files.filter((file) => !Object.hasOwn(readers, file.path) && file.text.includes(member));
+  const sources = await parseFiles(read);
+  return read.flatMap((file, index) => memberReadsIn(file, sources[index], member));
 }
 
 /** Each read of a member named `agentReadings` in `files` that no module of `AGENT_READINGS_READERS` makes. */
-function agentReadingsReaders(files: readonly SourceText[]): string[] {
+function agentReadingsReaders(files: readonly SourceText[]): Promise<string[]> {
   return memberReaders(files, AGENT_READINGS, AGENT_READINGS_READERS);
 }
 
 /**
- * Whether `specifier`, written in `file`, names the grant register: its package name or a subpath of it, or a relative
+ * Whether `specifier`, written in `file`, names the grant register: its module path or a subpath of it, or a relative
  * specifier resolving into its directory; a subpath `REGISTER_FORM_READERS` lists for `file` is passed over.
  */
 function namesGrantRegister(file: string, specifier: string): boolean {
   if (REGISTER_FORM_READERS[file]?.subpaths.includes(specifier) === true) return false;
-  if (specifier === GRANT_REGISTER_PACKAGE || specifier.startsWith(`${GRANT_REGISTER_PACKAGE}/`)) return true;
+  if (specifier === GRANT_REGISTER_MODULE || specifier.startsWith(`${GRANT_REGISTER_MODULE}/`)) return true;
   if (!specifier.startsWith(".")) return false;
   const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), specifier));
   return resolved === GRANT_REGISTER_DIRECTORY || resolved.startsWith(`${GRANT_REGISTER_DIRECTORY}/`);
@@ -210,14 +220,13 @@ function namesGrantRegister(file: string, specifier: string): boolean {
  * `export *`, or a dynamic `import()` or `require()` of a string naming it. A type-only import or export, `import type`,
  * an import whose every named binding is `type`, or `export type`, loads nothing and is passed over.
  */
-function importsGrantRegister(file: SourceText): boolean {
-  const source = ts.createSourceFile(
-    file.path,
-    file.text,
-    ts.ScriptTarget.Latest,
-    true,
-    file.path.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-  );
+async function importsGrantRegister(file: SourceText): Promise<boolean> {
+  const [source] = await parseFiles([file]);
+  return importsGrantRegisterIn(file, source);
+}
+
+/** Whether the parsed `file` loads the grant register, as `importsGrantRegister` answers. */
+function importsGrantRegisterIn(file: SourceText, source: ts.SourceFile): boolean {
   let imports = false;
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -225,7 +234,7 @@ function importsGrantRegister(file: SourceText): boolean {
       const bindings = clause?.namedBindings;
       const typeOnly =
         clause !== undefined &&
-        (clause.isTypeOnly ||
+        (clause.phaseModifier === ts.SyntaxKind.TypeKeyword ||
           (clause.name === undefined &&
             bindings !== undefined &&
             ts.isNamedImports(bindings) &&
@@ -246,26 +255,38 @@ function importsGrantRegister(file: SourceText): boolean {
         node.expression.kind === ts.SyntaxKind.ImportKeyword ||
         (ts.isIdentifier(node.expression) && node.expression.text === "require");
       const argument = node.arguments[0];
-      if (loads && argument !== undefined && ts.isStringLiteralLike(argument)) {
+      if (loads && argument !== undefined && ts.isStringLiteralLikeNode(argument)) {
         if (namesGrantRegister(file.path, argument.text)) imports = true;
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(source);
   return imports;
 }
 
-/** Each module of `files` but the grant reader that loads the grant register, as `<file> imports the grant register`. */
-function grantRegisterImporters(files: readonly SourceText[]): string[] {
-  return files
-    .filter((file) => file.path !== GRANT_READER && importsGrantRegister(file))
+/**
+ * Each module of `files` but the grant reader and the register's own that loads the grant register, as
+ * `<file> imports the grant register`.
+ */
+async function grantRegisterImporters(files: readonly SourceText[]): Promise<string[]> {
+  const read = files.filter(
+    (file) => file.path !== GRANT_READER && !file.path.startsWith(`${GRANT_REGISTER_DIRECTORY}/`),
+  );
+  const sources = await parseFiles(read);
+  return read
+    .filter((file, index) => importsGrantRegisterIn(file, sources[index]))
     .map((file) => `${file.path} imports the grant register`);
 }
 
 /** Whether `file` declares an exported variable named `name`, by a TypeScript parse of its statements. */
-function exportsName(file: SourceText, name: string): boolean {
-  const source = ts.createSourceFile(file.path, file.text, ts.ScriptTarget.Latest, true);
+async function exportsName(file: SourceText, name: string): Promise<boolean> {
+  const [source] = await parseSources([file]);
+  return exportsNameIn(source, name);
+}
+
+/** Whether the parsed `source` declares an exported variable named `name`, as `exportsName` answers. */
+function exportsNameIn(source: ts.SourceFile, name: string): boolean {
   return source.statements.some(
     (statement) =>
       ts.isVariableStatement(statement) &&
@@ -275,8 +296,8 @@ function exportsName(file: SourceText, name: string): boolean {
 }
 
 /** The names `file`'s import declarations bind by name from any module, a type-only one included. */
-function importedNames(file: SourceText): string[] {
-  const source = ts.createSourceFile(file.path, file.text, ts.ScriptTarget.Latest, true);
+async function importedNames(file: SourceText): Promise<string[]> {
+  const [source] = await parseSources([file]);
   return source.statements.flatMap((statement) => {
     const bindings = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings : undefined;
     if (bindings === undefined || !ts.isNamedImports(bindings)) return [];
@@ -284,98 +305,106 @@ function importedNames(file: SourceText): string[] {
   });
 }
 
-describe("the claim record readers", () => {
-  test("only the grant reader imports the grant register, and the scan finds each way a module could import it", () => {
+describe("control 3.49: the claim record readers", () => {
+  test("only the grant reader imports the grant register, and the scan finds each way a module could import it", async () => {
     const files = [...sourceFiles("src"), ...sourceFiles("vscode-extension/src")];
 
-    expect(grantRegisterImporters(files)).toEqual([]);
+    expect(await grantRegisterImporters(files)).toEqual([]);
     // Vacuity: the grant reader itself imports the register.
     const grantReader = files.find((file) => file.path === GRANT_READER);
     if (grantReader === undefined) throw new Error(`${GRANT_READER} is not in the source read`);
-    expect(importsGrantRegister(grantReader)).toBe(true);
+    expect(await importsGrantRegister(grantReader)).toBe(true);
 
     const planted = (file: string, text: string) => grantRegisterImporters([{ path: file, text }]);
     const imports = (file: string) => [`${file} imports the grant register`];
     // An import declaration, a side-effect import, a re-export, an export *, a dynamic import and a require, by the
-    // package's name, a subpath of it or a relative path into its directory.
-    expect(planted("src/lib/a.ts", 'import { readGrantRegister } from "@libredb/grant-register";')).toEqual(
+    // module path, a subpath of it or a relative path into its directory.
+    expect(await planted("src/lib/a.ts", 'import { readGrantRegister } from "@/lib/grant-register";')).toEqual(
       imports("src/lib/a.ts"),
     );
-    expect(planted("src/lib/a.ts", 'import register from "@libredb/grant-register";')).toEqual(imports("src/lib/a.ts"));
-    expect(planted("src/lib/a.ts", 'import * as register from "@libredb/grant-register";')).toEqual(
+    expect(await planted("src/lib/a.ts", 'import register from "@/lib/grant-register";')).toEqual(
       imports("src/lib/a.ts"),
     );
-    expect(planted("src/lib/a.ts", 'import "@libredb/grant-register";')).toEqual(imports("src/lib/a.ts"));
+    expect(await planted("src/lib/a.ts", 'import * as register from "@/lib/grant-register";')).toEqual(
+      imports("src/lib/a.ts"),
+    );
+    expect(await planted("src/lib/a.ts", 'import "@/lib/grant-register";')).toEqual(imports("src/lib/a.ts"));
     expect(
-      planted("src/lib/a.ts", 'import { type GrantRegister, LEGACY_KEY } from "@libredb/grant-register";'),
+      await planted("src/lib/a.ts", 'import { type GrantRegister, LEGACY_KEY } from "@/lib/grant-register";'),
     ).toEqual(imports("src/lib/a.ts"));
-    expect(planted("src/lib/a.ts", 'import schema from "@libredb/grant-register/register.schema.json";')).toEqual(
+    expect(await planted("src/lib/a.ts", 'import schema from "@/lib/grant-register/register.schema.json";')).toEqual(
       imports("src/lib/a.ts"),
     );
-    expect(planted("src/lib/a.ts", 'export { LEGACY_KEY } from "@libredb/grant-register";')).toEqual(
+    expect(await planted("src/lib/a.ts", 'export { LEGACY_KEY } from "@/lib/grant-register";')).toEqual(
       imports("src/lib/a.ts"),
     );
-    expect(planted("src/lib/a.ts", 'export * from "@libredb/grant-register";')).toEqual(imports("src/lib/a.ts"));
-    expect(planted("src/lib/a.ts", 'export * as register from "@libredb/grant-register";')).toEqual(
+    expect(await planted("src/lib/a.ts", 'export * from "@/lib/grant-register";')).toEqual(imports("src/lib/a.ts"));
+    expect(await planted("src/lib/a.ts", 'export * as register from "@/lib/grant-register";')).toEqual(
       imports("src/lib/a.ts"),
     );
-    expect(planted("src/lib/a.ts", 'const register = await import("@libredb/grant-register");')).toEqual(
+    expect(await planted("src/lib/a.ts", 'const register = await import("@/lib/grant-register");')).toEqual(
       imports("src/lib/a.ts"),
     );
-    expect(planted("src/lib/a.ts", 'const register = require("@libredb/grant-register");')).toEqual(
+    expect(await planted("src/lib/a.ts", 'const register = require("@/lib/grant-register");')).toEqual(
       imports("src/lib/a.ts"),
+    );
+    expect(await planted("src/lib/db/a.ts", 'import rows from "../grant-register/register.json";')).toEqual(
+      imports("src/lib/db/a.ts"),
     );
     expect(
-      planted("src/lib/db/a.ts", 'import rows from "../../../packages/grant-register/src/register.json";'),
-    ).toEqual(imports("src/lib/db/a.ts"));
-    expect(
-      planted("vscode-extension/src/backend/a.ts", 'import { readGrantRegister } from "@libredb/grant-register";'),
+      await planted("vscode-extension/src/backend/a.ts", 'import { readGrantRegister } from "@/lib/grant-register";'),
     ).toEqual(imports("vscode-extension/src/backend/a.ts"));
 
-    // Not imports: a type-only import or export in every form, another package whose name begins the same, a relative
-    // path outside the directory, a string that is no specifier, a comment, and the grant reader itself.
+    // Not imports: a type-only import or export in every form, another module whose path begins the same, a relative
+    // path outside the directory, a string that is no specifier, a comment, the grant reader itself and the register's own modules.
     expect(
-      planted(
+      await planted(
         "src/lib/a.ts",
         [
-          'import type { GrantRegister } from "@libredb/grant-register";',
-          'import type * as register from "@libredb/grant-register";',
-          'import { type GrantRegister as G, type RegisterGrants } from "@libredb/grant-register";',
-          'export type { GrantRegister } from "@libredb/grant-register";',
-          'export { type RegisterGrants } from "@libredb/grant-register";',
-          'import { readGrantRegisterFake } from "@libredb/grant-register-elsewhere";',
-          'import { other } from "../../packages/grant-register-elsewhere/src/index";',
-          'const name = "@libredb/grant-register";',
-          '// import { readGrantRegister } from "@libredb/grant-register";',
+          'import type { GrantRegister } from "@/lib/grant-register";',
+          'import type * as register from "@/lib/grant-register";',
+          'import { type GrantRegister as G, type RegisterGrants } from "@/lib/grant-register";',
+          'export type { GrantRegister } from "@/lib/grant-register";',
+          'export { type RegisterGrants } from "@/lib/grant-register";',
+          'import { readGrantRegisterFake } from "@/lib/grant-register-elsewhere";',
+          'import { other } from "./grant-register-elsewhere/index";',
+          'const name = "@/lib/grant-register";',
+          '// import { readGrantRegister } from "@/lib/grant-register";',
         ].join("\n"),
       ),
     ).toEqual([]);
-    expect(planted(GRANT_READER, 'import { readGrantRegister } from "@libredb/grant-register";')).toEqual([]);
+    expect(await planted(GRANT_READER, 'import { readGrantRegister } from "@/lib/grant-register";')).toEqual([]);
+    expect(await planted(`${GRANT_REGISTER_DIRECTORY}/index.ts`, 'import committed from "./register.json";')).toEqual(
+      [],
+    );
 
     // A listed form reader loads its subpaths and nothing else of the register; another module loading them counts.
     const [formReader] = Object.keys(REGISTER_FORM_READERS);
     if (formReader === undefined) throw new Error("REGISTER_FORM_READERS lists no module");
-    expect(planted(formReader, 'import { registerRefusals } from "@libredb/grant-register/parse";')).toEqual([]);
-    expect(planted(formReader, 'import { readGrantRegister } from "@libredb/grant-register";')).toEqual(
+    expect(await planted(formReader, 'import { registerRefusals } from "@/lib/grant-register/parse";')).toEqual([]);
+    expect(await planted(formReader, 'import { readGrantRegister } from "@/lib/grant-register";')).toEqual(
       imports(formReader),
     );
-    expect(planted("src/lib/a.ts", 'import { registerRefusals } from "@libredb/grant-register/parse";')).toEqual(
+    expect(await planted("src/lib/a.ts", 'import { registerRefusals } from "@/lib/grant-register/parse";')).toEqual(
       imports("src/lib/a.ts"),
     );
   }, 60_000);
 
-  test("the grant reader imports no claim record whose rows moved to the grant register", () => {
+  test("the grant reader imports no claim record whose rows moved to the grant register", async () => {
     const grantReader = { path: GRANT_READER, text: readFileSync(path.join(ROOT, GRANT_READER), "utf8") };
-    const imported = importedNames(grantReader);
+    const imported = await importedNames(grantReader);
 
     expect(imported.filter((name) => MOVED_TO_REGISTER.includes(name))).toEqual([]);
     const modules = MOVED_FROM_MODULES.map((recordModule) => {
       const file = `${recordModule}.ts`;
       return { path: file, text: readFileSync(path.join(ROOT, file), "utf8") };
     });
+    const sources = await parseSources(modules);
     expect(
-      modules.flatMap((file) =>
-        MOVED_TO_REGISTER.filter((name) => exportsName(file, name)).map((name) => `${file.path} exports ${name}`),
+      modules.flatMap((file, index) =>
+        MOVED_TO_REGISTER.filter((name) => exportsNameIn(sources[index], name)).map(
+          (name) => `${file.path} exports ${name}`,
+        ),
       ),
     ).toEqual([]);
     // Vacuity: the parse reads the grant reader's named imports, the body connection fields among them, and each
@@ -383,46 +412,50 @@ describe("the claim record readers", () => {
     expect(imported).toContain("BODY_CONNECTION_FIELDS");
     const grantReaderModule = modules.find((file) => file.path === GRANT_READER);
     if (grantReaderModule === undefined) throw new Error(`${GRANT_READER} is not among the modules read`);
-    expect(exportsName(grantReaderModule, "STUDIO_GRANT_REGISTER")).toBe(true);
+    expect(await exportsName(grantReaderModule, "STUDIO_GRANT_REGISTER")).toBe(true);
     expect(
-      importedNames({ path: "src/lib/a.ts", text: 'import { WRITE_REACH as reach } from "./compatibility";' }),
+      await importedNames({ path: "src/lib/a.ts", text: 'import { WRITE_REACH as reach } from "./compatibility";' }),
     ).toEqual(["WRITE_REACH"]);
     expect(
-      exportsName({ path: "src/lib/db/a.ts", text: "export const WRITE_REACH = Object.freeze({});" }, "WRITE_REACH"),
+      await exportsName(
+        { path: "src/lib/db/a.ts", text: "export const WRITE_REACH = Object.freeze({});" },
+        "WRITE_REACH",
+      ),
     ).toBe(true);
   });
 
-  test("the agent readings member is read only by the grant reader, the claim projection and the readers of an engine record's grant, and the scan finds each way a module could read it", () => {
+  test("the agent readings member is read only by the grant reader, the claim projection and the readers of an engine record's grant, and the scan finds each way a module could read it", async () => {
     const files = [...sourceFiles("src"), ...sourceFiles("vscode-extension/src")];
 
-    expect(agentReadingsReaders(files)).toEqual([]);
+    expect(await agentReadingsReaders(files)).toEqual([]);
     // Vacuity: each listed reader reads the member. The generated claim requests module declared it too until LibreDB,
     // the last engine with a declaration, moved into its provider package (#3182): it declares no engine's request
     // since, and goes with the legacy machinery in M18a (backlog PP398).
     for (const reader of Object.keys(AGENT_READINGS_READERS)) {
       const file = files.find((candidate) => candidate.path === reader);
       if (file === undefined) throw new Error(`${reader} is not in the source read`);
-      expect(memberReads(file, AGENT_READINGS)).toEqual([`${reader} reads ${AGENT_READINGS}`]);
+      // oxlint-disable-next-line no-await-in-loop -- each case is asserted in turn, so a failure names its own case.
+      expect(await memberReads(file, AGENT_READINGS)).toEqual([`${reader} reads ${AGENT_READINGS}`]);
     }
 
     const planted = (text: string) => agentReadingsReaders([{ path: "src/lib/agent/a.ts", text }]);
     const read = [`src/lib/agent/a.ts reads ${AGENT_READINGS}`];
     // A property access, optional or not, a string element access and a binding pattern key are reads.
-    expect(planted(`ENGINE_FACETS.postgres.${AGENT_READINGS}.length;`)).toEqual(read);
-    expect(planted(`engineFacetsFor(type)?.${AGENT_READINGS};`)).toEqual(read);
+    expect(await planted(`ENGINE_FACETS.postgres.${AGENT_READINGS}.length;`)).toEqual(read);
+    expect(await planted(`engineFacetsFor(type)?.${AGENT_READINGS};`)).toEqual(read);
     // A read of the engine record's grant outside the listed readers is refused like any other.
-    expect(planted(`servedEngineRecord(type).grants.${AGENT_READINGS};`)).toEqual(read);
-    expect(planted(`row["${AGENT_READINGS}"];`)).toEqual(read);
-    expect(planted(`row[\`${AGENT_READINGS}\`];`)).toEqual(read);
-    expect(planted(`const { ${AGENT_READINGS} } = row;`)).toEqual(read);
-    expect(planted(`const { ${AGENT_READINGS}: offered } = row;`)).toEqual(read);
-    expect(planted(`const { "${AGENT_READINGS}": offered } = row;`)).toEqual(read);
-    expect(planted(`function offered({ ${AGENT_READINGS} }: EngineFacets) { return ${AGENT_READINGS}; }`)).toEqual(
-      read,
-    );
+    expect(await planted(`servedEngineRecord(type).grants.${AGENT_READINGS};`)).toEqual(read);
+    expect(await planted(`row["${AGENT_READINGS}"];`)).toEqual(read);
+    expect(await planted(`row[\`${AGENT_READINGS}\`];`)).toEqual(read);
+    expect(await planted(`const { ${AGENT_READINGS} } = row;`)).toEqual(read);
+    expect(await planted(`const { ${AGENT_READINGS}: offered } = row;`)).toEqual(read);
+    expect(await planted(`const { "${AGENT_READINGS}": offered } = row;`)).toEqual(read);
+    expect(
+      await planted(`function offered({ ${AGENT_READINGS} }: EngineFacets) { return ${AGENT_READINGS}; }`),
+    ).toEqual(read);
     // Not reads: an object literal key, a type member key, a string such as a log line, a comment, and another member.
     expect(
-      planted(
+      await planted(
         [
           `const row = { ${AGENT_READINGS}: ["health"] };`,
           `const quoted = { "${AGENT_READINGS}": [] };`,
@@ -435,11 +468,11 @@ describe("the claim record readers", () => {
       ),
     ).toEqual([]);
     // A file that does not hold the name is not read at all, and a listed reader is passed over.
-    expect(planted("row.maintenance;")).toEqual([]);
-    expect(agentReadingsReaders([{ path: GRANT_READER, text: `row.${AGENT_READINGS};` }])).toEqual([]);
+    expect(await planted("row.maintenance;")).toEqual([]);
+    expect(await agentReadingsReaders([{ path: GRANT_READER, text: `row.${AGENT_READINGS};` }])).toEqual([]);
   }, 60_000);
 
-  test("the overlay's command-shaped catalog read request is read only by the claim projection, and its grant only by the grant reader and the catalog read's admission, and the scan finds each way a module could read either", () => {
+  test("the overlay's command-shaped catalog read request is read only by the claim projection, and its grant only by the grant reader and the catalog read's admission, and the scan finds each way a module could read either", async () => {
     const files = [...sourceFiles("src"), ...sourceFiles("vscode-extension/src")];
     const scans = [
       [COMMAND_SHAPED, COMMAND_SHAPED_READERS],
@@ -447,12 +480,14 @@ describe("the claim record readers", () => {
     ] as const;
 
     for (const [member, readers] of scans) {
-      expect(memberReaders(files, member, readers)).toEqual([]);
+      // oxlint-disable-next-line no-await-in-loop -- each case is asserted in turn, so a failure names its own case.
+      expect(await memberReaders(files, member, readers)).toEqual([]);
       // Vacuity: each listed reader reads the member.
       for (const reader of Object.keys(readers)) {
         const file = files.find((candidate) => candidate.path === reader);
         if (file === undefined) throw new Error(`${reader} is not in the source read`);
-        expect(memberReads(file, member)).toEqual([`${reader} reads ${member}`]);
+        // oxlint-disable-next-line no-await-in-loop -- each case is asserted in turn, so a failure names its own case.
+        expect(await memberReads(file, member)).toEqual([`${reader} reads ${member}`]);
       }
     }
     // No overlay of the source read requests the claim since Elasticsearch's and OpenSearch's, the two that did, moved
@@ -463,19 +498,20 @@ describe("the claim record readers", () => {
         .map((file) => file.path),
     ).toEqual([]);
 
+    /* oxlint-disable no-await-in-loop -- each case is asserted in turn, so a failure names its own case. */
     for (const [member, readers] of scans) {
       const planted = (text: string) =>
         memberReaders([{ path: "src/lib/agent/composed-sql.ts", text }], member, readers);
       const read = [`src/lib/agent/composed-sql.ts reads ${member}`];
       // A property access, optional or not, a string element access and a binding pattern key are reads.
-      expect(planted(`dialect.catalogRead.${member} === true;`)).toEqual(read);
-      expect(planted(`servedEngineRecord(type).grants?.${member};`)).toEqual(read);
-      expect(planted(`read["${member}"];`)).toEqual(read);
-      expect(planted(`const { ${member} } = read;`)).toEqual(read);
-      expect(planted(`const { ${member}: command } = read;`)).toEqual(read);
+      expect(await planted(`dialect.catalogRead.${member} === true;`)).toEqual(read);
+      expect(await planted(`servedEngineRecord(type).grants?.${member};`)).toEqual(read);
+      expect(await planted(`read["${member}"];`)).toEqual(read);
+      expect(await planted(`const { ${member} } = read;`)).toEqual(read);
+      expect(await planted(`const { ${member}: command } = read;`)).toEqual(read);
       // Not reads: an object literal key, a type member key, a string, a comment and another member.
       expect(
-        planted(
+        await planted(
           [
             `const read = { ${member}: true };`,
             `interface Read { readonly ${member}?: boolean }`,
@@ -487,7 +523,8 @@ describe("the claim record readers", () => {
       ).toEqual([]);
       // A listed reader is passed over.
       const [listed] = Object.keys(readers);
-      expect(memberReaders([{ path: listed, text: `read.${member};` }], member, readers)).toEqual([]);
+      expect(await memberReaders([{ path: listed, text: `read.${member};` }], member, readers)).toEqual([]);
     }
+    /* oxlint-enable no-await-in-loop */
   }, 60_000);
 });

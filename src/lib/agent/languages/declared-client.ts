@@ -16,19 +16,18 @@
  * where the SDK composes it as null since the text leaves it out, none, so the shared plan posture holds), and the data analysis group (`dataAnalysis`), which offers
  * the `data-analysis` variant, or, absent, no such variant at all. The rest is fixed: its argument is `statement`; it
  * has no advice keys; its variants are `investigation`, offered `run_read_query` and `compose_report`, with no narrowed
- * extras, no auto-execute, no requirement and the verifier `agent-investigation.1`, `operations`
+ * extras, no requirement and the verifier `agent-investigation.1`, `operations`
  * (`OPERATIONS_VARIANT`), and, where the group is stated, `data-analysis`, offered `run_read_query`, `present_answer`
- * and `compose_report`, keeping `present_answer` when narrowed, with no auto-execute, no requirement, the verifier
+ * and `compose_report`, keeping `present_answer` when narrowed, with no requirement, the verifier
  * `agent-data-analysis.1` and the plan deliverable the group's `planStatement` names, or, absent, the SQL variant's;
  * it has no plan estimate, evidence event spec, shortfall sentence, reading refusal headline or requirement in the
  * module languages' members, the words of the curated readings it states being `readingWords`, data the server carries
- * to the browser in the engine's catalog entry; and its posture has the reads arm and the hand-over terms, and no widened
- * arm.
+ * to the browser in the engine's catalog entry; and its posture has the reads arm.
  *
  * Each curated reading the language offers (`offeredDeclaredReadings`: every reading it states) adds the variant of its
  * workflow (`workflow.type`), offered `run_read_query`, the reading's own tool and `compose_report`, keeping the
- * reading's tool when narrowed, with its declared classifier description and objective, the plan deliverable its
- * `workflow.planStatement` names, or, absent, the SQL variant's, no auto-execute, no requirement, and its declared goal
+ * reading's tool when narrowed, with its declared objective, the plan deliverable its
+ * `workflow.planStatement` names, or, absent, the SQL variant's, no requirement, and its declared goal
  * rule's verifier, which the declared goal rules judge (`./declared-verifiers.ts`). The variant of the reading the
  * language's recommendation card names is also offered `recommend_change`, before `compose_report`, and keeps it when
  * narrowed, so the card is offered in that workflow and in no other (`./declared-card.ts` composes it). The reading's
@@ -59,7 +58,7 @@ import type {
 } from "@/lib/catalog/client-catalog";
 import type { AgentDeclaredLanguageId, AgentVariantRequirement, AgentWorkflowVariant } from "../agent-manifest";
 import type { AgentDeclaredVerifierId } from "../goal-verifier";
-import type { AgentDeclaredToolName, AgentToolName } from "../tools";
+import type { AgentCoreToolName, AgentDeclaredToolName, AgentToolName } from "../tools";
 import { OPERATIONS_VARIANT } from "../workflow-tool-sets";
 import { fillAgentText } from "./declared-words";
 import type { AgentLanguageClientPack, AgentPostureCopy, StatementBudgets } from "./pack";
@@ -149,18 +148,43 @@ function declaredPlanPosture(plan: ComposedAgentTextPosture["plan"]): AgentPostu
   });
 }
 
+/**
+ * The tools a declared language's `investigation` offers, in their order: its client variant's `tools` and its server
+ * facet's list (`declared-server.ts`), the same array.
+ */
+export const DECLARED_INVESTIGATION_TOOLS: readonly AgentCoreToolName[] = Object.freeze<AgentCoreToolName[]>([
+  "run_read_query",
+  "compose_report",
+]);
+
+/** The tools a declared language's `data-analysis` offers, in their order, read as `DECLARED_INVESTIGATION_TOOLS` is. */
+export const DECLARED_ANALYSIS_TOOLS: readonly AgentCoreToolName[] = Object.freeze<AgentCoreToolName[]>([
+  "run_read_query",
+  "present_answer",
+  "compose_report",
+]);
+
+/**
+ * The tools the workflow of a curated reading a declared language offers, in their order, frozen: `run_read_query`,
+ * the reading's own `tool`, `recommend_change` where `carded`, the reading the language's recommendation card names,
+ * and `compose_report`. One rule for both facets: the client variant hands the tool's name, the server facet its
+ * definition.
+ */
+export function declaredReadingTools<Tool>(tool: Tool, carded: boolean): readonly (AgentCoreToolName | Tool)[] {
+  const card: AgentCoreToolName[] = carded ? ["recommend_change"] : [];
+  return Object.freeze<(AgentCoreToolName | Tool)[]>(["run_read_query", tool, ...card, "compose_report"]);
+}
+
 /** The `data-analysis` variant of a declared language whose text states the data analysis group `group`, frozen. */
 function declaredAnalysisVariant(group: AgentTextDataAnalysis): AgentWorkflowVariant {
   return Object.freeze({
-    tools: Object.freeze<AgentToolName[]>(["run_read_query", "present_answer", "compose_report"]),
+    tools: DECLARED_ANALYSIS_TOOLS,
     narrowedExtras: Object.freeze<AgentToolName[]>(["present_answer"]),
-    classifierDescription: filledAnalysisText(group, "classifierDescription", {}),
     objective: filledAnalysisText(group, "objective", {}),
     planDeliverable:
       group.planStatement === undefined
         ? "inherits"
         : Object.freeze({ kind: "statement" as const, noun: group.planStatement }),
-    canAutoExecute: false,
     requires: Object.freeze<AgentVariantRequirement[]>([]),
     verifier: "agent-data-analysis.1",
   });
@@ -186,15 +210,13 @@ function declaredReadingVariant(reading: ComposedAgentCuratedReading, carded: bo
   const { workflow } = reading;
   const card: AgentToolName[] = carded ? ["recommend_change"] : [];
   return Object.freeze({
-    tools: Object.freeze<AgentToolName[]>(["run_read_query", tool, ...card, "compose_report"]),
+    tools: declaredReadingTools(tool, carded),
     narrowedExtras: Object.freeze<AgentToolName[]>([tool, ...card]),
-    classifierDescription: fillAgentText(workflow.classifierDescription, {}),
     objective: fillAgentText(workflow.objective, {}),
     planDeliverable:
       workflow.planStatement === undefined
         ? "inherits"
         : Object.freeze({ kind: "statement" as const, noun: workflow.planStatement }),
-    canAutoExecute: false,
     requires: Object.freeze<AgentVariantRequirement[]>([]),
     verifier: reading.goal.verifier as AgentDeclaredVerifierId,
   });
@@ -285,13 +307,11 @@ export function composeDeclaredClientPack(
     }),
     variants: Object.freeze({
       investigation: Object.freeze({
-        tools: Object.freeze<AgentToolName[]>(["run_read_query", "compose_report"]),
+        tools: DECLARED_INVESTIGATION_TOOLS,
         narrowedExtras: Object.freeze<AgentToolName[]>([]),
-        classifierDescription: filledText(text, "investigation", "classifierDescription", {}),
         objective: filledText(text, "investigation", "objective", {}),
         planDeliverable:
           text.investigation.planDeliverable === "prose" ? Object.freeze({ kind: "prose" as const }) : "inherits",
-        canAutoExecute: false,
         requires: Object.freeze<AgentVariantRequirement[]>([]),
         verifier: "agent-investigation.1",
       }),
@@ -305,14 +325,11 @@ export function composeDeclaredClientPack(
       ),
     }),
     planEstimateOperation: null,
-    evidenceEvents: Object.freeze({}),
     shortfallSentences: Object.freeze({}),
     readingRefusalHeadlines: Object.freeze({}),
     ...(stated.length === 0 ? {} : { readingWords: declaredReadingWords(stated, card) }),
-    requirements: Object.freeze({}),
     posture: Object.freeze({
       reads,
-      handoverTerms: (bounds: StatementBudgets) => filledText(text, "posture", "handover", budgetValues(bounds)),
       ...(plan === null ? {} : { plan: () => plan }),
     }),
   } satisfies AgentLanguageClientPack);

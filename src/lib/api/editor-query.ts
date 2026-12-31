@@ -1,25 +1,25 @@
 import {
   CLEANUP_DEADLINE_MS,
   type CallContext,
-  type Column,
   checkConsoleFacet,
-  cleanupContext,
-  deadlineSignal,
   type EndScopeAnswer,
   type EnvReader,
   type SocketEgress,
   envReader,
   type ExecuteRequest,
+  PAGE_MAX_BYTES,
   type PageBound,
   type Warning,
 } from "@libredb/provider-sdk/calls";
 import { callStudioVersion } from "@/lib/app-version";
-import { notePackageBound, packageWarnings } from "@/lib/api/package-errors";
-import { packageRows } from "@/lib/api/package-rows";
+import { notePackageBound, packageWarnings, type RequestPosition } from "@/lib/api/package-errors";
 import { packageColumnChannels } from "@/lib/api/package-result-columns";
 import type { ConsoleTarget } from "@/lib/api/session-target";
 import { pageOptionError } from "@/lib/api/page-probe";
+import type { ReadPage, RowForm, ValueRows } from "@/lib/api/page-rows";
+import { rowsHeldWithTexts } from "@/lib/api/json-texts";
 import { openDeadlineSentence } from "@/lib/db/connect-budget";
+import { callDeadline, withCleanupContext } from "@/lib/provider-host/core/call-deadline";
 import { consoleTextOverLimit, rowTextByteLimit } from "@/lib/db/statement-language-row";
 import { errorCode, errorKind } from "@/lib/db/error-record";
 import type { EngineRecord } from "@/lib/db/server-catalog";
@@ -29,7 +29,6 @@ import { newQueryCallScope, type QueryPrepareOptions } from "@/lib/db/types";
 import { QUERY_TIMEOUT_REFUSAL, validQueryTimeout } from "@/lib/db/statement-timeout";
 import { DEFAULT_QUERY_LIMIT } from "@/lib/db/utils/query-limiter";
 import { logger } from "@/lib/logger";
-import { rowsWithNonFiniteWords } from "@/lib/non-finite";
 import { type CallerView, openStopError, refusalError, stopError } from "@/lib/provider-host/access";
 import type {
   CancelRecord,
@@ -124,7 +123,7 @@ export function checkEditorQuery(request: EditorQueryRequest): EditorQueryRefusa
 }
 
 /** One run of a statement that `checkEditorQuery` passed, on the console target the caller opened (`ConsoleTarget`). */
-export interface EditorQueryRun {
+export interface EditorQueryRun<Rows = ValueRows> {
   /** The text that runs: the route's EXPLAIN-built one, or the caller's own. */
   statement: string;
   /**
@@ -141,10 +140,19 @@ export interface EditorQueryRun {
    * code only, never from a request field.
    */
   plan?: true;
+  /** Where `statement` is not the request's own text: the place in that text a failure's position is answered as. */
+  inRequest?: RequestPosition;
   /** The page bounds, already passed by `checkEditorQuery`. */
   options: QueryPrepareOptions;
+  /** The form the answer holds its rows in (./page-rows). */
+  rows: RowForm<Rows>;
   /** Bound params, bound to `statement` as written. */
   params?: unknown[];
+  /**
+   * `true` for a caller that hands its own caller no text of a JSON document (`QueryResult.jsonTexts`): the body is
+   * built as of a page that has none, so no text takes the room of a row or is said to be left out.
+   */
+  withoutJsonTexts?: true;
   /** The id a provider tracks the run under and a cancel names it by. */
   queryId?: string;
   /** Aborted when the caller goes away; the run is then cancelled under `queryId`. */
@@ -160,15 +168,16 @@ export interface EditorQueryRun {
   scrub: ProviderTextScrub;
 }
 
-/** The answer's body: the first result set's page, with `pagination` always present. */
-export interface EditorQueryBody extends Omit<QueryResult, "resultSets" | "pagination"> {
+/** The answer's body: the first result set's page, its rows in the form the run named, `pagination` always present. */
+export interface EditorQueryBody<Rows = ValueRows> extends Omit<QueryResult, "rows" | "resultSets" | "pagination"> {
+  rows: Rows;
   openTransaction?: "rolled-back";
   pagination: QueryPagination;
 }
 
 /** The body, and how many result sets the text produced, which the body itself does not carry. */
-export interface EditorQueryAnswer {
-  body: EditorQueryBody;
+export interface EditorQueryAnswer<Rows = ValueRows> {
+  body: EditorQueryBody<Rows>;
   resultSetCount: number;
 }
 
@@ -211,7 +220,8 @@ export async function openWithinBudget<T>(
   open: (wait: OpenWait) => Promise<T>,
   now: number = Date.now(),
 ): Promise<T> {
-  const wait: OpenWait = { signal: deadlineSignal(now + budget, caller) };
+  const deadline = callDeadline(now + budget, caller);
+  const wait: OpenWait = { signal: deadline.signal };
   try {
     return await open(wait);
   } catch (error) {
@@ -219,6 +229,8 @@ export async function openWithinBudget<T>(
       throw openStopError(error, { caller, deadlineSentence: openDeadlineSentence(budget) });
     }
     throw error;
+  } finally {
+    deadline.release();
   }
 }
 
@@ -276,16 +288,31 @@ export function contextOn(
 }
 
 /**
- * A call's context: `deadline`, and a signal that aborts at it or when `caller` aborts first; `env`, `socketEgress` and
- * `studioVersion` as `contextOn`.
+ * What a call's context reads from the target it runs on: the environment its calls are given, and its socket egress
+ * service where it has one.
  */
-export function callContext(
+export interface CallTarget {
+  readonly env: EnvReader;
+  readonly socketEgress?: SocketEgress | undefined;
+}
+
+/**
+ * Runs `call` under a context of its own: `deadline`, a signal that aborts at it or, where there is a caller, when
+ * `caller` aborts first (`callDeadline`), and `target`'s environment and socket egress service, with `studioVersion`, as `contextOn` builds
+ * it. The deadline is released once `call` settled, so a settled call leaves no timer that holds its request (#3531).
+ */
+export async function withCallContext<T>(
   deadline: number,
-  caller: AbortSignal,
-  env: EnvReader = NO_ENVIRONMENT,
-  socketEgress?: SocketEgress,
-): CallContext {
-  return contextOn(deadline, deadlineSignal(deadline, caller), env, socketEgress);
+  caller: AbortSignal | undefined,
+  target: CallTarget,
+  call: (ctx: CallContext) => Promise<T>,
+): Promise<T> {
+  const { signal, release } = callDeadline(deadline, caller);
+  try {
+    return await call(contextOn(deadline, signal, target.env, target.socketEgress));
+  } finally {
+    release();
+  }
 }
 
 /*
@@ -299,9 +326,10 @@ export function callContext(
  * accessor that read this bundle's classes stay this bundle's, built per call. It builds a fresh request and
  * context for each call, so the core freezes nothing a caller holds; the core checks the call before it is made,
  * waits for it until its deadline or the caller's going, and pumps its first result within the 32 MiB page budget
- * with a turn of the event loop before every pull. A page that needs more than one batch waits for the core's one
- * large-page slot, and the facade releases the page record once it has built the answer body, in a
- * `finally`, so the next large page waits for no more than that. A page whose wait for the slot its deadline ended
+ * with a turn of the event loop between two pulls. A page that needs more than one batch waits for room
+ * beside the other large pages: for the core's one large-page slot where the run's form keeps its rows as values, which
+ * the facade gives back as it releases the page record once it has built the answer body, in a `finally`, so the next
+ * large page waits for no more than that, and otherwise for what the form waits for. A page whose wait its deadline ended
  * answers `StudioTimeoutRefusal` in a sentence naming that wait, outcome unknown, since the statement ran,
  * a page whose reading its deadline ended answers it in a sentence saying the statement answered, and a run whose
  * closing of its other results its deadline ended, after its page was read, in a sentence saying so.
@@ -342,7 +370,7 @@ export function executeViewsFor(timeout: number, caller: AbortSignal): ExecuteVi
   // The statement answered, but its page was still being read at the deadline.
   const pageView: CallerView = {
     caller,
-    deadlineSentence: `The statement answered, but Studio did not finish reading its page within its timeout of ${waitedSeconds(timeout)} and ${waitedSeconds(EXECUTE_SLACK_MS)} more, so it stopped waiting for it.`,
+    deadlineSentence: `The statement answered, but Studio did not finish reading its rows within its timeout of ${waitedSeconds(timeout)} and ${waitedSeconds(EXECUTE_SLACK_MS)} more, so it stopped waiting for it.`,
   };
   // The statement answered and its page was read, but its other results were still being closed.
   const otherResultsView: CallerView = {
@@ -404,7 +432,7 @@ export function lateScopeEnd(route: string): (failure: unknown) => void {
 /**
  * Ends `scope` on `session` through the host core's endScope call, under a cleanup context of its own with `env`, the
  * environment the session's calls are given, `socketEgress`, its socket egress service where it has one, and Studio's
- * version where the build reports one.
+ * version where the build reports one. The cleanup deadline is released once the call's wait ended.
  */
 function endScopeRecord(
   core: HostCore,
@@ -414,9 +442,9 @@ function endScopeRecord(
   env: EnvReader = NO_ENVIRONMENT,
   socketEgress?: SocketEgress,
 ): Promise<EndScopeRecord> {
-  return core.endScopeCall(session, { scope }, cleanupContext(env, socketEgress, callStudioVersion()), {
-    late: lateScopeEnd(route),
-  });
+  return withCleanupContext(env, socketEgress, callStudioVersion(), (ctx) =>
+    core.endScopeCall(session, { scope }, ctx, { late: lateScopeEnd(route) }),
+  );
 }
 
 /**
@@ -476,7 +504,8 @@ async function endAfterRun(
 
 /**
  * The page a run on a provider package's session answers: its limit and offset as the answer's pagination names them,
- * the most rows the page holds, and whether a page after it can be asked for.
+ * the most rows the page holds, whether a page after it can be asked for, and whether the statement ran to its end
+ * behind it.
  */
 export interface PackagePage {
   readonly limit: number;
@@ -491,6 +520,23 @@ export interface PackagePage {
    * applied (`pageApplied`) on a session that honours `offset`; never a statement that runs the same at every offset.
    */
   readonly nextPage: boolean;
+  /**
+   * Whether the statement was read to its end behind the page (`wholeRead` of the host core's `PageLimits`), so its
+   * count is the whole statement's, whatever the page holds of it.
+   */
+  readonly ranWhole?: boolean;
+  /**
+   * Whether the page is of a unit of several statements, sent as one. The count its package states may then be of
+   * another statement than the one whose rows it answers, as of the INSERT of `INSERT INTO t VALUES (1), (2); SELECT *
+   * FROM t`, so rows are counted as they were read; a unit that answers none has no other count than the package's.
+   */
+  readonly severalStatements?: boolean;
+}
+
+/** What the page of a record is answered as, and what the JSON texts of its rows take in that. */
+export interface PackagePageAnswer<Rows = ValueRows> {
+  readonly body: EditorQueryBody<Rows>;
+  readonly textBytes: number;
 }
 
 /**
@@ -512,57 +558,75 @@ export function packageWarningsByGrant(
 }
 
 /**
- * The answer body of the page `record` holds, under `columns`, the first result's columns the package answered, and
- * `page`; its warnings by how the engine's record grants its own words, `ownWords` (`packageWarningsByGrant`); and the
+ * What the page `record` is of is answered as, by `read`, its rows and its columns (`ReadPage` in ./page-rows), and
+ * `page`, with `warnings` before Studio's own; and the
  * declared types and vector shapes of the columns that state them (`packageColumnChannels` in ./package-result-columns).
  * The columns' names and vector shapes, the execution time, the row count and the warnings are the members the host core checked before it
- * pumped the page (`checkExecuteAnswer`), so none is checked again here. The rows are records keyed by
- * the column names, each cell in Studio's row form (`packageRows` in ./package-rows) and a non-finite number written as
- * its word. The record is released once, in
+ * pumped the page (`checkExecuteAnswer`), so none is checked again here. The rows are in the form their run named
+ * (`RowForm` in ./page-rows). The texts of the rows' JSON documents, where the page has one, are answered beside them and counted with
+ * them (`rowsHeldWithTexts` in ./json-texts): where the two pass a page's bytes, a page whose next page can be asked
+ * for ends before the first row that does not fit, as one the host cut by bytes does. Any other page, and a first row
+ * that fits no page, goes without the texts and says so. The caller releases the record.
+ *
+ * A statement's body is built of it (`packagePageBody`), and the result of a unit of a script (`packageScriptUnit` in
+ * ./session-target).
+ */
+export function packagePage<Rows>(
+  record: PageRecord,
+  { columns, rows }: ReadPage<Rows>,
+  page: PackagePage,
+  warnings: readonly QueryWarning[],
+): PackagePageAnswer<Rows> {
+  // The probe row is the proof that a next page exists (#1440), and a page the host cut by bytes ends before the
+  // rows ran out; either is a next page only where one can be asked for (#816).
+  const probed = rows.length > page.holds;
+  const asked = Math.min(rows.length, page.holds);
+  const held = rowsHeldWithTexts(record, asked, PAGE_MAX_BYTES, page.nextPage ? rows : null);
+  const cut = probed || record.page.end === "byte-limit" || held.rows < asked;
+  const stated = page.severalStatements === true && columns.length > 0 ? undefined : record.rowCount;
+  const said = [...warnings, ...held.warnings];
+  return {
+    body: {
+      rows: rows.first(held.rows, held.textBytes),
+      fields: columns.map((column) => column.name),
+      ...packageColumnChannels(columns),
+      ...(held.jsonTexts.length > 0 && { jsonTexts: held.jsonTexts }),
+      // The statement's count where all of it was read; the rows answered otherwise, since a page's bound is in the
+      // statement or in the package's own page, so the count behind a cut page is not the statement's.
+      rowCount: cut && page.ranWhole !== true ? held.rows : (stated ?? record.rowsRead ?? held.rows),
+      executionTime: record.executionTimeMs,
+      // The engine's own figures for the statement, each described by its provider, present only where it reported some.
+      ...(record.stats === undefined ? {} : { stats: record.stats }),
+      ...(said.length > 0 && { warnings: said }),
+      pagination: {
+        limit: page.limit,
+        offset: page.offset,
+        hasMore: page.nextPage && cut,
+        totalReturned: held.rows,
+        wasLimited: cut || record.boundApplied === true,
+      },
+    },
+    textBytes: held.textBytes,
+  };
+}
+
+/**
+ * The answer body of the page `record` is of (`packagePage`), its warnings by how the engine's record grants its own
+ * words, `ownWords` (`packageWarningsByGrant`). The record is released once, in
  * a `finally`, whether or not the body was built. A provider package's statement form builds its body with it
  * (`entryConsoleTarget` in ./session-target).
  */
-export function packagePageBody(
+export function packagePageBody<Rows>(
   record: PageRecord,
-  columns: readonly Column[],
+  read: ReadPage<Rows>,
   page: PackagePage,
   ownWords: EngineRecord["grants"]["ownWords"],
   scrub: ProviderTextScrub,
   route: string,
-): EditorQueryAnswer {
+): EditorQueryAnswer<Rows> {
   try {
-    const fields = columns.map((column) => column.name);
-    const pumped = record.page.rows;
-    // The probe row is the proof that a next page exists (#1440), and a page the host cut by bytes ends before the
-    // rows ran out; either is a next page only where one can be asked for (#816).
-    const probed = pumped.length > page.holds;
-    const byteCut = record.page.end === "byte-limit";
-    const hasMore = page.nextPage && (probed || byteCut);
-    const rows = rowsWithNonFiniteWords(
-      packageRows(fields, pumped.slice(0, page.holds), { sparseRows: record.sparseRows === true }),
-    );
-    const warnings = packageWarningsByGrant(record.warnings, ownWords, scrub, route);
-    return {
-      body: {
-        rows,
-        fields,
-        ...packageColumnChannels(columns),
-        // The provider's own count where the page holds every row it answered; the rows answered otherwise.
-        rowCount: probed || byteCut || record.rowCount === undefined ? rows.length : record.rowCount,
-        executionTime: record.executionTimeMs,
-        // The engine's own statement counters (ClickHouse's summary header), present only where it reported some.
-        ...(record.stats === undefined ? {} : { stats: record.stats }),
-        ...(warnings.length > 0 && { warnings }),
-        pagination: {
-          limit: page.limit,
-          offset: page.offset,
-          hasMore,
-          totalReturned: rows.length,
-          wasLimited: probed || byteCut || record.boundApplied === true,
-        },
-      },
-      resultSetCount: record.resultCount,
-    };
+    const { body } = packagePage(record, read, page, packageWarningsByGrant(record.warnings, ownWords, scrub, route));
+    return { body, resultSetCount: record.resultCount };
   } finally {
     record.release();
   }
@@ -583,7 +647,10 @@ export function packagePageBody(
  *   statement Studio did not write a page into on an engine whose record states `paging`, or of a statement Studio
  *   composed on a package's session.
  */
-export async function runEditorQuery(target: ConsoleTarget, run: EditorQueryRun): Promise<EditorQueryAnswer> {
+export async function runEditorQuery<Rows>(
+  target: ConsoleTarget,
+  run: EditorQueryRun<Rows>,
+): Promise<EditorQueryAnswer<Rows>> {
   const core = hostCore();
   const form = target.statement(run);
   const timeout = target.timeout();
@@ -603,23 +670,19 @@ export async function runEditorQuery(target: ConsoleTarget, run: EditorQueryRun)
   let record: ExecuteRecord | undefined;
   try {
     try {
-      record = await core.executeCall(
-        form.session,
-        request,
-        callContext(deadline, run.signal, target.env, target.socketEgress),
-        form.pumpLimits,
-        hostPorts(run.route, form.cancelSent),
+      record = await withCallContext(deadline, run.signal, target, (ctx) =>
+        core.executeCall(form.session, request, ctx, form.pumpLimits, hostPorts(run.route, form.cancelSent)),
       );
     } catch (error) {
       await end();
       // An error that names the bound Studio wrote says so, rather than pointing into text the user never wrote; a
       // statement sent as written gets no note, and the package's own error object is never written to.
-      throw notePackageBound(error, run.statement, form.statement);
+      throw notePackageBound(error, run.statement, form.statement, run.inRequest);
     }
     const openTransaction = await endAfterRun(record, end, run.route);
     if (record.kind === "refused") throw refusalError(record, views.view);
     if (record.kind === "stopped") throw stopError(record.reason, views.stopView(record));
-    const answer = form.body(record);
+    const answer = form.body(run.withoutJsonTexts === true ? { ...record, jsonTexts: undefined } : record);
     // Present only when there was a transaction to end, the way `/api/db/multi-query`
     // reports it, so an always-present "none" would announce something that did not happen.
     // `use-query-execution.ts` raises the notice off this field on BOTH paths; it used to raise
@@ -660,11 +723,8 @@ export async function cancelEditorRun(
   target.started();
   let record: CancelRecord | undefined;
   try {
-    record = await core.cancelCall(
-      target.session,
-      { runId: queryId },
-      callContext(Date.now() + CLEANUP_DEADLINE_MS, caller, target.env, target.socketEgress),
-      hostPorts(route),
+    record = await withCallContext(Date.now() + CLEANUP_DEADLINE_MS, caller, target, (ctx) =>
+      core.cancelCall(target.session, { runId: queryId }, ctx, hostPorts(route)),
     );
   } finally {
     target.ended(record);

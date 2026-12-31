@@ -5,10 +5,12 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { parseGrantRegister, type RegisterGrants } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterGrants } from "@/lib/grant-register";
 import { composeObjectModel, type ObjectModel } from "@libredb/provider-sdk/manifest";
 import { agentEngineDeclarations } from "@/lib/agent/engine-view";
-import { renderErDiagram } from "@/lib/agent/er-diagram";
+import { relationNotes } from "@/lib/agent/context/relation-notes";
+import { tableNames } from "@/lib/agent/context/tables";
+import { TABLE_INVENTORY_NOUN } from "@/lib/agent/inventory-noun";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { type EngineRecord, servedEngineRecord, servedPackage } from "@/lib/db/server-catalog";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
@@ -68,18 +70,20 @@ function kind(
 }
 
 /**
- * The record of the package engine `id` in a catalog composed from the minimal manifest, its package's manifest then
- * replaced by the minimal manifest of `manifestId` changed by `edit` and admitted by the SDK's validator. The reader reads the
- * record's package's declaration, so the change reaches it without the composer's own checks of editor facts, which
- * refuse a tab type another engine claims and a language Studio holds none of.
+ * The record of the package engine `id` in a catalog composed from the minimal manifest, its declaration and its
+ * package's manifest then replaced by the minimal manifest of `id` changed by `edit` and admitted by the SDK's
+ * validator. The reader reads the record's declaration, so the change reaches it without the composer's own checks of
+ * editor facts, which refuse a tab type another engine claims and a language Studio holds none of.
  */
-function packageEngine(id: string, edit: (engine: EditableEngine) => void, manifestId = id): EngineRecord {
+function packageEngine(id: string, edit: (engine: EditableEngine) => void): EngineRecord {
   const catalog = composeServerCatalog([admittedFor(`${id}-package`, admittedManifest(id))], [], STUDIO_GRANT_REGISTER);
-  const manifest = admittedManifest(manifestId, edit);
+  const manifest = admittedManifest(id, edit);
+  const [declaration] = manifest.engines;
+  if (declaration === undefined) throw new Error(`the planted manifest of ${id} has no engine`);
   const changed = withEngineRecord(catalog, id, (engine) => {
     const served = engine.source.package;
     if (served === null) throw new Error(`the crafted catalog serves ${id} from no package`);
-    return { ...engine, source: { ...engine.source, package: { ...served, manifest } } };
+    return { ...engine, declaration, source: { ...engine.source, package: { ...served, manifest } } };
   });
   return changed.engines.get(id) as EngineRecord;
 }
@@ -162,21 +166,21 @@ describe("agentEngineDeclarations", () => {
     expect(Object.hasOwn(hedged, "declaresForeignKeys")).toBe(false);
   });
 
-  test("every package engine the distribution bundles states its foreign key claim, and its view and an empty relations block say it as its manifest states it", async () => {
+  test("every package engine the distribution bundles states its foreign key claim where it has an object model, and its view and the note of an empty inventory say it as its manifest states it", async () => {
     const packaged = [...publishedServerCatalog().engines.values()].filter(({ source }) => source.package !== null);
     // Vacuity: the distribution bundles package engines.
     expect(packaged.length).toBeGreaterThan(0);
     const empty = { connectionId: "conn-1", fingerprint: "ctx-1", capturedAtMs: 1, objects: [] };
     for (const engine of packaged) {
-      const claim = servedPackage(engine).manifest.engines.find(({ id }) => id === engine.id)?.objects
-        ?.declaresForeignKeys;
-      // A legacy provider always stated a claim (the deleted base provider's default was true), so a moved engine states one.
-      expect([engine.id, typeof claim]).toEqual([engine.id, "boolean"]);
+      const objects = servedPackage(engine).manifest.engines.find(({ id }) => id === engine.id)?.objects;
+      const claim = objects?.declaresForeignKeys;
+      // A legacy provider always stated a claim (the deleted base provider's default was true), so a moved engine states
+      // one. An engine without an object model lists no objects, so it has none to claim it of.
+      expect([engine.id, typeof claim]).toEqual([engine.id, objects === undefined ? "undefined" : "boolean"]);
       const view = agentEngineDeclarations(engine).capabilities;
       expect([engine.id, view.declaresForeignKeys]).toEqual([engine.id, claim]);
-      const block = renderErDiagram(empty, "minimal", { engineDeclaresForeignKeys: view.declaresForeignKeys });
-      const declaresNone = "None, and none could be: this engine does not declare foreign keys at all";
-      expect([engine.id, block.includes(declaresNone)]).toEqual([engine.id, claim === false]);
+      const notes = relationNotes(empty, tableNames(empty), TABLE_INVENTORY_NOUN, view.declaresForeignKeys).join(" ");
+      expect([engine.id, notes.includes("does not declare foreign keys")]).toEqual([engine.id, claim === false]);
     }
   });
 
@@ -214,19 +218,13 @@ describe("agentEngineDeclarations", () => {
     expect(Object.hasOwn(view.capabilities, "agentWalkScope")).toBe(false);
   });
 
-  test("a package declaration with no object model declares no object kinds, and a record its package declares no entry for is a host defect", async () => {
+  test("a package declaration with no object model declares no object kinds, and a query language Studio holds none of is a host defect", async () => {
     const bare = packageEngine("acmeagentbare", () => undefined);
     const view = agentEngineDeclarations(bare);
     expect(view).toEqual({
       capabilities: { queryLanguage: "sql", supportsExplain: false },
       labels: { entityName: "Object", entityNamePlural: "Objects" },
     });
-
-    // A record whose package's declaration names another engine only.
-    const orphan = packageEngine("acmeagentother", () => undefined, "acmeagentelse");
-    expect(() => agentEngineDeclarations(orphan)).toThrow(
-      'The provider package acmeagentother-package serving the engine "acmeagentother" declares no engine of that id: a host defect.',
-    );
 
     // Names Studio holds none of, which admission refuses before a catalog is composed; a crafted catalog skips it.
     const unheldLanguage = packageEngine("acmeagentlang", (declared) => {
@@ -260,16 +258,6 @@ describe("agentEngineDeclarations", () => {
     });
     const { capabilities } = agentEngineDeclarations(engine);
     expect(capabilities.addressSpelling).toEqual(statementCompletion().nameLists?.[0]);
-
-    // A model naming a list its declaration does not hold, which admission refuses, is a host defect.
-    const served = engine.source.package;
-    if (served === null) throw new Error(`the crafted catalog serves ${id} from no package`);
-    const manifest = structuredClone(served.manifest);
-    (manifest.engines[0] as unknown as { objects: Record<string, unknown> }).objects.addressNameList = "unheld";
-    const unheld: EngineRecord = { ...engine, source: { ...engine.source, package: { ...served, manifest } } };
-    expect(() => agentEngineDeclarations(unheld)).toThrow(
-      `The engine "${id}" names the address name list "unheld", which its completion table does not hold and admission refuses: a host defect.`,
-    );
   });
 
   test("a package engine whose model names no address name list states no address spelling", async () => {

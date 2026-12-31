@@ -13,25 +13,43 @@
  * fallbacks stay unread, is the registry's concern and is documented there.
  */
 
-import { AISDKError, APICallError, type CallWarning, LoadAPIKeyError } from "ai";
+import {
+  AISDKError,
+  APICallError,
+  type CallWarning,
+  LoadAPIKeyError,
+  type ModelMessage,
+  type TypeValidationError,
+} from "ai";
+import {
+  type EndpointRefusal,
+  readContextOverflow,
+  readEndpointStatement,
+  readKeyRefusal,
+} from "@/lib/llm/context-overflow";
 import {
   type LLMConfig,
   type LLMModelEffort,
   type LLMProviderType,
   LLMAuthError,
+  LLM_MODEL_EFFORTS,
   LLMConfigError,
+  LLMContextLengthError,
   LLMError,
   LLMRateLimitError,
   LLMStreamError,
 } from "@/lib/llm/types";
 import { resolveConfig, validateConfig, validModelEffort } from "@/lib/llm/utils/config";
+import { modelFetch } from "@/lib/llm/utils/model-fetch";
 import {
   type AgentFetch,
   type AgentLanguageModel,
+  openAIResponsesReasoningWarnings,
   openAIResponsesRequestWarnings,
   resolveAgentProviderAdapter,
 } from "./provider-registry";
 import type { AgentSampling } from "./models/profile";
+import { repeatsSentText } from "./sent-text";
 
 /** A model plus the resolved identity it was built from, for audit and logging. */
 export interface AgentModel {
@@ -43,15 +61,27 @@ export interface AgentModel {
    * Carried here so every call can send it without reading the environment outside `src/lib/llm`.
    */
   readonly effort?: LLMModelEffort;
+  /**
+   * The address the model is asked at; absent where the configuration resolves to none, as for Gemini's own. It tells
+   * two servers with one model name apart, and it may name an internal host, so it is never logged, recorded or
+   * answered. One log line is the exception: where the server redirects to another origin, `modelFetch` names both.
+   */
+  readonly apiUrl?: string;
 }
 
 export interface AgentModelOptions {
   /** Overrides handed to `resolveConfig`, the same shape `createLLMProvider` takes. */
   readonly config?: Partial<LLMConfig>;
   /**
+   * A configuration that is resolved already, taken as it is in place of `config`: no setting is read again. An override
+   * cannot say that a setting is absent, so a drive hands its configuration on here.
+   */
+  readonly resolved?: LLMConfig;
+  /**
    * The SDK providers document `fetch` as the interception point for tests and
    * proxies; injecting it keeps the suite off a global stub, which would leak
    * into every other test in the same process and has to be restored by hand.
+   * It is called once for each request, so a redirect calls it again.
    */
   readonly fetch?: AgentFetch;
 }
@@ -65,7 +95,7 @@ export interface AgentModelOptions {
  *         configured reasoning effort (`effort_refused`).
  */
 export async function createAgentModel(options: AgentModelOptions = {}): Promise<AgentModel> {
-  const config = resolveConfig(options.config);
+  const config = options.resolved ?? resolveConfig(options.config);
   validateConfig(config);
   const adapter = resolveAgentProviderAdapter(config.provider);
   const effort = validModelEffort(config);
@@ -75,8 +105,9 @@ export async function createAgentModel(options: AgentModelOptions = {}): Promise
     return {
       provider: config.provider,
       modelId: config.model,
-      model: await adapter.createModel(config, options.fetch),
+      model: await adapter.createModel(config, modelFetch(config, options.fetch)),
       ...(effort === undefined ? {} : { effort }),
+      ...(config.apiUrl === undefined ? {} : { apiUrl: config.apiUrl }),
     };
   } catch (error) {
     if (error instanceof LLMError) throw error;
@@ -94,7 +125,7 @@ export async function createAgentModel(options: AgentModelOptions = {}): Promise
  * here touches it. The in-prompt `/no_think` marker was tried first and abandoned - see the
  * model's entry.
  */
-export const PLAN_NO_REASONING_EFFORT = "none";
+export const PLAN_NO_REASONING_EFFORT: LLMModelEffort = "none";
 
 /** Provider options in the shape the SDK takes them: one object per provider package's own key. */
 export type AgentProviderOptions = Record<string, Record<string, string | boolean | null>>;
@@ -109,9 +140,10 @@ export type AgentProviderOptions = Record<string, Record<string, string | boolea
  *
  * For the `openai` kind, which is OpenAI's Responses API:
  *
- *  - `store: false`, always: a run sends database schemas and rows, and OpenAI must not retain
- *    them. Stateless mode is also why each turn's reasoning comes back encrypted and is replayed
- *    with the next one; the SDK asks for that content itself once `store` is false.
+ *  - `store: false`, always: a run sends database schemas and rows, and OpenAI must keep no
+ *    response to read back; its abuse-monitoring logs still hold what is sent. Stateless mode is
+ *    also why each turn's reasoning comes back encrypted and is replayed with the next one; the
+ *    SDK asks for that content itself once `store` is false.
  *  - `reasoningSummary: null`, always: the SDK otherwise asks for a detailed summary whenever an
  *    effort is set. Nothing in a run reads it, and OpenAI may require organization verification
  *    before it serves one, which would turn a setting nobody asked for into a refused request.
@@ -130,7 +162,7 @@ export function agentProviderOptions(
   agentModel: Pick<AgentModel, "provider" | "effort">,
   quiet = false,
 ): AgentProviderOptions | undefined {
-  const effort = agentModel.effort ?? (quiet ? PLAN_NO_REASONING_EFFORT : undefined);
+  const effort = requestedEffort(agentModel, quiet);
   if (agentModel.provider === "openai") {
     return {
       openai: { store: false, reasoningSummary: null, ...(effort === undefined ? {} : { reasoningEffort: effort }) },
@@ -138,6 +170,10 @@ export function agentProviderOptions(
   }
   return effort === undefined ? undefined : { openai: { reasoningEffort: effort } };
 }
+
+/** The effort a call asks for: `LLM_MODEL_EFFORT` when set, else the quiet switch's `none`, else none. */
+const requestedEffort = (agentModel: Pick<AgentModel, "effort">, quiet: boolean): LLMModelEffort | undefined =>
+  agentModel.effort ?? (quiet ? PLAN_NO_REASONING_EFFORT : undefined);
 
 type OpenAISamplingFeature = "temperature" | "topP";
 
@@ -217,13 +253,14 @@ export async function agentSamplingFor(
 }
 
 /**
- * The SDK's refusal of a reasoning effort, as the error it has to be.
+ * The SDK's drop of a reasoning effort, as the error it has to be.
  *
- * `@ai-sdk/openai` keeps its own table of which efforts a model takes (GPT-6.1 Sol has no `none`)
- * and treats a non-reasoning model as taking none. An effort outside it is not sent and not
- * refused by the API either: the SDK drops it, warns, and sends the request at the model's
- * default effort. A run on an effort the operator did not ask for is the silent fallback this
- * repository refuses, so every caller reads the call's warnings and raises this instead.
+ * `@ai-sdk/openai` treats a model that does not reason as taking no effort: it drops the effort,
+ * warns, and sends the request without it. A run on an effort the operator did not ask for is the
+ * silent fallback this repository refuses, so `untakenEffortError` reads these warnings from the
+ * request the call would prepare and raises this instead, before the call. An effort a reasoning
+ * model does not take is not dropped since 4.0.105, it is sent as it is; `untakenEffortError` asks
+ * the SDK's table for that one separately.
  *
  * @returns the error to raise, or undefined when no effort was dropped
  */
@@ -243,21 +280,66 @@ type UnsupportedWarning = Extract<CallWarning, { type: "unsupported" }>;
 /**
  * Refuses a configured `LLM_MODEL_EFFORT` the model does not take, before anything is sent.
  *
- * Without this, the first thing to learn of the refusal is a paid request that went out at the
- * model's default effort, read back from its warnings: a plan run spent a turn and then failed as
- * `model-unavailable`. The SDK's own request preparation answers the same question offline
- * (`openAIResponsesRequestWarnings`), so every caller of `createAgentModel` (the start gate in every
- * mode, the classifier, a drive) is refused here with the sentence a turn would raise. The checks
- * on a turn's own warnings stay, for an effort that reaches a call some other way: a profile's quiet
- * switch, which is per turn.
- *
- * Only the `openai` kind carries `LLM_MODEL_EFFORT` (`validateConfig`), so only its wire is asked.
+ * Every caller of `createAgentModel` (the start gate in every mode, a drive) is
+ * refused here with the sentence a turn would raise, so no run starts on an effort it would only
+ * learn of from OpenAI's 400 or from a turn spent at another effort.
  */
 async function refuseUntakenEffort(agentModel: Pick<AgentModel, "provider" | "modelId" | "effort">): Promise<void> {
-  const warnings = await openAIResponsesRequestWarnings(agentModel.modelId, agentProviderOptions(agentModel));
-  const refused = refusedEffortError(warnings, agentModel);
+  const refused = await untakenEffortError(agentModel);
   if (refused !== undefined) throw refused;
 }
+
+/**
+ * The reasoning effort a call to this model would ask for, refused when the model does not take it,
+ * asked of the SDK's own per-model table offline, so the call is never sent.
+ *
+ * Two questions, both the SDK's: the request as the call would prepare it, whose warning says the
+ * model does not reason at all (`refusedEffortError`), and the same effort asked through the portable
+ * `reasoning` setting, whose warning says a reasoning model lacks it
+ * (`openAIResponsesReasoningWarnings`). The second is needed since `@ai-sdk/openai` 4.0.105 sends
+ * `providerOptions.openai.reasoningEffort` as it is, so OpenAI's 400 would be the only refusal left.
+ * The effort is never renamed or mapped: a call sends exactly the value asked for, or nothing.
+ *
+ * Only the `openai` kind is asked: `ollama` and `custom` are endpoints whose models the SDK's table
+ * does not describe, so they answer for themselves, as before.
+ *
+ * @param quiet - whether the model's profile asks this turn for no reasoning, as for `agentProviderOptions`
+ * @returns the error to raise, or undefined when the call may be sent
+ * @throws LLMConfigError when the SDK's request preparation itself fails
+ */
+export async function untakenEffortError(
+  agentModel: Pick<AgentModel, "provider" | "modelId" | "effort">,
+  quiet = false,
+): Promise<LLMConfigError | undefined> {
+  const effort = requestedEffort(agentModel, quiet);
+  if (agentModel.provider !== "openai" || effort === undefined) return undefined;
+  try {
+    const providerOptions = agentProviderOptions(agentModel, quiet);
+    const dropped = refusedEffortError(
+      await openAIResponsesRequestWarnings(agentModel.modelId, providerOptions),
+      agentModel,
+    );
+    if (dropped !== undefined) return dropped;
+    if ((await openAIResponsesReasoningWarnings(agentModel.modelId, effort)).length === 0) return undefined;
+    const taken = await effortsTheModelTakes(agentModel.modelId);
+    const details = `the model takes the reasoning efforts ${taken.join(", ")}`;
+    return new LLMConfigError(effortRefusalMessage(agentModel, details), agentModel.provider, "effort_refused");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new LLMConfigError(effortCheckFailure(agentModel, detail), agentModel.provider);
+  }
+}
+
+/** Every value of Studio's effort vocabulary the SDK's table gives this model, in the vocabulary's order. */
+async function effortsTheModelTakes(modelId: string): Promise<LLMModelEffort[]> {
+  const warnings = await Promise.all(
+    LLM_MODEL_EFFORTS.map((effort) => openAIResponsesReasoningWarnings(modelId, effort)),
+  );
+  return LLM_MODEL_EFFORTS.filter((_effort, index) => warnings[index]?.length === 0);
+}
+
+const effortCheckFailure = (agentModel: Pick<AgentModel, "provider" | "modelId">, detail: string): string =>
+  `Cannot check the reasoning effort for the model "${agentModel.modelId}" (${agentModel.provider}): ${detail}`;
 
 // The sentence is one template from parts built a statement each: bun's line coverage under-counts
 // the continuation lines of multi-line string concatenation.
@@ -267,7 +349,7 @@ const effortRefusalMessage = (
 ): string => {
   const subject =
     agentModel.effort === undefined
-      ? "The reasoning effort this model's profile asks for"
+      ? `The reasoning effort "${PLAN_NO_REASONING_EFFORT}" this model's profile asks for`
       : `LLM_MODEL_EFFORT "${agentModel.effort}"`;
   const reason = details === undefined ? "." : `: ${details.replace(/\.$/, "")}.`;
   const advice = agentModel.effort === undefined ? "" : " Change LLM_MODEL_EFFORT or unset it.";
@@ -292,13 +374,49 @@ function withTransportCause(error: APICallError): string {
 }
 
 /**
+ * An SDK failure as the endpoint's refusal.
+ *
+ * The body is read and not only the message: the SDK keeps a refusal's sentence only where the body has the shape its
+ * schema expects, and never the fields beside it. Where the body is depends on how it arrived: `responseBody` for an
+ * answer, `data` for an error frame inside a stream, and `value` for a frame the schema refused, as LM Studio's is,
+ * whose `error` is a text. The SDK exports no one class that has them all, so each is read by name.
+ */
+function refusalOf(error: Error): EndpointRefusal {
+  const { statusCode, responseBody, data, value } = error as Partial<
+    Pick<APICallError, "statusCode" | "responseBody" | "data"> & Pick<TypeValidationError, "value">
+  >;
+  return { status: statusCode, message: error.message, body: responseBody ?? data ?? value };
+}
+
+/** The overflow an SDK failure states, or null. */
+function overflowOf(error: unknown, provider: LLMProviderType): LLMContextLengthError | null {
+  if (!(error instanceof Error)) return null;
+  const overflow = readContextOverflow(refusalOf(error));
+  return overflow === null ? null : new LLMContextLengthError(overflow.sentence, provider, overflow);
+}
+
+/**
  * Translate an SDK failure into this repository's error vocabulary, so the agent
  * run loop catches the same classes every other LLM caller does. Errors already
  * in that vocabulary pass through unchanged.
+ *
+ * @param sent - the messages of the failed request, where they hold what a person asked or what was read for them
  */
-export function mapAgentModelError(error: unknown, provider: LLMProviderType): LLMError {
+export function mapAgentModelError(
+  error: unknown,
+  provider: LLMProviderType,
+  sent: readonly ModelMessage[] = [],
+): LLMError {
   if (error instanceof LLMError) return error;
+  const mapped = classOfFailure(error, provider);
+  if (error instanceof Error) mapped.stated = readEndpointStatement(refusalOf(error));
+  if ([mapped.message, mapped.stated?.message ?? ""].some((said) => repeatsSentText(said, sent))) {
+    mapped.repeatsSent = true;
+  }
+  return mapped;
+}
 
+function classOfFailure(error: unknown, provider: LLMProviderType): LLMError {
   // Marker-based checks, not instanceof: they hold across duplicate copies of
   // the SDK in a dependency tree, which instanceof does not.
   if (LoadAPIKeyError.isInstance(error)) return new LLMConfigError(error.message, provider);
@@ -306,8 +424,15 @@ export function mapAgentModelError(error: unknown, provider: LLMProviderType): L
   if (APICallError.isInstance(error)) {
     if (error.statusCode === 401 || error.statusCode === 403) return new LLMAuthError(error.message, provider);
     if (error.statusCode === 429) return new LLMRateLimitError(error.message, provider);
-    return new LLMStreamError(withTransportCause(error), provider);
   }
+
+  // Google answers a wrong key with 400. Asked for every kind, because a proxy in front of Google is a `custom` one.
+  if (error instanceof Error && readKeyRefusal(refusalOf(error))) return new LLMAuthError(error.message, provider);
+
+  const overflow = overflowOf(error, provider);
+  if (overflow !== null) return overflow;
+
+  if (APICallError.isInstance(error)) return new LLMStreamError(withTransportCause(error), provider);
 
   return new LLMStreamError(error instanceof Error ? error.message : String(error), provider);
 }

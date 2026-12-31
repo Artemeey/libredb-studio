@@ -19,7 +19,7 @@ import { recordGovernanceSnapshot, resetGovernanceState } from "@/lib/governance
 import { analyzeQuery, analyzeUnderGrammar } from "@/lib/db/utils/query-limiter";
 import { buildQueryEvent, contractConnectionId, queryEventPolicy, queryEventStart } from "@/lib/query-events/build";
 import { maskCredentials, redactStatement } from "@/lib/query-events/redact";
-import { parseGrantRegister, type RegisterGrants } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterGrants } from "@/lib/grant-register";
 import { KEPT_STATEMENT_MAX_BYTES, type ProviderFunctions } from "@libredb/provider-sdk/calls";
 import { UnknownProviderError } from "@/lib/db/errors";
 import {
@@ -28,7 +28,7 @@ import {
   installServerCatalog,
   servedEngineRecord,
 } from "@/lib/db/server-catalog";
-import { type EngineGrants, STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
+import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { grammarSha256 } from "@/lib/db/grammar-digest";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import { logger } from "@/lib/logger";
@@ -48,6 +48,7 @@ import {
   packageRow,
   withStatementLanguageData,
 } from "../../../helpers/package-catalog";
+import type { GrantChange } from "../../../helpers/grant-change";
 import { servingCommittedPackages } from "../../../helpers/committed-package-catalog";
 import { namingRedactionReader, PLANTED_REDACTION_READER } from "../../../helpers/planted-redaction-readers";
 import { counting } from "../../../helpers/planted-request-readers";
@@ -192,7 +193,7 @@ interface EnginesCase {
    */
   readonly row?: Partial<RegisterGrants>;
   /** Each record's grants, changed by the edit named for its engine after the composition. */
-  readonly grants?: Readonly<Record<string, Partial<EngineGrants>>>;
+  readonly grants?: Readonly<Record<string, GrantChange>>;
   /** Each record's statement grammar, replaced by the value named for its engine after the composition. */
   readonly statementGrammar?: Readonly<Record<string, EngineRecord["statementGrammar"]>>;
   /** The package's function table, none where it is absent. */
@@ -274,7 +275,7 @@ afterEach(() => {
   else process.env.GOVERNANCE_SOURCE = savedSource;
 });
 
-describe("buildQueryEvent", () => {
+describe("control 3.24: buildQueryEvent", () => {
   test("capture none gives null statement, fingerprint and error_message with statement_type from analyzeQuery", () => {
     const statements = [
       ["SELECT id FROM orders WHERE total > 100", "SELECT"],
@@ -284,6 +285,7 @@ describe("buildQueryEvent", () => {
       ["WITH gone AS (DELETE FROM orders WHERE id = 7 RETURNING *) SELECT * FROM gone", "DELETE"],
       ["WITH seen AS (UPDATE orders SET total = 0 RETURNING id) SELECT * FROM seen", "UPDATE"],
       ["WITH kept AS (UPSERT INTO orders (id) VALUES (7) RETURNING *) SELECT * FROM kept", "OTHER"],
+      ["SELECT * INTO orders_copy FROM orders", "OTHER"],
       ["UPDATE orders SET total = 0 WHERE id = 7", "UPDATE"],
       ["DELETE FROM orders WHERE id = 7", "DELETE"],
       ["CREATE TABLE audit_probe (id int)", "DDL"],
@@ -533,7 +535,7 @@ describe("buildQueryEvent", () => {
   test("what an event keeps of its text is read from its engine's record's grants, a packaged engine's id included", () => {
     // A crafted catalog whose postgres record's grammar no register row reviewed: the builder reads the record's
     // grants, never whether the id is one Studio ships.
-    installEngines({ grants: { postgres: { reviewedGrammar: false } } });
+    installEngines({ grants: { postgres: { reviewedGrammar: false, reviewedStatementGrammar: null } } });
     const statement = "DELETE FROM orders WHERE id = 7 AND note = 'PASSWORD hunter'";
     const errorMessage = "permission denied for postgres://alice:hunter@db/orders";
     const oracle = { ...ORDERS, id: "seed:shop", engine: "libredb" } as const;
@@ -951,7 +953,7 @@ describe("buildQueryEvent", () => {
   });
 });
 
-describe("queryEventPolicy", () => {
+describe("control 3.24: queryEventPolicy", () => {
   const registryDefault = (key: string) => SETTINGS_REGISTRY.find((definition) => definition.key === key)?.default;
 
   test("without governance, and with no runtime value, capture is none with the registry's byte cap", () => {

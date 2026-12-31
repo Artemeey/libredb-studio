@@ -12,7 +12,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { type BindThenCloseFinding, bindThenCloseFindings, inBindThenCloseScope } from "../helpers/bind-then-close";
+import { type BindThenCloseFinding, bindThenCloseFindingsIn, inBindThenCloseScope } from "../helpers/bind-then-close";
 import { trackedFiles } from "../helpers/repo-text-scope";
 
 const ROOT = resolve(import.meta.dir, "../..");
@@ -36,32 +36,32 @@ const ALLOWED: readonly Allowance[] = [
     reason:
       "a free port for the server the script starts next; a collision fails that start with EADDRINUSE by name, never as a wrong answer",
   },
-  {
-    path: "packages/provider-netconf/tests/integration/netconf-node-ports.test.ts",
-    owner: "no text the peer sends reaches the answer > map callback",
-    reason: "the session dialed the peer before the close; the port only names the peer in the asserted message",
-  },
 ];
 
 const allowed = (finding: BindThenCloseFinding): boolean =>
   ALLOWED.some((allowance) => allowance.path === finding.path && allowance.owner === finding.owner);
 
-function findings(): BindThenCloseFinding[] {
-  return trackedFiles(ROOT)
-    .filter(inBindThenCloseScope)
-    .flatMap((path) => bindThenCloseFindings({ path, text: readFileSync(resolve(ROOT, path), "utf8") }));
+/** The findings of the files of `files` the guard's scope holds, by default every tracked file of the repository. */
+function findings(
+  files: readonly { readonly path: string; readonly text?: string }[] = trackedFiles(ROOT).map((path) => ({ path })),
+): Promise<BindThenCloseFinding[]> {
+  return bindThenCloseFindingsIn(
+    files
+      .filter(({ path }) => inBindThenCloseScope(path))
+      .map(({ path, text }) => ({ path, text: text ?? readFileSync(resolve(ROOT, path), "utf8") })),
+  );
 }
 
 describe("no bind-then-close port", () => {
-  test("no test file reads a listener's port after closing it", () => {
-    const found = findings()
+  test("no test file reads a listener's port after closing it", async () => {
+    const found = (await findings())
       .filter((finding) => !allowed(finding))
       .map((finding) => `${finding.path}:${finding.line} ${finding.form} of ${finding.receiver} in ${finding.owner}`);
     expect(found, "dial REFUSED_LOOPBACK_PORT from @libredb/provider-sdk/testing instead").toEqual([]);
   }, 120_000);
 
-  test("every allowance names a site the scan still finds", () => {
-    const all = findings();
+  test("every allowance names a site the scan still finds", async () => {
+    const all = await findings();
     const stale = ALLOWED.filter(
       (allowance) => !all.some((finding) => finding.path === allowance.path && finding.owner === allowance.owner),
     ).map((allowance) => `${allowance.path} ${allowance.owner}`);

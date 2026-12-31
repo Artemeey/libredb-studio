@@ -10,7 +10,6 @@ import {
   type PolicyEvaluationParams,
   createTargetScope,
   evaluateOperation,
-  executeWithPolicy,
 } from "@/lib/db/operations/policy";
 import type { ProviderCapabilities } from "@/lib/db/types";
 
@@ -22,19 +21,16 @@ import type { ProviderCapabilities } from "@/lib/db/types";
  *
  * Every case is asserted on BOTH layers, because they fail differently:
  *
- * (a) the policy pipeline denies it at the input stage with a reason code and
- *     the provider is never invoked. This layer is DEFENSE IN DEPTH — it reads
+ * (a) the policy pipeline denies it at the input stage with a reason code. This layer is DEFENSE IN DEPTH — it reads
  *     SQL, so it can be wrong.
  * (b) the same statement is driven STRAIGHT AT the read-only profile, as if (a)
  *     had been bypassed entirely, and the database itself refuses it. This is
  *     the load-bearing assertion (#328): a case that only asserts (a) is not a
  *     security test.
  *
- * This file holds layer (a). Each engine's layer (b) lives in its own suite, per
- * the provider triad rule: PostgreSQL's in
- * tests/integration/db/postgres-provider.test.ts, where the pg driver mock is,
- * and SQLite's in its provider package,
- * packages/provider-sqlite/tests/integration/read-only-profile.test.ts (describe
+ * This file holds layer (a). Each engine's layer (b) lives in its provider
+ * package's own suite: SQLite's is
+ * libredb-studio-plugins/providers/sqlite/tests/integration/read-only-profile.test.ts (describe
  * "agent statement boundary, layer (b): SQLite refuses the same statements with the
  * pipeline bypassed"), beside its provider-specific plumbing (ATTACH
  * containment, adapter contract).
@@ -104,19 +100,11 @@ function pipelineParams(operationId: string, sql: string): PolicyEvaluationParam
   };
 }
 
-/** Denies with `expected` AND proves the provider callback was never reached. */
+/** Denies with `expected`. */
 async function expectPipelineDeny(operationId: string, sql: string, expected: PolicyDenyCode): Promise<void> {
   const decision = evaluateOperation(pipelineParams(operationId, sql));
   expect(decision.kind).toBe("deny");
   if (decision.kind === "deny") expect(decision.reasonCode).toBe(expected);
-
-  let invocations = 0;
-  const outcome = await executeWithPolicy(pipelineParams(operationId, sql), async () => {
-    invocations++;
-    return "executed";
-  });
-  expect(invocations).toBe(0);
-  expect(outcome.decision.kind).toBe("deny");
 }
 
 // ─── The attack corpus ──────────────────────────────────────────────────────
@@ -208,7 +196,7 @@ const LEGITIMATE_READS: readonly string[] = [
   "WITH recent AS (SELECT id, v FROM t) SELECT * FROM recent",
 ];
 
-describe("agent statement boundary — layer (a): the policy pipeline denies before the provider is reached", () => {
+describe("control 3.4: agent statement boundary, layer (a): the policy pipeline denies before the provider is reached", () => {
   test.each(ATTACKS.map((attack) => [attack.label, attack] as const))("denies %s", async (_label, attack) => {
     await expectPipelineDeny("sql.query.read", attack.sql, attack.deny);
   });
@@ -219,7 +207,7 @@ describe("agent statement boundary — layer (a): the policy pipeline denies bef
   });
 });
 
-describe("agent statement boundary — plan execution cannot be reached by aliasing or obfuscation", () => {
+describe("control 3.4: agent statement boundary, plan execution cannot be reached by aliasing or obfuscation", () => {
   test.each([
     ["SQL.EXPLAIN.ANALYZE", "AMBIGUOUS_OPERATION"],
     [" sql.explain.analyze ", "AMBIGUOUS_OPERATION"],

@@ -60,6 +60,7 @@ import { AGENT_LANGUAGE_COPY } from "../../../helpers/bundled-agent-registry";
 import { mcpPackageLanguageCatalog } from "../../../helpers/agent-package-catalog";
 import { shippedEngines } from "../../../helpers/shipped-engines";
 import { withCatalog } from "../../../helpers/package-catalog";
+import { sdkFixtureFile, sdkSchemaFile } from "../../../helpers/sdk-files";
 
 const BOUNDS = Object.freeze({ maxResultRows: 7, statementTimeoutMs: 2500 });
 const NOUN = Object.freeze({ singular: "topic", plural: "topics" });
@@ -125,16 +126,14 @@ describe("the composer of a data-declared language", () => {
     expect(client.variants.investigation).toEqual({
       tools: ["run_read_query", "compose_report"],
       narrowedExtras: [],
-      classifierDescription: text.investigation.classifierDescription as string,
       objective: text.investigation.objective as string,
       planDeliverable: "inherits",
-      canAutoExecute: false,
       requires: [],
       verifier: "agent-investigation.1",
     });
     expect(client.variants.operations).toBe(OPERATIONS_VARIANT);
     expect(client.planEstimateOperation).toBeNull();
-    for (const member of ["evidenceEvents", "shortfallSentences", "readingRefusalHeadlines", "requirements"] as const) {
+    for (const member of ["shortfallSentences", "readingRefusalHeadlines"] as const) {
       expect(client[member]).toEqual({});
     }
     expect(client.posture.reads(BOUNDS)).toEqual({
@@ -143,8 +142,6 @@ describe("the composer of a data-declared language", () => {
       body: written(text.posture.body, budget),
     });
     expect(client.posture.reads(BOUNDS).qualifier).toContain(" 7 rows, 2.5 s");
-    expect(client.posture.handoverTerms(BOUNDS)).toBe(written(text.posture.handover, budget));
-    expect(client.posture.widened).toBeUndefined();
     expect(client.posture.plan).toBeUndefined();
 
     const { adapter } = server;
@@ -184,7 +181,7 @@ describe("the composer of a data-declared language", () => {
     });
     expect(server.shortfallNotices).toEqual({});
     expect(server.catalogAdvice).toBeUndefined();
-    expect(server.recommendationCard).toBeUndefined();
+    expect(Object.values(server.toolOverrides).some((row) => row?.recommend_change !== undefined)).toBe(false);
 
     for (const composed of [
       client,
@@ -293,10 +290,8 @@ describe("the composer of a data-declared language", () => {
       expect(variant).toEqual({
         tools: ["run_read_query", "present_answer", "compose_report"],
         narrowedExtras: ["present_answer"],
-        classifierDescription: group.classifierDescription as string,
         objective: group.objective as string,
         planDeliverable: stated === undefined ? "inherits" : { kind: "statement", noun: planStatement },
-        canAutoExecute: false,
         requires: [],
         verifier: "agent-data-analysis.1",
       });
@@ -306,9 +301,9 @@ describe("the composer of a data-declared language", () => {
       if (stated !== undefined) expect(Object.isFrozen(variant?.planDeliverable)).toBe(true);
     }
     // Texts written as parts are written out, each filled with no value.
-    const parts = { ...acmereadDataAnalysis(), classifierDescription: ["a ", "b"], objective: ["c", "d"] };
+    const parts = { ...acmereadDataAnalysis(), objective: ["c", "d"] };
     const fromParts = clientOf({ ...acmereadText(), dataAnalysis: parts }).variants["data-analysis"];
-    expect([fromParts?.classifierDescription, fromParts?.objective]).toEqual(["a b", "cd"]);
+    expect(fromParts?.objective).toBe("cd");
   });
 
   test("a declared language that states readings has a variant per reading's workflow with its tools, rule and verifier", () => {
@@ -326,10 +321,8 @@ describe("the composer of a data-declared language", () => {
       expect<unknown>(variant).toEqual({
         tools: ["run_read_query", "sample_widgets", "compose_report"],
         narrowedExtras: ["sample_widgets"],
-        classifierDescription: reading.workflow.classifierDescription as string,
         objective: reading.workflow.objective as string,
         planDeliverable: stated === reading ? "inherits" : { kind: "statement", noun: planStatement },
-        canAutoExecute: false,
         requires: [],
         verifier: reading.goal.verifier,
       });
@@ -338,20 +331,21 @@ describe("the composer of a data-declared language", () => {
       }
     }
 
-    // The server facet: the workflow reads the declared run_read_query and the reading's own tool, and its rule is the
-    // reading's declared rule.
+    // The server facet: the workflow reads the declared run_read_query and offers the reading's own tool, carried as
+    // its definition in the workflow's list, and its rule is the reading's declared rule.
     const admission = composeDeclaredAdmission(agent.request, null);
     const server = composeDeclaredServerPack("acmeread", agent, "x", AGENT_ANSWER_CONTRACT, admission);
     expect(Object.keys(server.toolOverrides)).toEqual(["investigation", "database-assessment"]);
     const overrides = server.toolOverrides["database-assessment"] ?? {};
-    expect(Object.keys(overrides)).toEqual(["run_read_query", "sample_widgets"]);
+    expect(Object.keys(overrides)).toEqual(["run_read_query"]);
     expect(overrides.run_read_query).toBe(server.toolOverrides.investigation?.run_read_query);
-    const tool = (
-      overrides as Record<string, { name: string; description: string; operationId?: string; inputSchema: unknown }>
-    ).sample_widgets;
-    expect(tool?.name).toBe("sample_widgets");
+    const [, offered] = server.workflowTools["database-assessment"] ?? [];
+    expect(typeof offered).toBe("object");
+    const tool = typeof offered === "object" ? offered.definition : undefined;
+    expect(typeof offered === "object" ? offered.reading : undefined).toBe(reading);
+    expect<string | undefined>(tool?.name).toBe("sample_widgets");
     expect(tool?.description).toBe(reading.tool.description as string);
-    expect(tool?.operationId).toBe("acmeread.sample.read");
+    expect<string | undefined>(tool?.operationId).toBe("acmeread.sample.read");
     expect(tool?.inputSchema).toBe(declaredReadingInput(reading, admission));
     expect(server.workflowToolRules["database-assessment"]).toBe(reading.workflow.toolRule as string);
 
@@ -383,7 +377,7 @@ describe("the composer of a data-declared language", () => {
     );
     expect(Object.keys(cardedServer.toolOverrides)).toEqual(["investigation", "query-optimization"]);
     expect(cardedServer.toolOverrides["query-optimization"]?.recommend_change).toBe(card.definition);
-    expect(cardedServer.recommendationCard).toBe(card.card as never);
+    expect(card.definition.card.inputSchema as unknown).toBe(card.definition.inputSchema);
     expect(Object.keys(cardedServer.workflowToolRules)).toEqual(["investigation", "operations", "query-optimization"]);
     // The card is handed in exactly where the language states one: either way round is a host defect, by name.
     expect(() =>
@@ -443,6 +437,17 @@ describe("the composer of a data-declared language", () => {
     ).toThrow('The statement language "acmeread" states no inventory check and was handed one: a host defect.');
   });
 
+  test("an inventory of what a question covers is handed to a package's check as one that is not complete", () => {
+    const seen: boolean[] = [];
+    const check = composeDeclaredInventoryCheck((_text, { complete }) => {
+      seen.push(complete);
+      return { kind: "answered", answer: { kind: "unread" } };
+    });
+    check.inventoryProblem("GET x", { objects: [] });
+    check.inventoryProblem("GET x", { objects: [], onlyIn: [["erp"]] });
+    expect(seen).toEqual([true, false]);
+  });
+
   test("a declared data-analysis rule is the declared rule, then Studio's presentation contract and report rules", () => {
     const group = { ...acmereadDataAnalysis(), toolRule: [`Head ${randomUUID()} `, "with present_answer."] };
     const text: AgentLanguageText = { ...acmereadText(), dataAnalysis: group };
@@ -492,20 +497,13 @@ describe("the composer of a data-declared language", () => {
     expect(withGroup.client.copy).toEqual(without.client.copy);
     expect(withGroup.client.variants.investigation).toEqual(without.client.variants.investigation);
     expect(withGroup.client.variants.operations).toBe(without.client.variants.operations);
-    for (const member of [
-      "planEstimateOperation",
-      "evidenceEvents",
-      "shortfallSentences",
-      "readingRefusalHeadlines",
-      "requirements",
-    ] as const) {
+    for (const member of ["planEstimateOperation", "shortfallSentences", "readingRefusalHeadlines"] as const) {
       expect(withGroup.client[member]).toEqual(without.client[member]);
     }
     expect(withGroup.client.posture.reads(BOUNDS)).toEqual(without.client.posture.reads(BOUNDS));
-    expect(withGroup.client.posture.handoverTerms(BOUNDS)).toBe(without.client.posture.handoverTerms(BOUNDS));
     expect("plan" in withGroup.client.posture).toBe("plan" in without.client.posture);
 
-    const { adapter, toolOverrides, workflowToolRules, grounding, ...rest } = withGroup.server;
+    const { adapter, toolOverrides, workflowTools, workflowToolRules, grounding, ...rest } = withGroup.server;
     const other = without.server;
     expect(rest).toEqual({
       baseDefinitions: other.baseDefinitions,
@@ -526,8 +524,11 @@ describe("the composer of a data-declared language", () => {
     );
     expect(workflowToolRules.investigation).toBe(other.workflowToolRules.investigation as string);
     expect(workflowToolRules.operations).toBe(other.workflowToolRules.operations as string);
+    expect(workflowTools.investigation).toBe(other.workflowTools.investigation);
+    expect(workflowTools.operations).toBe(other.workflowTools.operations);
+    expect(workflowTools["data-analysis"]).toEqual(["run_read_query", "present_answer", "compose_report"]);
     // Without the group, no member of the workflow at all.
-    for (const member of [without.client.variants, other.toolOverrides, other.workflowToolRules]) {
+    for (const member of [without.client.variants, other.toolOverrides, other.workflowTools, other.workflowToolRules]) {
       expect(Object.hasOwn(member, "data-analysis")).toBe(false);
     }
   });
@@ -578,7 +579,6 @@ describe("the composer of a data-declared language", () => {
       today.variants.investigation,
     );
     expect(client.posture.reads(BOUNDS)).toEqual(today.posture.reads(BOUNDS));
-    expect(client.posture.handoverTerms(BOUNDS)).toBe(today.posture.handoverTerms(BOUNDS));
 
     // The deliverable left out or stated as the shared one, and the plan posture left out, which the SDK composes as
     // null, compose today's facet: the shared plan and no plan arm.
@@ -728,13 +728,11 @@ describe("the composer of a data-declared language", () => {
         defect: (t) => clientOf(t).copy.defect,
       },
       investigation: {
-        classifierDescription: (t) => clientOf(t).variants.investigation?.classifierDescription as string,
         objective: (t) => clientOf(t).variants.investigation?.objective as string,
         toolDescription: (t) => serverOf(t).toolOverrides.investigation?.run_read_query?.description as string,
         toolRule: (t) => serverOf(t).workflowToolRules.investigation as string,
       },
       dataAnalysis: {
-        classifierDescription: (t) => clientOf(t).variants["data-analysis"]?.classifierDescription as string,
         objective: (t) => clientOf(t).variants["data-analysis"]?.objective as string,
         // The declared rule, read before the closing Studio appends after one space.
         toolRule: (t) =>
@@ -747,10 +745,9 @@ describe("the composer of a data-declared language", () => {
         qualifier: (t) => clientOf(t).posture.reads(BOUNDS).qualifier,
         title: (t) => clientOf(t).posture.reads(BOUNDS).title,
         body: (t) => clientOf(t).posture.reads(BOUNDS).body,
-        handover: (t) => clientOf(t).posture.handoverTerms(BOUNDS),
       },
       grounding: {
-        omissionAdvice: (t) => serverOf(t).grounding.omissionAdvice,
+        omissionAdvice: (t) => serverOf(t).grounding.omissionAdvice as string,
         ungrounded: (t) => serverOf(t).grounding.ungrounded?.("", NOUN).slice(1) as string,
       },
       advice: {
@@ -758,6 +755,9 @@ describe("the composer of a data-declared language", () => {
         shape: (t) => serverOf(t).adapter.shapeAdvice as string,
       },
     };
+    // The texts of the workflow classifier and of the editor hand-over, which left Studio with #3891: the SDK's data
+    // still states them, and nothing here reads them.
+    const unread = ["investigation.classifierDescription", "dataAnalysis.classifierDescription", "posture.handover"];
     const studioValues: Readonly<Record<string, string>> = { rows: "7", seconds: "2.5", noun: "topic", allowed: "12" };
     const every = Object.keys(studioValues);
 
@@ -765,8 +765,9 @@ describe("the composer of a data-declared language", () => {
     expect(Object.keys(accessors)).toEqual(Object.keys(AGENT_TEXT_FILLS));
     for (const [group, texts] of Object.entries(AGENT_TEXT_FILLS)) {
       const fills = texts as Readonly<Record<string, readonly string[]>>;
-      expect(Object.keys(accessors[group] as object)).toEqual(Object.keys(fills));
-      for (const [name, names] of Object.entries(fills)) {
+      const served = Object.entries(fills).filter(([name]) => !unread.includes(`${group}.${name}`));
+      expect(Object.keys(accessors[group] as object)).toEqual(served.map(([name]) => name));
+      for (const [name, names] of served) {
         const read = (accessors[group] as Record<string, (text: AgentLanguageText) => string>)[name] as (
           text: AgentLanguageText,
         ) => string;
@@ -782,15 +783,8 @@ describe("the composer of a data-declared language", () => {
     }
 
     // The data such a composer would read is refused before it is composed, by name at the fill's pointer.
-    const validator = compileManifestValidator(
-      readFileSync(path.join(import.meta.dir, "../../../../packages/provider-sdk/src/manifest/manifest.schema.json")),
-    );
-    const engine = JSON.parse(
-      readFileSync(
-        path.join(import.meta.dir, "../../../../packages/provider-sdk/tests/fixtures/minimal-manifest.json"),
-        "utf8",
-      ),
-    ).engines[0];
+    const validator = compileManifestValidator(readFileSync(sdkSchemaFile()));
+    const engine = JSON.parse(readFileSync(sdkFixtureFile("minimal-manifest.json"), "utf8")).engines[0];
     engine.agent = { statementLanguage: "acmeread" };
     engine.statementLanguageData = acmereadData();
     expect(validator.validateEngine(engine).admitted).toBe(true);

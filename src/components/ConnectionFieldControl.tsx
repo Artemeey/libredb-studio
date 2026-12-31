@@ -1,24 +1,26 @@
 "use client";
 
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { Database, Globe, Key, Server, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 import { connectionFieldHint, connectionFieldLabel, connectionFieldPlaceholder } from "@/lib/db-ui-config";
-import { type ConnectionFormSpec, type DialogField, dialogFieldDescriptor } from "@/lib/db/connection-form";
+import type { ConnectionFormSpec, DialogField } from "@/lib/db/connection-form";
 import type { DrawnField } from "@/lib/db/connection-field-layout";
 import {
   type BodyConnectionField,
+  type BodyFieldDescriptor,
+  bodyFieldDescriptor,
   type ConnectionFieldIcon,
   type ConnectionFieldTyping,
 } from "@/lib/db/connection-fields";
 
 /**
  * The one renderer for every connection field the dialog does not lay out itself: it draws the control a field's
- * descriptor names (`dialogFieldDescriptor` in src/lib/db/connection-form.ts: a core field's row of
- * src/lib/db/connection-fields.ts, or the descriptor composed for a field its engine declares for itself), with the
+ * descriptor names (a core field's row of src/lib/db/connection-fields.ts, or the descriptor composed for a field its
+ * engine declares for itself, `declaredFieldDescriptor` in src/lib/db/connection-form.ts), with the
  * engine's declared label, placeholder, hint, options and required rule over the descriptor's own words, so a new core
  * field is a descriptor row, a declared field is data of its engine, and neither is markup in `ConnectionModal.tsx`.
  */
@@ -49,7 +51,7 @@ const TYPING_PROPS = {
 } as const satisfies Record<ConnectionFieldTyping, Record<string, string | boolean>>;
 
 const LABEL_CLASS = "text-xs font-medium text-fg-muted";
-const BOX_CLASS = "h-10 bg-panel border-hairline focus:border-brand-tint/50 transition-all text-xs";
+const BOX_CLASS = "h-10 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 transition-all text-xs";
 
 /**
  * The id a declared field hint carries, which the field's input names in `aria-describedby`:
@@ -59,24 +61,30 @@ function fieldHintId(field: DialogField): string {
   return `${field}-hint`;
 }
 
-/** The `aria-describedby` a field's input carries: its declared hint's id, or none when the engine declares no hint. */
-export function describedByHint(config: ConnectionFormSpec, field: DialogField): string | undefined {
-  return connectionFieldHint(config, field) === undefined ? undefined : fieldHintId(field);
+/**
+ * The `aria-describedby` a field's input carries: its hint's id, or none when it has no hint, neither `derived` nor
+ * one the engine declares.
+ */
+export function describedByHint(config: ConnectionFormSpec, field: DialogField, derived?: string): string | undefined {
+  return derived === undefined && connectionFieldHint(config, field) === undefined ? undefined : fieldHintId(field);
 }
 
 /**
  * The hint an engine DECLARES for one connection field (#1085), drawn under that field in the dialog's hint idiom:
- * the muted paragraph `ssl-mode-hint` is, with a test id, and an id the field's input names. Nothing is drawn where
- * the engine declares none.
+ * the muted paragraph `ssl-mode-hint` is, with a test id, and an id the field's input names; or, in its place, the hint
+ * `derived` from the field's value by the engine's declaration, such as the host its host reading reads. Nothing is
+ * drawn where there is neither.
  */
 export function DeclaredFieldHint({
   config,
   field,
+  derived,
 }: {
   readonly config: ConnectionFormSpec;
   readonly field: DialogField;
+  readonly derived?: string;
 }) {
-  const hint = connectionFieldHint(config, field);
+  const hint = derived ?? connectionFieldHint(config, field);
   if (hint === undefined) return null;
   return (
     <p id={fieldHintId(field)} data-testid={fieldHintId(field)} className="text-xs text-fg-muted">
@@ -177,9 +185,14 @@ function PrivateKeyBox({
   );
 }
 
-interface ConnectionFieldControlProps<Field extends DrawnField> {
+export interface ConnectionFieldControlProps<Field extends DrawnField> {
   readonly config: ConnectionFormSpec;
   readonly field: Field;
+  /**
+   * How the field is drawn: its descriptor row for a core field (`bodyFieldDescriptor`), or the descriptor its form
+   * composed for a field its engine declares for itself, as the layout carries it (src/lib/db/connection-field-layout.ts).
+   */
+  readonly descriptor: BodyFieldDescriptor;
   readonly value: string;
   /** Called with the control's own field, so a caller that hands a core field is called with that core field. */
   readonly onChange: (field: Field, value: string) => void;
@@ -187,18 +200,30 @@ interface ConnectionFieldControlProps<Field extends DrawnField> {
   readonly className?: string;
   /** The credential warning, drawn under the field whose descriptor carries it; a caution that blocks nothing. */
   readonly credentialWarning?: string;
+  /**
+   * Drawn to the right of the field's box, such as a button that fills it. The Advanced accordion's smaller box draws
+   * neither this nor the two below.
+   */
+  readonly beside?: ReactNode;
+  /** Drawn right under the field's box, above its hint. */
+  readonly below?: ReactNode;
+  /** The id of what `below` says, which the box names in `aria-describedby` after its hint. */
+  readonly describedBy?: string;
 }
 
 /** One connection field, drawn as its descriptor says. */
 export function ConnectionFieldControl<Field extends DrawnField>({
   config,
   field,
+  descriptor,
   value,
   onChange,
   className,
   credentialWarning,
+  beside,
+  below,
+  describedBy,
 }: ConnectionFieldControlProps<Field>) {
-  const descriptor = dialogFieldDescriptor(config, field);
   const { control } = descriptor;
   const label = connectionFieldLabel(config, field, descriptor.label);
   const placeholder =
@@ -206,6 +231,8 @@ export function ConnectionFieldControl<Field extends DrawnField>({
       ? undefined
       : connectionFieldPlaceholder(config, field, descriptor.placeholder);
   const change = (next: string) => onChange(field, next);
+  const describedByAll =
+    [describedByHint(config, field), describedBy].filter((id) => id !== undefined).join(" ") || undefined;
 
   if (control.kind === "text" && control.compact === true) {
     // The Advanced accordion's smaller box, typed and masked as the descriptor says, so a field Studio stores as secret
@@ -220,7 +247,7 @@ export function ConnectionFieldControl<Field extends DrawnField>({
           placeholder={placeholder}
           aria-describedby={describedByHint(config, field)}
           className={cn(
-            "h-9 bg-panel border-hairline focus:border-hue-orange-tint/50 text-xs",
+            "h-9 bg-panel dark:bg-panel border-hairline focus:border-hue-orange-tint/50 text-xs",
             control.monospace === true && "font-mono",
           )}
         />
@@ -242,7 +269,7 @@ export function ConnectionFieldControl<Field extends DrawnField>({
         onChange={(e) => change(e.target.value)}
         placeholder={placeholder}
         {...(control.numeric === true ? { inputMode: "numeric" as const } : {})}
-        aria-describedby={describedByHint(config, field)}
+        aria-describedby={describedByAll}
         className={cn(BOX_CLASS, control.monospace === true && "font-mono")}
       />
     );
@@ -252,7 +279,7 @@ export function ConnectionFieldControl<Field extends DrawnField>({
         id={field}
         value={value}
         onChange={(e) => change(e.target.value)}
-        aria-describedby={describedByHint(config, field)}
+        aria-describedby={describedByAll}
         className="h-10 w-full rounded-md bg-panel border border-hairline focus:border-brand-tint/50 transition-all text-xs text-fg px-3"
       >
         {control.offerNone && <option value="">None</option>}
@@ -272,7 +299,7 @@ export function ConnectionFieldControl<Field extends DrawnField>({
         placeholder={placeholder}
         {...TYPING_PROPS.verbatim}
         rows={control.rows}
-        aria-describedby={describedByHint(config, field)}
+        aria-describedby={describedByAll}
         className="w-full rounded-md bg-panel border border-hairline focus:border-brand-tint/50 transition-all text-xs font-mono text-fg p-3"
       />
     );
@@ -288,7 +315,17 @@ export function ConnectionFieldControl<Field extends DrawnField>({
           {label}
         </Label>
       </div>
-      {box}
+      {beside === undefined ? (
+        box
+      ) : (
+        <div>
+          <div className="flex gap-2">
+            {box}
+            {beside}
+          </div>
+          {below}
+        </div>
+      )}
       <DeclaredFieldHint config={config} field={field} />
       {descriptor.note !== undefined && config.fieldPlaceholders?.[field] === undefined && (
         <p className="text-xs text-fg-muted">{descriptor.note}</p>
@@ -337,6 +374,7 @@ export function ConnectionFieldGroupRow({
           key={field}
           config={config}
           field={field}
+          descriptor={bodyFieldDescriptor(field)}
           value={values[field] ?? ""}
           onChange={onChange}
           className={fields.length === 1 ? "md:col-span-2" : undefined}

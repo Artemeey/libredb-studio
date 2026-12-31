@@ -1,6 +1,4 @@
-/**
- * The figures an engine reported (`QueryResult.stats`), as the results surface writes them.
- */
+/** The figures an engine reported (`QueryResult.stats`), as the results strip writes them. */
 import { describe, expect, test } from "bun:test";
 import { queryStatsDetail, queryStatsParts, statCompactText, statValueText } from "@/lib/results/query-stats";
 

@@ -6,11 +6,10 @@ import { mock } from "bun:test";
 
 // Mock framer-motion with proper React elements (not plain objects)
 mock.module("framer-motion", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   const handler = {
     get(_target: unknown, prop: string) {
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const MotionComponent = React.forwardRef(
         (
           {
@@ -83,6 +82,14 @@ describe("ConnectionItem", () => {
     );
 
     expect(queryByText("Test PostgreSQL")).not.toBeNull();
+  });
+
+  test("draws no Delete connection where the shell deletes none (#3743)", () => {
+    const { queryByRole } = render(
+      <ConnectionItem connection={mockPostgresConnection} isActive={false} onSelect={defaultOnSelect} />,
+    );
+
+    expect(queryByRole("button", { name: "Delete connection" })).toBeNull();
   });
 
   test("activating the row with Enter or Space selects the connection", () => {

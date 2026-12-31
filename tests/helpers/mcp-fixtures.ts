@@ -13,6 +13,8 @@ import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { getServerAuditBuffer } from "@/lib/audit";
 import { clearProviderCache } from "@/lib/db/factory";
 import { type ProviderTextScrub, providerTextScrub } from "@/lib/db/operations/provider-text";
+import { mcpConnectionUnavailable } from "@/lib/mcp/availability";
+import type { McpCaller, McpListedConnection } from "@/lib/mcp/context";
 import type { ManagedConnection } from "@/lib/seed";
 import { resetCache } from "@/lib/seed";
 
@@ -170,7 +172,7 @@ export function failNextCall(prototype: object, name: string, error: Error): Met
  * lets the first call finish before the others reach the factory's cache, which then serves them
  * and hides a missing join.
  */
-export const CONCURRENT_HOLD_MS = 100;
+const CONCURRENT_HOLD_MS = 100;
 
 export async function holdGate(ms: number = CONCURRENT_HOLD_MS): Promise<void> {
   await new Promise((resolveTick) => setTimeout(resolveTick, ms));
@@ -196,6 +198,14 @@ export async function resetMcpTestState(): Promise<void> {
  * A fake MCP context's `textScrub`: the scrub of the listed connection, which is what the real one answers for a
  * connection with no Vault reference.
  */
-export async function fakeTextScrub(listed: ManagedConnection): Promise<ProviderTextScrub> {
+export async function fakeTextScrub(listed: McpListedConnection): Promise<ProviderTextScrub> {
   return providerTextScrub(listed, "profiled");
+}
+
+/**
+ * A fake MCP context's `unavailable` for `caller`: a seed's sentence, which is what the real one answers for every
+ * connection a fake lists.
+ */
+export function fakeUnavailable(caller: McpCaller): (connection: ManagedConnection) => string | null {
+  return (connection) => mcpConnectionUnavailable(caller, connection);
 }

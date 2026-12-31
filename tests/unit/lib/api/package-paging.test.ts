@@ -11,6 +11,7 @@
  * table, any other statement answers every row it holds.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { VALUE_ROWS } from "@/lib/api/page-rows";
 import { randomUUID } from "node:crypto";
 import {
   type CallContext,
@@ -126,6 +127,7 @@ function editorRun(fake: FakeEngine, statement: string, options: QueryPrepareOpt
   return runEditorQuery(entryConsoleTarget(fake.entry, connection), {
     statement,
     options,
+    rows: VALUE_ROWS,
     ...(params === undefined ? {} : { params }),
     signal: new AbortController().signal,
     route: ROUTE,
@@ -138,6 +140,7 @@ function composedRun(fake: FakeEngine, statement: string, options: QueryPrepareO
   return runEditorQuery(entryConsoleTarget(fake.entry, connection), {
     statement,
     options,
+    rows: VALUE_ROWS,
     composed: true,
     signal: new AbortController().signal,
     route: ROUTE,
@@ -193,7 +196,7 @@ describe("the editor's page on a host-paged package engine", () => {
       { statement: "SELECT * FROM t WHERE n > $1 LIMIT 3", page: { unlimited: true }, params: [7] },
     ]);
 
-    // Load All is one page of 100,000 rows, written the same way.
+    // An unbounded page (`unlimited`) is one page of 100,000 rows, written the same way.
     const big = fakeEngine(HOST_PAGED, 100_002, { cell: () => 1 });
     const all = await editorRun(big, "SELECT * FROM t", { unlimited: true });
     expect(big.requests.map(({ statement }) => statement)).toEqual(["SELECT * FROM t LIMIT 100001"]);
@@ -330,6 +333,35 @@ describe("the editor's page on a package engine that states no paging", () => {
     const notApplied = answering(false);
     const notAppliedPage = await editorRun(notApplied, "SELECT * FROM t", { limit: 2, offset: 4 });
     expect(notAppliedPage.body.pagination).toMatchObject({ hasMore: false });
+  });
+
+  test("a session that applied no page answers every row it holds, since the rows past a cut could never be asked for", async () => {
+    const unpaged = fakeEngine(plantedSqlEngine().record, 1200);
+    const { body } = await editorRun(unpaged, "READ t", { limit: 500 });
+    expect(unpaged.requests).toEqual([{ statement: "READ t", page: { limit: 501, offset: 0 } }]);
+    expect(body.rows).toHaveLength(1200);
+    expect(body.pagination).toEqual({
+      limit: 500,
+      offset: 0,
+      hasMore: false,
+      totalReturned: 1200,
+      wasLimited: false,
+    });
+  });
+
+  test("the last unit of a script answers every row of a session that applied no page", async () => {
+    const unpaged = fakeEngine(plantedSqlEngine().record, 1200);
+    const form = entryConsoleTarget(unpaged.entry, connection).scriptUnit({
+      unit: { sql: "READ t", statements: [{ sql: "READ t" }] } as never,
+      read: { page: { limit: 500 } },
+      rows: VALUE_ROWS,
+      scrub,
+      route: ROUTE,
+    });
+    const limits = (pageApplied: boolean) =>
+      form.pumpLimits({ results: [], warnings: [], executionTimeMs: 0, pageApplied }).maxRows;
+    expect(limits(false)).toBe(Number.MAX_SAFE_INTEGER);
+    expect(limits(true)).toBe(501);
   });
 });
 

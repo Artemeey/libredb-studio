@@ -70,7 +70,7 @@ function withPostgresPackage<T>(read: () => T): T {
 }
 
 /**
- * `read` answered while a catalog serving the committed provider package under packages/<directory> is installed,
+ * `read` answered while a catalog serving the bundled provider package of the key `directory` is installed,
  * which is forgotten after: the engine whose fields a case reads is served from that package.
  */
 function withCommittedPackage<T>(directory: string, read: () => T): T {
@@ -200,6 +200,15 @@ describe("the MCP opt-in", () => {
     const defaults: SeedDefaults = { managed: true, environment: "production" };
     expect(mergeDefaults({ ...baseConn }, defaults).mcp).toBeUndefined();
     expect(mergeDefaults({ ...baseConn, mcp: true }, defaults).mcp).toBe(true);
+  });
+});
+
+describe("the column values setting", () => {
+  servingLibreDB();
+  it("is carried through to the managed connection and never merged from defaults", () => {
+    expect(filterByRoles([{ ...baseConn, agentColumnValues: true }], ["admin"])[0].agentColumnValues).toBe(true);
+    expect(filterByRoles([{ ...baseConn }], ["admin"])[0].agentColumnValues).toBeUndefined();
+    expect(mergeDefaults({ ...baseConn }, { managed: true }).agentColumnValues).toBeUndefined();
   });
 });
 
@@ -557,7 +566,7 @@ describe("filterByRoles: the read-only mode (#1089)", () => {
   });
 });
 
-describe("filterByRoles: the agent credential", () => {
+describe("control 3.38: filterByRoles: the agent credential", () => {
   servingLibreDB();
   const pair = { agentUser: "agent_reader", agentPassword: "${AGENT_PASSWORD}" };
 
@@ -629,7 +638,7 @@ describe("projectSeedFileConnection: the agent credential grant it reads", () =>
   );
 });
 
-describe("the reserved role", () => {
+describe("control 3.28: the reserved role", () => {
   const CALLERS: string[][] = [
     ["*"],
     ["admin"],
@@ -727,6 +736,7 @@ describe("projectUnavailableSeed and filterUnavailableByRoles", () => {
     group: "Shop",
     color: "#112233",
     mcp: true,
+    agentColumnValues: true,
   };
 
   beforeAll(() => {
@@ -746,6 +756,7 @@ describe("projectUnavailableSeed and filterUnavailableByRoles", () => {
       group: "Shop",
       color: "#112233",
       mcp: true,
+      agentColumnValues: true,
       createdAt: new Date("2026-11-20T10:00:00.000Z"),
       managed: true,
       roles: ["user"],

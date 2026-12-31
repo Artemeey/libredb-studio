@@ -3,8 +3,9 @@
  * budgets on the two actions that check the password, the re-issued cookie after a removal, and
  * Cache-Control: no-store on every answer.
  */
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { decodeJwt } from "jose";
 import { cookieJar, deletedCookies, installNextHeadersMock, resetCookieJar } from "../../helpers/next-cookie-jar";
 import { SoftAuthenticator } from "../../helpers/passkey-authenticator";
 import {
@@ -19,6 +20,7 @@ installNextHeadersMock();
 
 const passkeyRoute = await import("@/app/api/auth/passkey/route");
 const { POST: loginRoute } = await import("@/app/api/auth/login/route");
+const { signJWT } = await import("@/lib/auth");
 const { clearRateLimitState } = await import("@/lib/api/rate-limit");
 const { clearTotpReplayState } = await import("@/lib/totp");
 const { ACCOUNT_CHANGED, listPublicAccounts } = await import("@/lib/local-accounts");
@@ -35,7 +37,7 @@ const NOT_FOUND = "No passkey with that id on your account.";
 const CURRENT_CODE_MISSING = "Enter a current code from your authenticator app.";
 const PASSKEYS_OIDC = "Passkeys for this sign-in are managed by your identity provider.";
 const PASSKEYS_LOCAL =
-  "Passkeys need STORAGE_PROVIDER=sqlite or postgres: with STORAGE_PROVIDER=local there is no account registry to keep them in.";
+  "Passkeys need STORAGE_PROVIDER=sqlite, libredb or postgres: with STORAGE_PROVIDER=local there is no account registry to keep them in.";
 const MISCONFIGURED_ORIGIN = "http://passkeys.internal.test";
 
 let fixture: StoreFixture;
@@ -267,6 +269,29 @@ describe("the passkey management route", () => {
     expect((await listed.json()).passkeys).toEqual([]);
   });
 
+  test("registering keeps the session as it is, and removing keeps its time of sign-in and its end", async () => {
+    let signedIn: string;
+    setSystemTime(new Date(Date.now() - 2 * 60 * 60 * 1000));
+    try {
+      signedIn = await signIn(ALICE, ALICE_PASSWORD);
+    } finally {
+      setSystemTime();
+    }
+    const before = decodeJwt(signedIn);
+    expect(before.signedInAt).toBe(before.iat);
+
+    const passkey = await register();
+    expect(currentToken()).toBe(signedIn);
+
+    expect((await post({ action: "remove", id: passkey.id, password: ALICE_PASSWORD })).status).toBe(200);
+    expect(currentToken()).not.toBe(signedIn);
+    expect(decodeJwt(currentToken())).toEqual({
+      ...before,
+      sessionVersion: (before.sessionVersion as number) + 1,
+      iat: expect.any(Number),
+    });
+  });
+
   test("an unknown action is 400; a body over 64 KiB is 413; invalid JSON is 400", async () => {
     await signIn(ALICE, ALICE_PASSWORD);
     for (const action of ["nope", "toString", "__proto__", 7, null]) {
@@ -313,8 +338,9 @@ describe("the passkey management route", () => {
   });
 
   test("OIDC mode and local storage answer 409 with the reason", async () => {
-    await signIn(ALICE, ALICE_PASSWORD);
     process.env.NEXT_PUBLIC_AUTH_PROVIDER = "oidc";
+    const identity = { idpSubject: "subject-alice", idpIssuer: "https://sso.example.com" };
+    cookieJar.set("auth-token", { value: await signJWT({ role: "user", username: ALICE, ...identity }) });
     const oidc = await post({ action: "register-options", password: ALICE_PASSWORD });
     expect(oidc.status).toBe(409);
     expect(await oidc.json()).toEqual({ error: PASSKEYS_OIDC });

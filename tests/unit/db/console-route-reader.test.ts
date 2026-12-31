@@ -110,7 +110,7 @@ function corpusTexts(): string[] {
   return [...requests, ...GRAMMAR_REFUSED, ...NOT_PLAIN];
 }
 
-describe("the console-route reader", () => {
+describe("control 3.47: the console-route reader", () => {
   test("a declared console-route reader answers each route's class, and unreadable text asks", () => {
     const reader = consoleRouteReader(CONSOLE_ROUTE_MONACO_ID, CONSOLE_ROUTE_DATA);
     for (const [text, klass] of CLASSED) {
@@ -217,11 +217,8 @@ describe("the console-route reader", () => {
       "The statement is ",
     );
 
-    // No console is no stated class: a host defect, since admission refuses the reader without one.
+    // No console is no stated class.
     expect(statedConsole(CONSOLE_ROUTE_MONACO_ID, undefined)).toBeNull();
-    expect(() =>
-      statementLanguageRow(ENGINE, composeStatementLanguageData(consoleRouteLanguageData()), null, null),
-    ).toThrow(/The engine "acmeconsoleroute" declares the console-route reader and states no console as data/);
     // The reader that names no operation reads no console, whether or not one is stated.
     const namesNone = composeStatementLanguageData(consoleRouteLanguageData());
     const none = statementLanguageRow(

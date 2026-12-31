@@ -1,12 +1,12 @@
 import { describe, test, expect, beforeEach, afterEach, mock, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import type { ServerStorageProvider } from "@/lib/storage/types";
+import type { OwnerClaimOffer, OwnerRowsMove, StoredOwnerClaim } from "@/lib/storage/types";
 import { logger } from "@/lib/logger";
 
 // ── Mock pg ──────────────────────────────────────────────────────────────────
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
+/* oxlint-disable typescript/no-explicit-any */
 const mockQuery = mock(async (..._args: any[]): Promise<any> => ({ rows: [] }));
 const mockRelease = mock(() => {});
 const mockEnd = mock(async () => {});
@@ -49,7 +49,7 @@ const mockPoolConstructor = mock(() => {
 mock.module("pg", () => ({
   Pool: mockPoolConstructor,
 }));
-/* eslint-enable @typescript-eslint/no-explicit-any */
+/* oxlint-enable typescript/no-explicit-any */
 
 import { VERSION_TWO_NOT_RECORDED } from "@/lib/storage/envelope-settings";
 import { closeStorageProvider } from "@/lib/storage/factory";
@@ -65,7 +65,9 @@ import {
 } from "../../../../helpers/single-engine-fields";
 import {
   AccountWriteConflict,
+  HIGHEST_SETTINGS_VERSION,
   LastAdminError,
+  OwnerClaimConflict,
   PasskeyRegistrationConflict,
   PasskeyRemovalConflict,
   PasskeySignInConflict,
@@ -74,7 +76,7 @@ import {
 } from "@/lib/storage/types";
 
 describe("PostgresStorageProvider", () => {
-  let provider: ServerStorageProvider;
+  let provider: PostgresStorageProvider;
 
   beforeEach(() => {
     mockQuery.mockClear();
@@ -101,86 +103,99 @@ describe("PostgresStorageProvider", () => {
     expect(tableDdl()).toContain("CREATE TABLE IF NOT EXISTS user_storage");
   });
 
-  test("initialize disables SSL for localhost when no ssl params", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://localhost:5432/test");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
+  /** The options of the one Pool initialize built. */
+  const poolConfig = (): { connectionString?: string; ssl?: unknown; sslnegotiation?: unknown } =>
+    (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
+      connectionString?: string;
       ssl?: unknown;
+      sslnegotiation?: unknown;
     };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+
+  test("a connection has 30 seconds to be made, so one that is accepted and never answered gives its place back", async () => {
+    await provider.initialize();
+    expect(poolConfig()).toMatchObject({ max: 5, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 30_000 });
   });
 
-  test("initialize disables SSL when sslmode=disable", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://localhost:5432/test?sslmode=disable");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+  // Studio alone decides the pool's TLS (src/lib/pg-ssl.ts): the pool gets the URL without its TLS keys, the one
+  // `ssl` option Studio decided and `sslnegotiation`, so pg's own reading of those keys and of the environment never
+  // applies.
+  test("initialize gives the pool the URL without its TLS keys and the ssl option Studio decided", async () => {
+    const cases: Array<[string, string, unknown]> = [
+      ["postgresql://localhost:5432/test", "postgresql://localhost:5432/test", false],
+      ["postgresql://localhost:5432/test?sslmode=disable", "postgresql://localhost:5432/test", false],
+      ["postgresql://host.docker.internal:5432/test", "postgresql://host.docker.internal:5432/test", false],
+      ["postgresql://127.0.0.42:5432/test", "postgresql://127.0.0.42:5432/test", false],
+      [
+        "postgresql://db.example.com:5432/test?sslmode=require&application_name=studio",
+        "postgresql://db.example.com:5432/test?application_name=studio",
+        { rejectUnauthorized: true },
+      ],
+      [
+        "postgresql://db.example.com:5432/test?sslmode=verify-system",
+        "postgresql://db.example.com:5432/test",
+        { rejectUnauthorized: true },
+      ],
+      [
+        "postgresql://db.example.com:5432/test?sslmode=no-verify",
+        "postgresql://db.example.com:5432/test",
+        { rejectUnauthorized: false },
+      ],
+      [
+        "postgresql://db.internal.example:5432/test",
+        "postgresql://db.internal.example:5432/test",
+        { rejectUnauthorized: false },
+      ],
+    ];
+    for (const [url, connectionString, ssl] of cases) {
+      mockPoolConstructor.mockClear();
+      const built = new PostgresStorageProvider(url);
+      // oxlint-disable-next-line no-await-in-loop -- each case reads the one Pool its initialize built.
+      await built.initialize();
+      const { sslnegotiation } = poolConfig();
+      expect({ url, connectionString: poolConfig().connectionString, ssl: poolConfig().ssl, sslnegotiation }).toEqual({
+        url,
+        connectionString,
+        ssl,
+        sslnegotiation: "postgres",
+      });
+      // oxlint-disable-next-line no-await-in-loop -- closed before the next case builds its own.
+      await built.close();
+    }
   });
 
-  test("initialize disables SSL for docker local host aliases", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://host.docker.internal:5432/test");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+  test("initialize refuses a TLS setting Studio does not take, naming STORAGE_POSTGRES_URL, and builds no pool", async () => {
+    const refused = new PostgresStorageProvider("postgresql://studio:s3cr3t-pw@db.example.com:5432/test?ssl=false");
+    const error = await refused.initialize().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toBe(
+      "STORAGE_POSTGRES_URL sets ssl, which Studio does not take: TLS is set with sslmode, sslrootcert, sslcert and sslkey only",
+    );
+    expect(mockPoolConstructor).not.toHaveBeenCalled();
+    await refused.close();
   });
 
-  test("initialize enables SSL when sslmode=require", async () => {
-    const cloudProvider = new PostgresStorageProvider("postgresql://db.example.com:5432/test?sslmode=require");
-    await cloudProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toEqual({ rejectUnauthorized: false });
-    await cloudProvider.close();
+  test("initialize refuses a key that names an option Studio sets for the pool, and builds no pool", async () => {
+    const refused = new PostgresStorageProvider("postgresql://db.example.com:5432/test?max=20");
+    const error = await refused.initialize().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toBe("STORAGE_POSTGRES_URL sets max, which Studio sets itself: remove it from the URL");
+    expect(mockPoolConstructor).not.toHaveBeenCalled();
+    await refused.close();
   });
 
-  // D26: `verify-system` is this product's own mode name, and STORAGE_POSTGRES_URL is read
-  // for libpq's sslmode - so a URL naming it used to fall through every branch and land on
-  // the non-local default, `rejectUnauthorized: false`. Someone who typed the verifying mode
-  // got no verification and no complaint. It is now the one value in this reader that
-  // actually verifies.
-  test("initialize verifies the chain when the URL names the form's verify-system mode", async () => {
-    const cloudProvider = new PostgresStorageProvider("postgresql://db.example.com:5432/test?sslmode=verify-system");
-    await cloudProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toEqual({ rejectUnauthorized: true });
-    await cloudProvider.close();
-  });
-
-  test("initialize enables SSL for non-local hosts by default", async () => {
-    const cloudProvider = new PostgresStorageProvider("postgresql://db.internal.example:5432/test");
-    await cloudProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toEqual({ rejectUnauthorized: false });
-    await cloudProvider.close();
-  });
-
-  test("initialize disables SSL for all loopback 127.x.x.x addresses", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://127.0.0.42:5432/test");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+  test("initialize refuses a URL of only blanks and line breaks as empty, and builds no pool", async () => {
+    const blank = new PostgresStorageProvider(" \t\r\n");
+    const error = await blank.initialize().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toBe("STORAGE_POSTGRES_URL is empty");
+    expect(mockPoolConstructor).not.toHaveBeenCalled();
+    await blank.close();
   });
 
   test("getAllData returns parsed collections", async () => {
@@ -256,7 +271,7 @@ describe("PostgresStorageProvider", () => {
       return { rows: [] };
     });
     try {
-      const encrypted = withCredentialEncryption(provider as PostgresStorageProvider);
+      const encrypted = withCredentialEncryption(provider);
       await encrypted.initialize();
       const connections = SINGLE_ENGINE_TYPES.map((type) => singleEngineConnection(type));
       await encrypted.setCollection("u@example.org", "connections", connections);
@@ -304,140 +319,47 @@ describe("PostgresStorageProvider", () => {
     expect(mockEnd).toHaveBeenCalledTimes(1);
   });
 
-  test("mergeData uses transaction", async () => {
-    await provider.initialize();
-
-    const mockClientQuery = mock(async (): Promise<{ rows: unknown[] }> => ({ rows: [] }));
-    const client = poolClient({
-      query: mockClientQuery,
-      release: mock(() => {}),
-    });
-    mockPool.connect = mock(async () => client);
-
-    await provider.mergeData("admin@test.com", {
-      connections: [
-        { id: "c1", name: "Test", type: "postgres", createdAt: new Date() } as import("@/lib/types").DatabaseConnection,
-      ],
-    });
-
-    const queries = (mockClientQuery.mock.calls as unknown[][]).map((c) => c[0] as string);
-    expect(queries[0]).toBe("BEGIN");
-    expect(queries[queries.length - 1]).toBe("COMMIT");
-  });
-
-  test("mergeData rolls back on error and releases client", async () => {
-    await provider.initialize();
-
-    let callCount = 0;
-    const mockClientQuery = mock(async (sql: string): Promise<{ rows: unknown[] }> => {
-      callCount++;
-      // Fail on the INSERT (3rd call: BEGIN, then INSERT fails)
-      if (callCount === 2) throw new Error("Insert failed");
-      return { rows: [] };
-    });
-    const mockClientRelease = mock(() => {});
-    const client = poolClient({
-      query: mockClientQuery,
-      release: mockClientRelease,
-    });
-    mockPool.connect = mock(async () => client);
-
-    await expect(
-      provider.mergeData("admin@test.com", {
-        connections: [
-          {
-            id: "c1",
-            name: "Test",
-            type: "postgres",
-            createdAt: new Date(),
-          } as import("@/lib/types").DatabaseConnection,
-        ],
-      }),
-    ).rejects.toThrow("Insert failed");
-
-    // ROLLBACK should have been called
-    const queries = (mockClientQuery.mock.calls as unknown[][]).map((c) => c[0] as string);
-    expect(queries).toContain("ROLLBACK");
-    // Client always released (finally block)
-    expect(mockClientRelease).toHaveBeenCalledTimes(1);
-  });
-
-  test("mergeData only writes provided collections", async () => {
-    await provider.initialize();
-
-    const mockClientQuery = mock(async (): Promise<{ rows: unknown[] }> => ({ rows: [] }));
-    const client = poolClient({
-      query: mockClientQuery,
-      release: mock(() => {}),
-    });
-    mockPool.connect = mock(async () => client);
-
-    await provider.mergeData("admin@test.com", {
-      connections: [
-        { id: "c1", name: "Test", type: "postgres", createdAt: new Date() } as import("@/lib/types").DatabaseConnection,
-      ],
-    });
-
-    const queries = (mockClientQuery.mock.calls as unknown[][]).map((c) => c[0] as string);
-    // BEGIN + 1 INSERT + COMMIT = 3 queries
-    expect(queries.length).toBe(3);
-    expect(queries[0]).toBe("BEGIN");
-    expect(queries[1]).toContain("INSERT INTO user_storage");
-    expect(queries[2]).toBe("COMMIT");
-  });
-
   test("mergeOverStoredConnections reads the stored connections row under a row lock in the transaction it writes in", async () => {
     await provider.initialize();
     const storedText = JSON.stringify([{ id: "c1", name: "Stored" }]);
-    const mockClientQuery = mock(
-      async (sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> =>
-        sql.startsWith("SELECT") ? { rows: [{ data: storedText }] } : { rows: [] },
+    const mockClientQuery = mock(async (sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> =>
+      sql.startsWith("SELECT") ? { rows: [{ data: storedText }] } : { rows: [] },
     );
     const client = poolClient({ query: mockClientQuery, release: mock(() => {}) });
     mockPool.connect = mock(async () => client);
     const written = [{ id: "c1", name: "Written" }] as unknown as import("@/lib/types").DatabaseConnection[];
     const seen: (string | null)[] = [];
 
-    await (provider as PostgresStorageProvider).mergeOverStoredConnections(
-      "admin@test.com",
-      { dismissed_seeds: ["seed-1"] },
-      (stored) => {
-        seen.push(stored);
-        return written;
-      },
-    );
+    await (provider as PostgresStorageProvider).mergeOverStoredConnections("admin@test.com", (stored) => {
+      seen.push(stored);
+      return written;
+    });
 
     const calls = mockClientQuery.mock.calls as unknown as [string, unknown[]][];
     expect(calls.map(([sql]) => sql.replace(/\s+/g, " ").trim().split(" ").slice(0, 3).join(" "))).toEqual([
       "BEGIN",
       "SELECT data FROM",
       "INSERT INTO user_storage",
-      "INSERT INTO user_storage",
       "COMMIT",
     ]);
     expect(calls[1]?.[0]).toContain("WHERE user_id = $1 AND collection = $2 FOR UPDATE");
     expect(calls[1]?.[1]).toEqual(["admin@test.com", "connections"]);
     expect(seen).toEqual([storedText]);
-    expect([calls[2]?.[1], calls[3]?.[1]]).toEqual([
-      ["admin@test.com", "connections", JSON.stringify(written)],
-      ["admin@test.com", "dismissed_seeds", JSON.stringify(["seed-1"])],
-    ]);
+    expect(calls[2]?.[1]).toEqual(["admin@test.com", "connections", JSON.stringify(written)]);
   });
 
   test("mergeOverStoredConnections hands null for no stored row, and rolls back with nothing written when the list throws", async () => {
     await provider.initialize();
-    const mockClientQuery = mock(
-      async (_sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> => ({
-        rows: [],
-      }),
-    );
+    const mockClientQuery = mock(async (_sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> => ({
+      rows: [],
+    }));
     const client = poolClient({ query: mockClientQuery, release: mock(() => {}) });
     mockPool.connect = mock(async () => client);
     const refusal = new Error("refused");
     const seen: (string | null)[] = [];
 
     await expect(
-      (provider as PostgresStorageProvider).mergeOverStoredConnections("admin@test.com", { history: [] }, (stored) => {
+      (provider as PostgresStorageProvider).mergeOverStoredConnections("admin@test.com", (stored) => {
         seen.push(stored);
         throw refusal;
       }),
@@ -670,9 +592,8 @@ describe("PostgresStorageProvider", () => {
 
   test("a guarded write locks the enabled admins first and commits when one remains", async () => {
     await provider.initialize();
-    const clientQuery = mock(
-      async (sql: string): Promise<{ rows: unknown[] }> =>
-        sql.includes("COUNT(*)") ? { rows: [{ n: 1 }] } : { rows: [] },
+    const clientQuery = mock(async (sql: string): Promise<{ rows: unknown[] }> =>
+      sql.includes("COUNT(*)") ? { rows: [{ n: 1 }] } : { rows: [] },
     );
     const release = mock(() => {});
     mockPool.connect = mock(async () => poolClient({ query: clientQuery, release }));
@@ -687,9 +608,8 @@ describe("PostgresStorageProvider", () => {
 
   test("a guarded write that would leave no enabled admin rolls back with LastAdminError", async () => {
     await provider.initialize();
-    const clientQuery = mock(
-      async (sql: string): Promise<{ rows: unknown[]; rowCount: number }> =>
-        sql.includes("COUNT(*)") ? { rows: [{ n: "0" }], rowCount: 1 } : { rows: [], rowCount: 1 },
+    const clientQuery = mock(async (sql: string): Promise<{ rows: unknown[]; rowCount: number }> =>
+      sql.includes("COUNT(*)") ? { rows: [{ n: "0" }], rowCount: 1 } : { rows: [], rowCount: 1 },
     );
     const release = mock(() => {});
     mockPool.connect = mock(async () => poolClient({ query: clientQuery, release }));
@@ -837,10 +757,15 @@ describe("PostgresStorageProvider", () => {
     expect(sql).not.toContain("CREATE INDEX");
   });
 
-  test("initialize creates only the passkey indexes the schema lacks", async () => {
+  test("initialize creates only the indexes the schema lacks", async () => {
     const lookup =
       "SELECT index_name FROM unnest($1::text[]) AS wanted(index_name) WHERE to_regclass(index_name) IS NULL";
-    const indexes = ["passkey_credentials_account", "passkey_spent_challenges_expiry"];
+    const indexes = [
+      "passkey_credentials_account",
+      "passkey_spent_challenges_expiry",
+      "storage_owner_claims_moved_key",
+      "storage_owner_claims_moved_subject",
+    ];
 
     /** The index lookup and the index DDL initialize sends, with the lookup answering `missing`. */
     async function afterTables(missing: string[]): Promise<unknown[][]> {
@@ -856,10 +781,10 @@ describe("PostgresStorageProvider", () => {
         mockQuery.mockImplementation(async () => ({ rows: [] }));
       }
       const calls = mockQuery.mock.calls as unknown[][];
-      return calls.filter((call) => call[0] === lookup || String(call[0]).startsWith("CREATE INDEX"));
+      return calls.filter((call) => call[0] === lookup || /^CREATE (UNIQUE )?INDEX/.test(String(call[0])));
     }
 
-    // A DBA-managed schema that already has both: nothing but the lookup after the tables.
+    // A DBA-managed schema that already has them all: nothing but the lookup after the tables.
     expect(await afterTables([])).toEqual([[lookup, [indexes]]]);
 
     // A schema missing one creates exactly that one.
@@ -868,11 +793,13 @@ describe("PostgresStorageProvider", () => {
       "CREATE INDEX IF NOT EXISTS passkey_spent_challenges_expiry ON passkey_spent_challenges (expires_at)",
     ]);
 
-    // A fresh schema creates both, in order.
+    // A fresh schema creates each, in order.
     expect((await afterTables(indexes)).map((call) => call[0])).toEqual([
       lookup,
       "CREATE INDEX IF NOT EXISTS passkey_credentials_account ON passkey_credentials (account_email)",
       "CREATE INDEX IF NOT EXISTS passkey_spent_challenges_expiry ON passkey_spent_challenges (expires_at)",
+      "CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_key ON storage_owner_claims (legacy_key) WHERE state = 'moved'",
+      "CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_subject ON storage_owner_claims (subject) WHERE state = 'moved'",
     ]);
   });
 
@@ -925,7 +852,7 @@ describe("PostgresStorageProvider", () => {
         (error: unknown) => error as Error,
       );
       expect(failure?.message).toBe(
-        "PostgreSQL storage cannot create or check its tables: the user in STORAGE_POSTGRES_URL lacks a privilege. It needs CREATE on the schema, and REFERENCES on accounts to create the passkey tables, or a DBA creates passkey_users, passkey_credentials and passkey_spent_challenges with their two indexes first (docs/STORAGE.md, Manual Table Creation).",
+        "PostgreSQL storage cannot create or check its tables: the user in STORAGE_POSTGRES_URL lacks a privilege. It needs CREATE on the schema, and REFERENCES on accounts to create the passkey tables, or a DBA creates passkey_users, passkey_credentials, passkey_spent_challenges and storage_owner_claims with their two indexes each first (docs/STORAGE.md, Manual Table Creation).",
       );
       expect(failure?.cause).toBe(denied);
       expect(errorSpy).toHaveBeenCalledTimes(1);
@@ -1086,6 +1013,12 @@ describe("PostgresStorageProvider", () => {
     "passkey_users",
     "passkey_credentials",
     "passkey_spent_challenges",
+    "provider_set_versions",
+    "provider_set_plans",
+    "provider_replicas",
+    "storage_owner_claims",
+    "settings_versions",
+    "settings_secrets",
   ];
 
   test("initialize creates storage_meta with the other tables", async () => {
@@ -1162,7 +1095,7 @@ describe("PostgresStorageProvider", () => {
     ]);
   });
 
-  test("rewriteStoredCredentials locks storage_meta, accounts and user_storage in that order, backs up every store table in its schema, rewrites and marks v2 in one transaction", async () => {
+  test("rewriteStoredCredentials locks storage_meta, accounts, user_storage and settings_versions in that order, backs up every store table in its schema, rewrites and marks v2 in one transaction", async () => {
     await provider.initialize();
     const factor = randomUUID();
     const client = scriptedClient((sql) => {
@@ -1197,7 +1130,7 @@ describe("PostgresStorageProvider", () => {
     });
     expect(client.statements).toEqual([
       { sql: "BEGIN", params: [] },
-      { sql: "LOCK TABLE storage_meta, accounts, user_storage IN EXCLUSIVE MODE", params: [] },
+      { sql: "LOCK TABLE storage_meta, accounts, user_storage, settings_versions IN EXCLUSIVE MODE", params: [] },
       { sql: "SELECT value FROM storage_meta WHERE key = $1", params: ["credential_envelope"] },
       ...BACKED_UP.map((table) => ({ sql: `CREATE TABLE ${table}_${suffix} AS TABLE ${table}`, params: [] })),
       {
@@ -1296,7 +1229,7 @@ describe("PostgresStorageProvider", () => {
     expect(result).toEqual({ kind: "already-retired" });
     expect(client.sql()).toEqual([
       "BEGIN",
-      "LOCK TABLE storage_meta, accounts, user_storage IN EXCLUSIVE MODE",
+      "LOCK TABLE storage_meta, accounts, user_storage, settings_versions IN EXCLUSIVE MODE",
       "SELECT value FROM storage_meta WHERE key = $1",
       "COMMIT",
     ]);
@@ -1713,7 +1646,624 @@ describe("PostgresStorageProvider", () => {
     expect(await provider.renamePasskey(ACCOUNT.email, "other", "Laptop")).toBe(false);
   });
 
+  // ── Provider set tables ──────────────────────────────────────────────────────
+  // The driver mechanics only: tests/live/provider-set-store-postgres.ts runs the contract, concurrent applies
+  // included, against a real PostgreSQL.
+
+  const SET_ROW = {
+    version: "2",
+    digest: "a".repeat(64),
+    author: "applier@example.com",
+    action: "install",
+    subject: "@libredb/provider-redis 0.1.4",
+    created_at: "2026-12-15T00:10:00.000Z",
+    document: '{"schema":"libredb.provider-set/1"}',
+  };
+  const PLAN: import("@/lib/storage/types").StoredProviderPlan = {
+    id: "0123456789abcdef0123456789abcdef",
+    baseVersion: 1,
+    document: '{"schema":"libredb.provider-set/1"}',
+    digest: "b".repeat(64),
+    action: "upgrade",
+    subject: "@libredb/provider-redis 0.1.5",
+    report: "{}",
+    author: "planner@example.com",
+    createdAt: "2026-12-15T00:00:00.000Z",
+    expiresAt: "2026-12-15T00:15:00.000Z",
+  };
+  const PLAN_ROW = {
+    id: PLAN.id,
+    base_version: "1",
+    document: PLAN.document,
+    digest: PLAN.digest,
+    action: PLAN.action,
+    subject: PLAN.subject,
+    report: PLAN.report,
+    author: PLAN.author,
+    created_at: PLAN.createdAt,
+    expires_at: PLAN.expiresAt,
+  };
+  /** The first words of each statement, whitespace collapsed. */
+  const heads = (sql: string[], words = 3): string[] =>
+    sql.map((each) => each.replace(/\s+/g, " ").trim().split(" ").slice(0, words).join(" "));
+
+  test("initialize creates the three provider set tables in the same statement as the others", async () => {
+    await provider.initialize();
+    for (const table of ["provider_set_versions", "provider_set_plans", "provider_replicas"]) {
+      expect(tableDdl()).toContain(`CREATE TABLE IF NOT EXISTS ${table} (`);
+    }
+  });
+
+  test("the set versions are read newest first, with numeric text coerced and the document only where asked", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    mockQuery.mockResolvedValueOnce({ rows: [SET_ROW] });
+    expect(await provider.readDesiredProviderSet()).toEqual({
+      version: 2,
+      digest: SET_ROW.digest,
+      author: SET_ROW.author,
+      action: "install",
+      subject: SET_ROW.subject,
+      createdAt: SET_ROW.created_at,
+      document: SET_ROW.document,
+    });
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    expect(await provider.readDesiredProviderSet()).toBeNull();
+    const summary = Object.fromEntries(Object.entries(SET_ROW).filter(([key]) => key !== "document"));
+    mockQuery.mockResolvedValueOnce({ rows: [summary] });
+    expect(await provider.listProviderSetVersions()).toEqual([
+      {
+        version: 2,
+        digest: SET_ROW.digest,
+        author: SET_ROW.author,
+        action: "install",
+        subject: SET_ROW.subject,
+        createdAt: SET_ROW.created_at,
+      },
+    ]);
+    mockQuery.mockResolvedValueOnce({ rows: [SET_ROW] });
+    expect((await provider.readProviderSetVersion(2))?.version).toBe(2);
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    expect(await provider.readProviderSetVersion(3)).toBeNull();
+    const calls = mockQuery.mock.calls as unknown as [string, unknown[]?][];
+    expect(calls[0][0]).toContain("FROM provider_set_versions ORDER BY version DESC LIMIT 1");
+    expect(calls[2][0]).not.toContain("document");
+    expect(calls[2][0]).toContain("ORDER BY version DESC");
+    expect(calls[3]).toEqual([expect.stringContaining("FROM provider_set_versions WHERE version = $1"), [2]]);
+  });
+
+  test("writeProviderPlan purges the plans expired before the cutoff and inserts the plan in one transaction", async () => {
+    await provider.initialize();
+    const client = scriptedClient();
+    await provider.writeProviderPlan(PLAN, "2026-12-14T00:00:00.000Z");
+    expect(heads(client.sql())).toEqual([
+      "BEGIN",
+      "DELETE FROM provider_set_plans",
+      "INSERT INTO provider_set_plans",
+      "COMMIT",
+    ]);
+    expect(client.statements[1].params).toEqual(["2026-12-14T00:00:00.000Z"]);
+    expect(client.statements[1].sql).toContain("WHERE expires_at < $1");
+    expect(client.statements[2].params).toEqual([
+      PLAN.id,
+      1,
+      PLAN.document,
+      PLAN.digest,
+      "upgrade",
+      PLAN.subject,
+      "{}",
+      PLAN.author,
+      PLAN.createdAt,
+      PLAN.expiresAt,
+    ]);
+  });
+
+  test("readProviderPlan reads the row as stored, or null", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    mockQuery.mockResolvedValueOnce({ rows: [PLAN_ROW] });
+    expect(await provider.readProviderPlan(PLAN.id)).toEqual(PLAN);
+    mockQuery.mockResolvedValueOnce({ rows: [] });
+    expect(await provider.readProviderPlan("unknown")).toBeNull();
+    expect((mockQuery.mock.calls as unknown as [string, unknown[]][])[0][1]).toEqual([PLAN.id]);
+  });
+
+  test("applyProviderPlan holds the plan row, then the versions table, compares the base and appends, then deletes the plan", async () => {
+    await provider.initialize();
+    const client = scriptedClient((sql) => {
+      if (sql.includes("FROM provider_set_plans")) return { rows: [PLAN_ROW] };
+      if (sql.includes("MAX(version)")) return { rows: [{ version: 1 }] };
+      return {};
+    });
+    const applied = await provider.applyProviderPlan({
+      id: PLAN.id,
+      author: "applier@example.com",
+      now: "2026-12-15T00:10:00.000Z",
+    });
+    expect(applied).toEqual({
+      version: 2,
+      digest: PLAN.digest,
+      author: "applier@example.com",
+      action: "upgrade",
+      subject: PLAN.subject,
+      createdAt: "2026-12-15T00:10:00.000Z",
+      document: PLAN.document,
+    });
+    expect(heads(client.sql(), 2)).toEqual([
+      "BEGIN",
+      "SELECT id,",
+      "LOCK TABLE",
+      "SELECT COALESCE(MAX(version),",
+      "INSERT INTO",
+      "DELETE FROM",
+      "COMMIT",
+    ]);
+    expect(client.statements[1].sql).toContain("WHERE id = $1 FOR UPDATE");
+    expect(client.statements[2].sql).toBe("LOCK TABLE provider_set_versions IN EXCLUSIVE MODE");
+    expect(client.statements[4].params).toEqual([
+      2,
+      PLAN.digest,
+      "applier@example.com",
+      "upgrade",
+      PLAN.subject,
+      "2026-12-15T00:10:00.000Z",
+      PLAN.document,
+    ]);
+    expect(client.statements[5].params).toEqual([PLAN.id]);
+  });
+
+  test("applyProviderPlan refuses a missing plan, an expired plan and a moved base, rolls back and writes nothing", async () => {
+    await provider.initialize();
+    const cases: { reason: string; plan: unknown[]; highest: unknown; now: string }[] = [
+      { reason: "plan-missing", plan: [], highest: 1, now: "2026-12-15T00:10:00.000Z" },
+      { reason: "plan-expired", plan: [PLAN_ROW], highest: 1, now: PLAN.expiresAt },
+      { reason: "base-moved", plan: [PLAN_ROW], highest: "2", now: "2026-12-15T00:10:00.000Z" },
+    ];
+    for (const each of cases) {
+      const client = scriptedClient((sql) => {
+        if (sql.includes("FROM provider_set_plans")) return { rows: each.plan };
+        if (sql.includes("MAX(version)")) return { rows: [{ version: each.highest }] };
+        return {};
+      });
+      // oxlint-disable-next-line no-await-in-loop -- one scripted client at a time.
+      await expect(
+        provider.applyProviderPlan({ id: PLAN.id, author: "a@example.com", now: each.now }),
+      ).rejects.toMatchObject({
+        name: "ProviderSetConflict",
+        reason: each.reason,
+      });
+      expect(client.sql().at(-1)).toBe("ROLLBACK");
+      expect(client.sql().some((sql) => sql.startsWith("INSERT") || sql.startsWith("DELETE"))).toBe(false);
+    }
+  });
+
+  test("a replica row is upserted, listed by name and pruned by last seen", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    const row: import("@/lib/storage/types").StoredReplica = {
+      replica: "studio-0",
+      runningVersion: 2,
+      runningDigest: "c".repeat(64),
+      state: "install-failed",
+      detail: "[]",
+      bootedAt: "2026-12-15T00:00:00.000Z",
+      seenAt: "2026-12-15T00:01:00.000Z",
+    };
+    await provider.reportReplica(row);
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          replica: "studio-0",
+          running_version: "2",
+          running_digest: row.runningDigest,
+          state: row.state,
+          detail: "[]",
+          booted_at: row.bootedAt,
+          seen_at: row.seenAt,
+        },
+        {
+          replica: "studio-1",
+          running_version: null,
+          running_digest: null,
+          state: "serving",
+          detail: null,
+          booted_at: row.bootedAt,
+          seen_at: row.seenAt,
+        },
+      ],
+    });
+    expect(await provider.listReplicas()).toEqual([
+      row,
+      {
+        replica: "studio-1",
+        runningVersion: null,
+        runningDigest: null,
+        state: "serving",
+        detail: null,
+        bootedAt: row.bootedAt,
+        seenAt: row.seenAt,
+      },
+    ]);
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: 3 });
+    expect(await provider.pruneReplicas("2026-12-14T00:00:00.000Z")).toBe(3);
+    mockQuery.mockResolvedValueOnce({ rows: [], rowCount: null });
+    expect(await provider.pruneReplicas("2026-12-14T00:00:00.000Z")).toBe(0);
+    const calls = mockQuery.mock.calls as unknown as [string, unknown[]?][];
+    expect(calls[0][0]).toContain("ON CONFLICT (replica) DO UPDATE SET");
+    expect(calls[0][1]).toEqual(["studio-0", 2, row.runningDigest, "install-failed", "[]", row.bootedAt, row.seenAt]);
+    expect(calls[1][0]).toContain("ORDER BY replica");
+    expect(calls[2]).toEqual(["DELETE FROM provider_replicas WHERE seen_at < $1", ["2026-12-14T00:00:00.000Z"]]);
+  });
+
+  /** A settings read as the pool gets it: a query with a time limit of its own. */
+  interface SettingsRead {
+    text: string;
+    query_timeout: number;
+  }
+
+  test("initialize creates the two settings tables in the same statement as the others", async () => {
+    await provider.initialize();
+    for (const table of ["settings_versions", "settings_secrets"]) {
+      expect(tableDdl()).toContain(`CREATE TABLE IF NOT EXISTS ${table} (`);
+    }
+  });
+
+  test("the settings and the store's role are read under a limit of 2 seconds, here and on the server", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    const answer = (rows: unknown[]) => [{ rows: [] }, { rows }] as never;
+    const version = { version: "2", document: "d", signature: "s" };
+    mockQuery.mockResolvedValueOnce(answer([{ ...version, sealed: '{ "A_NAME" : "one", "B_NAME" : "two" }' }]));
+    expect(await provider.readNewestSettings()).toEqual({
+      newest: { ...version, version: 2 },
+      sealed: { A_NAME: "one", B_NAME: "two" },
+    });
+    mockQuery.mockResolvedValueOnce(answer([{ version: null, document: null, signature: null, sealed: "{}" }]));
+    expect(await provider.readNewestSettings()).toEqual({ newest: null, sealed: {} });
+    mockQuery.mockResolvedValueOnce(answer([version]));
+    expect(await provider.listSettingsVersions(20)).toEqual([{ ...version, version: 2 }]);
+    mockQuery.mockResolvedValueOnce(answer([version]));
+    expect(await provider.readSettingsVersion(2)).toEqual({ ...version, version: 2 });
+    mockQuery.mockResolvedValueOnce(answer([]));
+    expect(await provider.readSettingsVersion(3)).toBeNull();
+    mockQuery.mockResolvedValueOnce(answer([{ rolsuper: true }]));
+    expect(await provider.storeRoleIsSuperuser()).toBe(true);
+
+    const reads = (mockQuery.mock.calls as unknown as [SettingsRead][]).map(([read]) => read);
+    expect(reads.map((read) => read.query_timeout)).toEqual([2000, 2000, 2000, 2000, 2000, 2000]);
+    expect(reads.every((read) => read.text.startsWith("SET LOCAL statement_timeout = 2000; SELECT "))).toBe(true);
+    expect(reads[0].text).toContain("FROM settings_versions WHERE version > 0 ORDER BY version DESC LIMIT 1");
+    expect(reads[2].text).toEndWith("FROM settings_versions WHERE version > 0 ORDER BY version DESC LIMIT 20");
+    expect(reads[3].text).toEndWith("FROM settings_versions WHERE version = 2");
+    expect(reads[5].text).toContain("rolname IN (current_user, session_user)");
+  });
+
+  test("a limit or a version that is no whole number in range is refused before anything is sent", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    for (const number of [0, 1.5, HIGHEST_SETTINGS_VERSION + 1, "1; SELECT 2" as unknown as number]) {
+      // oxlint-disable-next-line no-await-in-loop -- one refusal at a time.
+      await expect(provider.listSettingsVersions(number)).rejects.toThrow(RangeError);
+      // oxlint-disable-next-line no-await-in-loop -- one refusal at a time.
+      await expect(provider.readSettingsVersion(number)).rejects.toThrow(RangeError);
+    }
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  test("saveSettings locks the versions table, compares the base, and writes the version and the sealed rows in one transaction", async () => {
+    await provider.initialize();
+    const client = scriptedClient((sql) => (sql.includes("MAX(version)") ? { rows: [{ version: "1" }] } : {}));
+    const seal = { A_NAME: "one", B_NAME: "two" };
+    await provider.saveSettings({ base: 1, document: "d", signature: "s", seal, remove: ["C_NAME"] });
+    expect(heads(client.sql())).toEqual([
+      "BEGIN",
+      "SET LOCAL statement_timeout",
+      "LOCK TABLE settings_versions",
+      "SELECT COALESCE(MAX(version), 0)",
+      "INSERT INTO settings_versions",
+      "INSERT INTO settings_secrets",
+      "DELETE FROM settings_secrets",
+      "COMMIT",
+    ]);
+    // Before the lock, so that the wait for it is bounded too.
+    expect(client.statements[1].sql).toBe("SET LOCAL statement_timeout = 2000");
+    expect(client.statements[2].sql).toBe("LOCK TABLE settings_versions IN EXCLUSIVE MODE");
+    expect(client.statements.slice(4, 7).map((statement) => statement.params)).toEqual([
+      [2, "d", "s"],
+      [
+        ["A_NAME", "B_NAME"],
+        ["one", "two"],
+      ],
+      [["C_NAME"]],
+    ]);
+    expect(client.statements[6].sql).toBe("DELETE FROM settings_secrets WHERE name = ANY($1::text[])");
+
+    const others = scriptedClient((sql) => (sql.includes("MAX(version)") ? { rows: [{ version: "2" }] } : {}));
+    await provider.saveSettings({ base: 2, document: "d", signature: "s", seal, remove: { allBut: ["A_NAME"] } });
+    expect(others.statements[6]).toMatchObject({
+      sql: "DELETE FROM settings_secrets WHERE name <> ALL($1::text[])",
+      params: [["A_NAME"]],
+    });
+  });
+
+  test("saveSettings on another base rolls back and writes nothing, and one with no version after it sends nothing", async () => {
+    await provider.initialize();
+    const save = { document: "d", signature: "s", seal: { A_NAME: "one" }, remove: ["B_NAME"] };
+    const client = scriptedClient((sql) => (sql.includes("MAX(version)") ? { rows: [{ version: 2 }] } : {}));
+    await expect(provider.saveSettings({ ...save, base: 1 })).rejects.toMatchObject({
+      name: "SettingsConflict",
+      version: 2,
+    });
+    expect(client.sql().at(-1)).toBe("ROLLBACK");
+    expect(client.sql().some((sql) => sql.startsWith("INSERT") || sql.startsWith("DELETE"))).toBe(false);
+
+    const unused = scriptedClient();
+    await expect(provider.saveSettings({ ...save, base: HIGHEST_SETTINGS_VERSION })).rejects.toThrow(RangeError);
+    expect(unused.sql()).toEqual([]);
+  });
+
+  test("listConnectionEngines reads every connections row by owner and hands back owner, id, name and type only", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          user_id: "ada@example.com",
+          data: JSON.stringify([{ id: "c1", name: "Orders", type: "postgres", password: "canary" }]),
+        },
+        { user_id: "bob@example.com", data: "{" },
+      ],
+    });
+    expect(await provider.listConnectionEngines()).toEqual({
+      connections: [{ owner: "ada@example.com", id: "c1", name: "Orders", type: "postgres" }],
+      unreadable: [{ owner: "bob@example.com", reason: "not-json" }],
+    });
+    expect((mockQuery.mock.calls as unknown as [string][])[0][0]).toBe(
+      "SELECT user_id, data FROM user_storage WHERE collection = 'connections' ORDER BY user_id",
+    );
+  });
+
   // ── STORAGE_POSTGRES_SCHEMA ──────────────────────────────────────────────────
+
+  // ── Owner claims ─────────────────────────────────────────────────────────────
+  // The driver mechanics only: tests/live/owner-claim-store-postgres.ts runs the contract, concurrent moves included,
+  // against a real PostgreSQL.
+
+  const OFFER: OwnerClaimOffer = {
+    legacyKey: "chef@example.test",
+    issuer: "https://idp.example.test",
+    subject: "s1",
+    displayName: "Chef",
+    evidence: "email",
+    offeredAt: "2026-12-16T00:00:00.000Z",
+  };
+  const MOVE: OwnerRowsMove = {
+    legacyKey: OFFER.legacyKey,
+    subject: OFFER.subject,
+    decidedAt: "2026-12-16T00:10:00.000Z",
+    decidedBy: "admin@example.test",
+    onlyUncontested: false,
+    omitUnreadable: false,
+  };
+  const PENDING: StoredOwnerClaim = {
+    ...OFFER,
+    state: "pending",
+    blockedReason: null,
+    decidedAt: null,
+    decidedBy: null,
+  };
+  const CLAIM_ROW = {
+    legacy_key: OFFER.legacyKey,
+    issuer: OFFER.issuer,
+    subject: OFFER.subject,
+    display_name: OFFER.displayName,
+    evidence: OFFER.evidence,
+    state: "pending",
+    blocked_reason: null,
+    offered_at: OFFER.offeredAt,
+    decided_at: null,
+    decided_by: null,
+  };
+  const CLAIMS_LOCK = "LOCK TABLE storage_owner_claims IN EXCLUSIVE MODE";
+
+  /** Answers a claim write of OFFER's claim: the claim is pending, its key has two rows and its subject none. */
+  function ownerReplies(sql: string, params: unknown[] = []): Reply {
+    if (sql.includes("SELECT legacy_key")) return { rows: [CLAIM_ROW] };
+    if (sql.startsWith("SELECT collection, data")) {
+      return {
+        rows: [
+          { collection: "connections", data: "[1]" },
+          { collection: "history", data: "[]" },
+        ],
+      };
+    }
+    if (sql.startsWith("SELECT 1 FROM user_storage") && params[0] === OFFER.legacyKey) return { rows: [{}] };
+    return {};
+  }
+
+  test("owner keys and claims are read through the pool, in order, with the write time of a key as ISO text", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    mockQuery.mockResolvedValueOnce({
+      rows: [
+        { user_id: "chef", collection: "connections", updated_at: new Date("2026-12-02T00:00:00.000Z") },
+        { user_id: "chef", collection: "history", updated_at: new Date("2026-12-01T00:00:00.000Z") },
+      ],
+    });
+    expect(await provider.listOwnerKeys()).toEqual([
+      { key: "chef", collections: ["connections", "history"], updatedAt: "2026-12-02T00:00:00.000Z" },
+    ]);
+    mockQuery.mockResolvedValueOnce({ rows: [CLAIM_ROW] });
+    expect(await provider.listOwnerClaims()).toEqual([PENDING]);
+    mockQuery.mockResolvedValueOnce({ rows: [CLAIM_ROW] });
+    expect(await provider.readOwnerClaims("s1")).toEqual([PENDING]);
+    const calls = mockQuery.mock.calls as unknown as [string, unknown[]?][];
+    expect(calls[0][0]).toContain("FROM user_storage ORDER BY user_id, collection");
+    expect(calls[1][0]).toContain("FROM storage_owner_claims ORDER BY legacy_key, offered_at, subject");
+    expect(calls[2]).toEqual([expect.stringContaining("WHERE subject = $1 ORDER BY"), ["s1"]]);
+  });
+
+  test("recordOwnerClaims holds the claims, then records each offer whose key has rows, refused when the key moved away", async () => {
+    await provider.initialize();
+    for (const moved of [false, true]) {
+      const client = scriptedClient((sql, params) =>
+        sql.startsWith("SELECT 1 FROM storage_owner_claims") && moved ? { rows: [{}] } : ownerReplies(sql, params),
+      );
+      // oxlint-disable-next-line no-await-in-loop -- one scripted client at a time.
+      await provider.recordOwnerClaims([{ ...OFFER, legacyKey: "absent" }, OFFER]);
+      expect(heads(client.sql(), 4)).toEqual([
+        "BEGIN",
+        "LOCK TABLE storage_owner_claims IN",
+        "SELECT 1 FROM user_storage",
+        "SELECT 1 FROM user_storage",
+        "SELECT 1 FROM user_storage",
+        "SELECT 1 FROM storage_owner_claims",
+        "INSERT INTO storage_owner_claims AS",
+        "COMMIT",
+      ]);
+      // The second and third questions are the offer's: its earlier key has rows, and its subject none of its own.
+      expect(client.statements.slice(2, 5).map(({ params }) => params)).toEqual([
+        ["absent"],
+        [OFFER.legacyKey],
+        ["sub:s1"],
+      ]);
+      expect(client.statements[6].sql).toContain("WHERE claim.state IN ('pending', 'blocked')");
+      expect(client.statements[6].params).toEqual([
+        OFFER.legacyKey,
+        OFFER.issuer,
+        OFFER.subject,
+        OFFER.displayName,
+        OFFER.evidence,
+        moved ? "refused" : "pending",
+        null,
+        OFFER.offeredAt,
+        moved ? OFFER.offeredAt : null,
+        null,
+      ]);
+    }
+  });
+
+  test("recordOwnerClaims records nothing for a subject that has rows, and hasOwnerRows asks the pool", async () => {
+    await provider.initialize();
+    const client = scriptedClient((sql) => (sql.startsWith("SELECT 1 FROM user_storage") ? { rows: [{}] } : {}));
+    await provider.recordOwnerClaims([OFFER]);
+    expect(client.sql().some((sql) => sql.startsWith("INSERT"))).toBe(false);
+    mockQuery.mockClear();
+    mockQuery.mockResolvedValueOnce({ rows: [{}] });
+    expect([await provider.hasOwnerRows("sub:s1"), await provider.hasOwnerRows("sub:s2")]).toEqual([true, false]);
+    expect(mockQuery.mock.calls.map((call) => (call as unknown[])[1])).toEqual([["sub:s1"], ["sub:s2"]]);
+  });
+
+  test("moveResealedOwnerRows holds the claims, then the key's rows, and moves exactly the rows it holds", async () => {
+    await provider.initialize();
+    const client = scriptedClient(ownerReplies);
+    const moved = await provider.moveResealedOwnerRows(MOVE, (stored) => ({ kind: "resealed", data: `${stored}!` }));
+    const decision = { decidedAt: MOVE.decidedAt, decidedBy: MOVE.decidedBy };
+    expect(moved).toEqual({ ...PENDING, state: "moved", ...decision });
+    expect(client.statements.map(({ sql, params }) => [sql.replace(/\s+/g, " "), params])).toEqual([
+      ["BEGIN", []],
+      [CLAIMS_LOCK, []],
+      [expect.stringContaining("WHERE legacy_key = $1 OR subject = $2"), [MOVE.legacyKey, "s1"]],
+      ["SELECT collection, data FROM user_storage WHERE user_id = $1 ORDER BY collection FOR UPDATE", [MOVE.legacyKey]],
+      ["SELECT 1 FROM user_storage WHERE user_id = $1 LIMIT 1", ["sub:s1"]],
+      ["UPDATE user_storage SET data = $1 WHERE user_id = $2 AND collection = 'connections'", ["[1]!", MOVE.legacyKey]],
+      [
+        "UPDATE user_storage SET user_id = $1 WHERE user_id = $2 AND collection = ANY($3::text[])",
+        ["sub:s1", MOVE.legacyKey, ["connections", "history"]],
+      ],
+      [
+        expect.stringContaining("WHERE legacy_key = $3 AND subject <> $4 AND state IN ('pending', 'blocked')"),
+        [MOVE.decidedAt, MOVE.decidedBy, MOVE.legacyKey, "s1"],
+      ],
+      [
+        expect.stringContaining("UPDATE storage_owner_claims SET state = $1"),
+        ["moved", null, MOVE.decidedAt, MOVE.decidedBy, MOVE.legacyKey, "s1"],
+      ],
+      ["COMMIT", []],
+    ]);
+  });
+
+  test("a key with no connections row moves without a re-seal", async () => {
+    await provider.initialize();
+    const client = scriptedClient((sql, params) =>
+      sql.startsWith("SELECT collection, data")
+        ? { rows: [{ collection: "history", data: "[]" }] }
+        : ownerReplies(sql, params),
+    );
+    const reseal = mock(() => ({ kind: "blocked" as const, reason: "never asked" }));
+    expect((await provider.moveResealedOwnerRows(MOVE, reseal)).state).toBe("moved");
+    expect(reseal).not.toHaveBeenCalled();
+    expect(client.sql().some((sql) => sql.includes("SET data"))).toBe(false);
+  });
+
+  test("a re-seal that answers blocked commits the claim's reason and touches no row", async () => {
+    await provider.initialize();
+    const client = scriptedClient(ownerReplies);
+    const blocked = await provider.moveResealedOwnerRows(MOVE, () => ({ kind: "blocked", reason: "c1 password" }));
+    expect(blocked).toEqual({ ...PENDING, state: "blocked", blockedReason: "c1 password" });
+    expect(client.sql().some((sql) => sql.startsWith("UPDATE user_storage"))).toBe(false);
+    expect(client.statements.at(-2)?.params).toEqual(["blocked", "c1 password", null, null, MOVE.legacyKey, "s1"]);
+    expect(client.sql().at(-1)).toBe("COMMIT");
+  });
+
+  test("a move the store's rows forbid, and one whose re-seal or last statement fails, rolls back", async () => {
+    await provider.initialize();
+    const failure = new Error("statement refused");
+    const cases: [(sql: string, params: unknown[]) => Reply | undefined, () => never, unknown][] = [
+      [(sql) => (sql.startsWith("SELECT collection, data") ? { rows: [] } : undefined), unasked, "key-empty"],
+      [
+        (sql) => (sql.startsWith("SELECT 1 FROM user_storage") ? { rows: [{}] } : undefined),
+        unasked,
+        "subject-has-rows",
+      ],
+      [() => undefined, unasked, failure],
+      [(sql) => (sql.includes("SET user_id") ? failure : undefined), resealed, failure],
+    ];
+    function unasked(): never {
+      throw failure;
+    }
+    function resealed(): never {
+      return { kind: "resealed", data: "[]" } as never;
+    }
+    for (const [reply, reseal, expected] of cases) {
+      const client = scriptedClient((sql, params) => reply(sql, params) ?? ownerReplies(sql, params));
+      // oxlint-disable-next-line no-await-in-loop -- one scripted client at a time.
+      const error = await provider.moveResealedOwnerRows(MOVE, reseal).then(
+        () => null,
+        (thrown: unknown) => thrown,
+      );
+      expect(error instanceof OwnerClaimConflict ? error.reason : error).toBe(expected as never);
+      expect(client.sql().at(-1)).toBe("ROLLBACK");
+    }
+  });
+
+  test("refuseOwnerClaim decides a pending claim under the claims lock, and refuses a missing one", async () => {
+    await provider.initialize();
+    const refusal = { legacyKey: OFFER.legacyKey, subject: "s1", decidedAt: MOVE.decidedAt, decidedBy: "admin" };
+    const client = scriptedClient(ownerReplies);
+    const decided = { decidedAt: MOVE.decidedAt, decidedBy: "admin" };
+    expect(await provider.refuseOwnerClaim(refusal)).toEqual({ ...PENDING, state: "refused", ...decided });
+    expect(client.sql()[1]).toBe(CLAIMS_LOCK);
+    const none = scriptedClient();
+    await expect(provider.refuseOwnerClaim(refusal)).rejects.toThrow("claim-missing");
+    expect(none.sql().at(-1)).toBe("ROLLBACK");
+  });
+
+  test("deleteOwnerRows counts the rows it deletes, and deletes none while a claim on the key waits", async () => {
+    await provider.initialize();
+    const counts: (number | null)[] = [2, null];
+    for (const rowCount of counts) {
+      const client = scriptedClient((sql) => (sql.startsWith("DELETE") ? { rowCount } : {}));
+      // oxlint-disable-next-line no-await-in-loop -- one scripted client at a time.
+      expect(await provider.deleteOwnerRows("chef")).toBe(rowCount ?? 0);
+      expect(client.statements[3]).toEqual({ sql: "DELETE FROM user_storage WHERE user_id = $1", params: ["chef"] });
+    }
+    const waiting = scriptedClient((sql) =>
+      sql.startsWith("SELECT 1 FROM storage_owner_claims") ? { rows: [{}] } : {},
+    );
+    await expect(provider.deleteOwnerRows("chef")).rejects.toThrow("claim-open");
+    expect(waiting.sql().some((sql) => sql.startsWith("DELETE"))).toBe(false);
+  });
 
   const STORAGE_TABLES = [
     "storage_meta",
@@ -1722,6 +2272,12 @@ describe("PostgresStorageProvider", () => {
     "passkey_users",
     "passkey_credentials",
     "passkey_spent_challenges",
+    "provider_set_versions",
+    "provider_set_plans",
+    "provider_replicas",
+    "storage_owner_claims",
+    "settings_versions",
+    "settings_secrets",
   ];
 
   /** Run `body` with STORAGE_POSTGRES_SCHEMA set, then restore the variable and the pool's default reply. */
@@ -1739,10 +2295,18 @@ describe("PostgresStorageProvider", () => {
 
   test("with STORAGE_POSTGRES_SCHEMA=studio every statement the pool receives qualifies user_storage, accounts and the passkey tables with the studio schema", async () => {
     await withStorageSchema("studio", async () => {
-      const qualifiedIndexes = ['"studio".passkey_credentials_account', '"studio".passkey_spent_challenges_expiry'];
-      mockQuery.mockImplementation(async (sql: string) => {
+      const qualifiedIndexes = [
+        '"studio".passkey_credentials_account',
+        '"studio".passkey_spent_challenges_expiry',
+        '"studio".storage_owner_claims_moved_key',
+        '"studio".storage_owner_claims_moved_subject',
+      ];
+      mockQuery.mockImplementation(async (sent: string | SettingsRead) => {
+        if (typeof sent !== "string")
+          return [{ rows: [] }, { rows: [{ version: null, sealed: "{}", rolsuper: false }] }];
+        const sql = sent;
         if (sql.includes("pg_namespace")) return { rows: [{ role: "libredb_studio", present: true }] };
-        // A fresh schema: both indexes are missing, so initialize() creates them.
+        // A fresh schema: every index is missing, so initialize() creates them.
         if (sql.includes("to_regclass(index_name) IS NULL")) {
           return { rows: qualifiedIndexes.map((index_name) => ({ index_name })) };
         }
@@ -1755,12 +2319,14 @@ describe("PostgresStorageProvider", () => {
         if (sql.includes("SELECT user_handle")) return { rows: [{ user_handle: "handle" }] };
         if (sql.includes("FOR SHARE")) return { rows: [{ role: "user", disabled: 0, session_version: 3 }] };
         if (sql.includes("FOR UPDATE") && sql.includes("session_version")) return { rows: [{ session_version: 3 }] };
-        return {};
+        if (sql.includes('FROM "studio".provider_set_plans')) return { rows: [PLAN_ROW] };
+        if (sql.includes("MAX(version)")) return { rows: [{ version: 1 }] };
+        return ownerReplies(sql);
       });
       await qualified.getAllData(ACCOUNT.email);
       await qualified.getCollection(ACCOUNT.email, "connections");
       await qualified.setCollection(ACCOUNT.email, "connections", []);
-      await qualified.mergeData(ACCOUNT.email, { connections: [] });
+      await qualified.mergeOverStoredConnections(ACCOUNT.email, () => []);
       await qualified.listAccounts();
       await qualified.getAccount(ACCOUNT.email);
       await qualified.insertAccount(ACCOUNT);
@@ -1788,6 +2354,37 @@ describe("PostgresStorageProvider", () => {
       });
       await qualified.renamePasskey(ACCOUNT.email, PASSKEY.id, "Laptop");
       await qualified.readEnvelopeState();
+      await qualified.readDesiredProviderSet();
+      await qualified.listProviderSetVersions();
+      await qualified.readProviderSetVersion(1);
+      await qualified.writeProviderPlan(PLAN, PLAN.createdAt);
+      await qualified.readProviderPlan(PLAN.id);
+      await qualified.applyProviderPlan({ id: PLAN.id, author: "a@example.com", now: PLAN.createdAt });
+      await qualified.reportReplica({
+        replica: "studio-0",
+        runningVersion: null,
+        runningDigest: null,
+        state: "serving",
+        detail: null,
+        bootedAt: PLAN.createdAt,
+        seenAt: PLAN.createdAt,
+      });
+      await qualified.listReplicas();
+      await qualified.pruneReplicas(PLAN.createdAt);
+      await qualified.listConnectionEngines();
+      await qualified.storeRoleIsSuperuser();
+      await qualified.readNewestSettings();
+      await qualified.listSettingsVersions(20);
+      await qualified.readSettingsVersion(1);
+      await qualified.saveSettings({ base: 1, document: "d", signature: "s", seal: {}, remove: [] });
+      await qualified.listOwnerKeys();
+      await qualified.hasOwnerRows("sub:s1");
+      await qualified.listOwnerClaims();
+      await qualified.readOwnerClaims(OFFER.subject);
+      await qualified.recordOwnerClaims([OFFER]);
+      await qualified.moveResealedOwnerRows(MOVE, (data) => ({ kind: "resealed", data }));
+      await qualified.refuseOwnerClaim({ ...MOVE, decidedBy: "admin" });
+      await qualified.deleteOwnerRows("sous");
       expect(
         await qualified.rewriteStoredCredentials(
           { connections: () => null, factors: () => null, beforeRetire: () => {} },
@@ -1807,7 +2404,8 @@ describe("PostgresStorageProvider", () => {
       await qualified.close();
 
       const poolCalls = mockQuery.mock.calls as unknown[][];
-      const statements = [...poolCalls.map((call) => call[0] as string), ...client.sql()];
+      const poolTexts = poolCalls.map(([sent]) => (typeof sent === "string" ? sent : (sent as SettingsRead).text));
+      const statements = [...poolTexts, ...client.sql()];
       const unqualified = new RegExp(`(^|[^.\\w])(${STORAGE_TABLES.join("|")})\\b`);
       expect(statements.filter((sql) => unqualified.test(sql))).toEqual([]);
       const text = statements.join("\n");
@@ -1826,9 +2424,11 @@ describe("PostgresStorageProvider", () => {
       expect(presence[1]).toEqual([STORAGE_TABLES.map((table) => `"studio".${table}`)]);
       const lookup = poolCalls.findIndex((call) => String(call[0]).includes("to_regclass(index_name) IS NULL"));
       expect(poolCalls[lookup][1]).toEqual([qualifiedIndexes]);
-      expect(poolCalls.slice(lookup + 1, lookup + 3).map((call) => call[0])).toEqual([
+      expect(poolCalls.slice(lookup + 1, lookup + 5).map((call) => call[0])).toEqual([
         'CREATE INDEX IF NOT EXISTS passkey_credentials_account ON "studio".passkey_credentials (account_email)',
         'CREATE INDEX IF NOT EXISTS passkey_spent_challenges_expiry ON "studio".passkey_spent_challenges (expires_at)',
+        `CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_key ON "studio".storage_owner_claims (legacy_key) WHERE state = 'moved'`,
+        `CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_subject ON "studio".storage_owner_claims (subject) WHERE state = 'moved'`,
       ]);
     });
   });

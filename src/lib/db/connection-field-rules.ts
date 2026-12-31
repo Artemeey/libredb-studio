@@ -1,16 +1,17 @@
 /**
  * The one core module that evaluates each engine's connection field rules (`fieldRules` and `fieldShownWhen` of its
- * form entry in ./connection-form): the connection dialog reads it before Test Connection and Save send anything, the
- * test-connection path both post to reads it again, over the engine record's field rules, before it opens a tunnel or
- * anything else (`connectionFieldRefusal`, read by `testConnection` in src/lib/api/test-connection.ts), and the open
+ * form entry in ./connection-form): the connection dialog reads it before Test Connection, Save and List send anything,
+ * the one-shot run each of them posts to reads it again, over the engine record's field rules, before it opens a tunnel or
+ * anything else (`connectionFieldRefusal`, read by `withOneShotSession` in src/lib/api/one-shot-session.ts), and the open
  * check reads it before any session of any engine opens to connect, for the required secrets (`requiredSecretOf`, read
  * by `assertOpenable` in ./open-check). The seed load reads it over a seed entry of a provider package's engine
  * (`connectionFieldRuleRefusal`, read in src/lib/seed/types.ts), so a seed file is refused what the dialog refuses,
  * except a required field the entry's agent credential meets where its own login leaves a required secret blank
- * (`agentCredentialStandIn`): the load alone is handed that stand-in, since the dialog, the test-connection path and
+ * (`agentCredentialStandIn`): the load alone is handed that stand-in, since the dialog, the one-shot runs and
  * the open check of the editor's session read the connection's own login.
  * The rules themselves are data, the projection of each engine's declaration; this module only reads them, so every
- * reader answers the same refusal with the same sentence.
+ * reader answers the same refusal with the same sentence. It is also the one reader of a host an engine states as a
+ * name of its own (`connection.hostReading`, `readHostName`), which the dialog and the open check's host step read.
  *
  * UI-free and provider-free: nothing here imports `react`, a component, a provider module or a Node built-in, so the
  * dialog's bundle and the server load the same functions. tests/unit/lib/db/connection-field-rules.test.ts holds its
@@ -19,6 +20,7 @@
 import type { ConnectionFieldRule, DialogField, FieldRuleSpec } from "@/lib/db/connection-form";
 import type { ConnectionField, SeedAgentCredential } from "@/lib/db/connection-fields";
 import type { AgentCredentialForm } from "@/lib/db/types";
+import type { HostReadingForm } from "@libredb/provider-sdk/manifest";
 // The storage classification, aliased because ./connection-form's own `CONNECTION_FIELDS` is the field lists: whether
 // a core field is a credential is answered there once, for storage, the VS Code prompts and a required secret's blank
 // rule; whether a field an engine declares for itself is one is the class Studio grants it, which its form carries
@@ -30,8 +32,7 @@ import { CONNECTION_FIELDS as FIELD_CLASS } from "@/lib/storage/secret-fields";
  * fields, or a record of the fields the form holds, the fields its engine declares for itself among them.
  */
 export type DialogFieldValues =
-  | Readonly<Partial<Record<ConnectionField, unknown>>>
-  | Readonly<Partial<Record<DialogField, unknown>>>;
+  Readonly<Partial<Record<ConnectionField, unknown>>> | Readonly<Partial<Record<DialogField, unknown>>>;
 
 /**
  * The value `values` holds in `field`. A declared name is read the same way, since the SDK's validator holds it to a
@@ -190,7 +191,7 @@ function agentFieldSet(value: unknown): value is string {
  * An incomplete or mis-formed credential stands in for nothing; the seed load refuses it by its own sentence. Only the
  * seed load is handed it (`refuseByFieldRules` in src/lib/seed/types.ts): the load opens nothing, and each session it
  * admits opens through the open check on the connection it opens with, the read-only sessions as the agent. The
- * dialog, the test-connection path and the open check of the editor's session read the connection's own login, which
+ * dialog, the one-shot runs and the open check of the editor's session read the connection's own login, which
  * an agent credential does not sign in.
  */
 export function agentCredentialStandIn(
@@ -230,4 +231,54 @@ export function requiredSecretOf(config: FieldRuleSpec, values: DialogFieldValue
     if (blankForRequired(config, field, valueOf(values, field))) return required;
   }
   return undefined;
+}
+
+/** A declared host reading (`connection.hostReading`) with each form's pattern compiled once. */
+export interface HostReading {
+  readonly forms: readonly { readonly pattern: RegExp; readonly host: string }[];
+  /** The sentence a text no form reads is refused with. */
+  readonly refusal: string;
+}
+
+/** `stated` with each pattern compiled, frozen; null where the declaration states none. */
+export function compileHostReading(stated: HostReadingForm | null): HostReading | null {
+  if (stated === null) return null;
+  return Object.freeze({
+    forms: Object.freeze(
+      stated.forms.map(({ pattern, host }) =>
+        Object.freeze({ pattern: new RegExp(pattern.source, pattern.flags), host }),
+      ),
+    ),
+    refusal: stated.refusal,
+  });
+}
+
+/**
+ * The host `text` names under `reading`, an engine's declared reading of a host stated as a name of its own, such as an
+ * account identifier or its URL: the text trimmed and lower-cased, read by the first form whose pattern matches it into
+ * the form's template with the pattern's groups put in as `String.prototype.replace` writes them; null where no form
+ * reads it. The host is the template written for the match alone, so a pattern that does not anchor both ends never
+ * keeps the text around its match. The connection dialog reads it to refuse a text no form reads before anything is
+ * sent, to draw the host under the Host field and to tell whether a paste names the host the box names
+ * (src/hooks/use-connection-form.ts); the open check reads it to hold the host a form reads to the host rule, and
+ * leaves a text no form reads to the package, whose own open refuses it (./open-check); the billed compute reading
+ * reads the host it names (`recordResumesBilledCompute` in ./client-capabilities).
+ */
+export function readHostName(reading: HostReading, text: string): string | null {
+  const lower = text.trim().toLowerCase();
+  for (const { pattern, host } of reading.forms) {
+    const match = pattern.exec(lower);
+    if (match === null) continue;
+    // The replace writes the template in place of the match; what it keeps before and after the match is cut off.
+    const written = lower.replace(pattern, host);
+    const after = lower.length - match.index - match[0].length;
+    return written.slice(match.index, written.length - after);
+  }
+  return null;
+}
+
+/** The hint the dialog draws under the Host field for a text `reading` reads, or undefined where it reads none. */
+export function hostReadingHint(reading: HostReading, text: string): string | undefined {
+  const host = readHostName(reading, text);
+  return host === null ? undefined : `Studio connects to ${host}.`;
 }

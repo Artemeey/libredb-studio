@@ -1,6 +1,12 @@
 import { connectionFingerprint } from "./connection-fingerprint";
 import { type EngineConnection, servedEngineRecord } from "./server-catalog";
-import { LITERAL_SEED_FILE, type WithLiteralSeedFile, type WithTunnelFarEnd } from "@/lib/types";
+import {
+  LITERAL_SEED_FILE,
+  OPERATOR_SEED,
+  type WithLiteralSeedFile,
+  type WithOperatorSeed,
+  type WithTunnelFarEnd,
+} from "@/lib/types";
 
 /**
  * The key `providerCache` holds a live provider under, and why it is not `connection.id`
@@ -44,7 +50,7 @@ import { LITERAL_SEED_FILE, type WithLiteralSeedFile, type WithTunnelFarEnd } fr
  *   which server it reaches, and the mode changes neither.
  * - The file-access posture (the non-admin file-access change), for an engine that opens its
  *   editor handle under one: the engine record's `readsFileAccessPosture` grant answers which, so this is
- *   not a `connection.type` branch (CLAUDE.md), and today two embedded engines answer true. A denied
+ *   not a `connection.type` branch (`tests/unit/lib/no-engine-branches.test.ts`), and today two embedded engines answer true. A denied
  *   editor handle opens with external access turned off and a full-reach one without it, so the
  *   two must never share a cached handle: a caller of one posture would otherwise be handed the
  *   other's handle. (A seed a non-admin role can use gets one posture for every role in
@@ -92,9 +98,10 @@ import { LITERAL_SEED_FILE, type WithLiteralSeedFile, type WithTunnelFarEnd } fr
  * @throws {ProviderUnavailableError} When every package naming the engine was refused at boot.
  */
 export async function providerCacheKey(
-  connection: EngineConnection & WithTunnelFarEnd & WithLiteralSeedFile,
+  connection: EngineConnection & WithTunnelFarEnd & WithLiteralSeedFile & WithOperatorSeed,
   allowExternalFileAccess?: boolean,
   owner?: string,
+  confinedAdministrator?: boolean,
 ): Promise<string> {
   // Read before either digest, so a type naming no engine is refused by name before anything is framed.
   const { grants, connection: tables } = servedEngineRecord(connection.type);
@@ -103,6 +110,7 @@ export async function providerCacheKey(
     declaredKeyFields: tables.cacheKeyFields,
     fingerprintFields: tables.fingerprintFields,
     allowExternalFileAccess,
+    confinedAdministrator,
     owner: providerOwner(connection, owner),
   });
 }
@@ -126,6 +134,8 @@ export interface KeyFrame {
    */
   readonly fingerprintFields: readonly string[];
   readonly allowExternalFileAccess?: boolean;
+  /** Whether that posture is an administrator's whom the server's setting alone denies (`confinedAdministrator`). */
+  readonly confinedAdministrator?: boolean;
   /** The owner the key frames, already decided for the engine (`providerOwner`), or undefined for a shared one. */
   readonly owner?: string;
 }
@@ -138,10 +148,17 @@ export interface KeyFrame {
  * grant of its claims.
  */
 export async function frameCacheKey(
-  connection: EngineConnection & WithTunnelFarEnd & WithLiteralSeedFile,
+  connection: EngineConnection & WithTunnelFarEnd & WithLiteralSeedFile & WithOperatorSeed,
   frame: KeyFrame,
 ): Promise<string> {
-  const { readsPosture, declaredKeyFields, fingerprintFields, allowExternalFileAccess, owner: keyedOwner } = frame;
+  const {
+    readsPosture,
+    declaredKeyFields,
+    fingerprintFields,
+    allowExternalFileAccess,
+    confinedAdministrator,
+    owner: keyedOwner,
+  } = frame;
   const [server, credentials] = await Promise.all([
     connectionFingerprint(connection, fingerprintFields),
     credentialDigest(connection, declaredKeyFields),
@@ -153,9 +170,12 @@ export async function frameCacheKey(
   // keeps every other engine's key unchanged. A denied handle must not be shared with a full-reach one
   // on the same connection, so its key carries this extra segment (the non-admin file-access
   // change), on the profiled key too, which always passes a definite posture. The
-  // engine is read from its record's `readsFileAccessPosture` grant, not a `connection.type` branch (CLAUDE.md).
+  // engine is read from its record's `readsFileAccessPosture` grant, not a `connection.type` branch (`tests/unit/lib/no-engine-branches.test.ts`).
   if (readsPosture && allowExternalFileAccess === false) {
     parts.push(`${connection.type}-deny-file-access`);
+    // An administrator's session stays apart from another role's, as the full reach kept it: an engine may open for the
+    // first alone, and neither reads the other's session state or closes its handle.
+    if (confinedAdministrator === true) parts.push("confined-administrator");
   }
   // Last, and only when there is one: without an owner the key is byte-identical to before owners existed.
   if (keyedOwner !== undefined) parts.push(`owner:${keyedOwner}`);
@@ -171,7 +191,7 @@ export async function frameCacheKey(
  *
  * A provider per user on such an engine would be a second handle on one file, which one such engine lets checkpoint
  * over the first one's committed rows and another refuses, so the `singleWriterFile` grant of the connection's engine
- * record decides it before any provider exists, not a `connection.type` branch (CLAUDE.md). Governance admits no engine
+ * record decides it before any provider exists, not a `connection.type` branch (`tests/unit/lib/no-engine-branches.test.ts`). Governance admits no engine
  * whose record's `grants.opensLocalFile` or `grants.singleWriterFile` is true (src/lib/governance/admission.ts), so
  * Studio never names an owner here for an engine that drops it; an embedder of the factory that does gets the one
  * shared handle. The key and the factory both ask this, so the entry the factory records and the key it is cached under
@@ -249,9 +269,13 @@ export function providerOwner(connection: EngineConnection, owner: string | unde
  *   without it, and a provider opened without it must never be handed to the record carrying it
  *   (`tests/unit/lib/db/provider-cache-key.test.ts`). Framed after `managed` and only when set, so every other
  *   connection keeps the key it had.
+ * - `OPERATOR_SEED` (`src/lib/types.ts`) marks a connection whose open reaches private hosts while
+ *   `DB_HTTP_BLOCK_PRIVATE_HOSTS` is on. One `seed:` id can pass from the operator's file to a discovered row, or the
+ *   file can turn literal, with every other value the same, and a provider opened under the mark must not serve the
+ *   record without it. Framed last and only when set.
  */
 async function credentialDigest(
-  connection: EngineConnection & WithLiteralSeedFile,
+  connection: EngineConnection & WithLiteralSeedFile & WithOperatorSeed,
   declaredKeyFields: readonly string[],
 ): Promise<string> {
   const ssl = connection.ssl;
@@ -299,6 +323,8 @@ async function credentialDigest(
     ...(connection.managed === true ? ["managed"] : []),
     // Last and only when set, so every connection without the literal-mode marker keeps the key it had.
     ...(connection[LITERAL_SEED_FILE] === true ? ["literalSeedFile"] : []),
+    // Last and only when set, so every connection without the operator's mark keeps the key it had.
+    ...(connection[OPERATOR_SEED] === true ? ["operatorSeed"] : []),
   ]
     .map((value) => `${value.length}:${value}`)
     .join("");

@@ -24,8 +24,7 @@
  * pipeline is layered the way it is.
  *
  * Scope is the directories the runner, Playwright and the extension's Mocha legs
- * read: `tests/`, `e2e/`, `vscode-extension/test/` and each workspace package's
- * `packages/<name>/tests/` (the layout is `scripts/workspace-packages.mjs`'s rule).
+ * read: `tests/`, `e2e/` and `vscode-extension/test/`.
  * Enumeration is `git ls-files`, for the reason #980 gives from the other
  * side - a glob walks whatever is on disk, so an untracked draft in the working
  * tree would red a gate that CI, which checks out tracked files only, cannot see.
@@ -47,7 +46,6 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isPackageTestPath, PACKAGES_DIRECTORY } from "./workspace-packages.mjs";
 
 /**
  * The directories the runner, Playwright and the extension's Mocha legs read:
@@ -68,9 +66,9 @@ export const TEST_FILE = /\.(?:[cm]?js|tsx?)$/;
  * The trailing `(` is what separates a call from the prose, and between the member and
  * that parenthesis only a space or a tab is admitted - not a newline. A line ending in
  * a focus with a parenthetical on the next one is a comment far more often than it is a
- * call, and no formatter puts a break there either: measured against biome 2.5.13 (the
- * version `bun.lock` pins), a long `it.only("a title that runs long", () => {})` at
- * lineWidth 120 wraps inside its arguments.
+ * call, and no formatter puts a break there either: measured with bun fmt 1.5.0 at
+ * printWidth 120, a long `it.only("a title that runs long", () => {})` stays on one
+ * line, and one with a body or a further argument wraps inside its arguments.
  *
  * A chained member between `.only` and the call is admitted, and so is whitespace
  * around it including newlines, because the runtime reads every one of these as the
@@ -94,8 +92,11 @@ export const TEST_FILE = /\.(?:[cm]?js|tsx?)$/;
  * `test["only"](...)`, and a call with a comment written between the member and its
  * parenthesis, each write their own report and exit 0 on bun 1.4.2 with the sibling that
  * must fail unrun, and neither carries the spelling being searched for. This reads
- * spellings, not a program: a focus reached through a bracket lookup, an alias, or a
- * comment is out of its reach, and no text pattern reaches it.
+ * spellings, not a program: a focus reached through a bracket lookup, an alias of the
+ * focus itself, such as `const { only } = test`, or a comment is out of its reach, and no
+ * text pattern reaches it. The lint rule
+ * `bun:test/no-focused-tests` reads the bracket lookup and the comment in a file that
+ * imports `bun:test`.
  */
 export const FOCUSED = /\.only(?:\s*\.\s*[A-Za-z_$][\w$]*)*[ \t]*\(/;
 
@@ -105,12 +106,12 @@ export const FOCUSED = /\.only(?:\s*\.\s*[A-Za-z_$][\w$]*)*[ \t]*\(/;
  */
 const EVERY_FOCUS = new RegExp(FOCUSED.source, "g");
 
-/** Whether a tracked path is one this guard reads: under `SCAN_ROOTS` or a workspace package's `tests/`. */
+/** Whether a tracked path is one this guard reads: under `SCAN_ROOTS`. */
 export function isScannedFile(file) {
   if (file.endsWith(".d.ts")) {
     return false;
   }
-  if (!SCAN_ROOTS.some((root) => file.startsWith(`${root}/`)) && !isPackageTestPath(file)) {
+  if (!SCAN_ROOTS.some((root) => file.startsWith(`${root}/`))) {
     return false;
   }
   return TEST_FILE.test(file);
@@ -157,16 +158,14 @@ export function findFocusedTests(entries, readFile = (file) => fs.readFileSync(f
 }
 
 /**
- * Every tracked file under `SCAN_ROOTS` and under a workspace package's `tests/`, as
- * repository-relative paths. `packages/` is listed whole and narrowed by `isScannedFile`,
- * so a package's `src/` is never read.
+ * Every tracked file under `SCAN_ROOTS`, as repository-relative paths.
  *
  * Paths are normalised to forward slashes because git answers in the platform's
  * separator on Windows, while every path the guard prints, and every path a
  * docblock or an editor link in this repository uses, is a forward-slashed one.
  */
 export function trackedFiles(root, git = (args) => execFileSync("git", args, { cwd: root, encoding: "utf8" })) {
-  const lists = [...SCAN_ROOTS, PACKAGES_DIRECTORY].map((dir) => {
+  const lists = SCAN_ROOTS.map((dir) => {
     // `-z` because git otherwise quotes a path holding a non-ASCII byte, and this
     // repository's own test titles are not ASCII. A quoted path would never match
     // the leading `tests/` that isScannedFile looks for.
@@ -219,16 +218,14 @@ export function runOnlyCheck(root, options = {}) {
   if (found.length === 0) {
     return {
       code: 0,
-      lines: [
-        `only-check: OK, ${files.length} tracked file(s) under ${[...SCAN_ROOTS, `${PACKAGES_DIRECTORY}/*/tests`].join("/, ")}/, none focused.`,
-      ],
+      lines: [`only-check: OK, ${files.length} tracked file(s) under ${SCAN_ROOTS.join("/, ")}/, none focused.`],
     };
   }
 
   return {
     code: 1,
     lines: [
-      `only-check: FAIL — ${found.length} focused test(s) would hide the rest of their file from the run:`,
+      `only-check: FAIL. ${found.length} focused test(s) would hide the rest of their file from the run:`,
       ...found.map(report),
       "",
       "  Remove the `.only`. A committed one makes bun run that test alone and still exit 0,",

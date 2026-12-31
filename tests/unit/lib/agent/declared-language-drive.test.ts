@@ -68,31 +68,21 @@ mock.module("@/lib/db/operations/statement-guard", () => ({ ...REAL_GUARD, inspe
 mock.module("@/lib/query-events/build", () => ({ ...REAL_BUILD, buildQueryEvent: built }));
 mock.module("@/lib/query-events/sink", () => ({ ...REAL_SINK, recordQueryEvent: recorded }));
 
-const { forgetServerCatalog, installServerCatalog, servedEngines, servedEngineRecord } = await import(
-  "@/lib/db/server-catalog"
-);
-const { craftedCatalog, withEngineRecord, withLoosestClaims, withStatementLanguageData } = await import(
-  "../../../helpers/package-catalog"
-);
+const { forgetServerCatalog, installServerCatalog, servedEngines, servedEngineRecord } =
+  await import("@/lib/db/server-catalog");
+const { craftedCatalog, withEngineRecord, withLoosestClaims, withStatementLanguageData } =
+  await import("../../../helpers/package-catalog");
 const CRAFTED = withEngineRecord(craftedCatalog({ libredb: STAND_IN_GRANTS }), "libredb", (engine) => ({
   ...engine,
   statementLanguageData: composeStatementLanguageData(ACMEREAD),
 }));
 installServerCatalog(CRAFTED);
 
-const {
-  AGENT_LANGUAGE_COPY,
-  AGENT_PLAN_ESTIMATE_OPERATION,
-  AGENT_WORKFLOW_VARIANTS,
-  agentVariant,
-  workflowAvailability,
-} = await import("@/lib/agent/agent-manifest");
-const { agentPosture } = await import("@/lib/agent/posture");
+const { AGENT_PLAN_ESTIMATE_OPERATION, agentVariant, workflowAvailability } =
+  await import("@/lib/agent/agent-manifest");
 const { servedClientCatalog } = await import("@/lib/catalog/served-client-catalog");
 const { servedLanguageData } = await import("@/lib/db/operations/served-language-data");
-const { AGENT_EVIDENCE_EVENTS, AGENT_PACK_REQUIREMENTS, agentLanguageOfGrant, MODULE_CLIENT_PACKS } = await import(
-  "@/lib/agent/languages/client"
-);
+const { agentLanguageOfGrant, MODULE_CLIENT_PACKS } = await import("@/lib/agent/languages/client");
 const {
   LANGUAGE_BASE_DEFINITIONS,
   languageServer,
@@ -135,7 +125,7 @@ const { grantedAgentLanguage } = await import("@/lib/agent/granted-language");
 const { readOnlyStatementSession } = await import("@/lib/api/editor-provider");
 const { agentEngineDeclarations } = await import("@/lib/agent/engine-view");
 const { validatePlanStatement } = await import("@/lib/agent/plan-statement");
-const { languageDataSha256 } = await import("@/lib/db/language-digest");
+const { languageDataSha256 } = await import("@libredb/provider-sdk/digests");
 const { planDeliverableOf, planObjectiveOf } = await import("@/lib/agent/agent-manifest");
 const { agentRailOf } = await import("@/lib/agent/posture");
 const { deriveDriveCeilings } = await import("@/lib/agent/drive-budget");
@@ -183,10 +173,8 @@ describe("a data-declared language in the language registries", () => {
 
     expect(servedClientPacks()[ACME]).toBe(client);
     expect(client.planEstimateOperation).toBeNull();
-    // The manifest's projections are of the module languages, which the browser holds: no declared language is there.
-    for (const projection of [AGENT_LANGUAGE_COPY, AGENT_WORKFLOW_VARIANTS, AGENT_PLAN_ESTIMATE_OPERATION]) {
-      expect(Object.keys(projection)).toEqual(Object.keys(MODULE_CLIENT_PACKS));
-    }
+    // The manifest's projection is of the module languages, which the browser holds: no declared language is there.
+    expect(Object.keys(AGENT_PLAN_ESTIMATE_OPERATION)).toEqual(Object.keys(MODULE_CLIENT_PACKS));
     expect(workflowToolRules()[ACME]).toBe(server.workflowToolRules);
     expect(languageToolArms()[ACME]).toBe(pack.execution.arms);
     // After every module language; the bundled packages' declared languages may follow it, since LibreDB's crafted
@@ -195,9 +183,6 @@ describe("a data-declared language in the language registries", () => {
     for (const id of Object.keys(MODULE_CLIENT_PACKS))
       expect(packKeys.indexOf("acmeread")).toBeGreaterThan(packKeys.indexOf(id));
     expect(Object.keys(servedClientPacks())).not.toContain("acmeplain");
-    // A declared language adds nothing to the tables merged across languages.
-    expect(Object.keys(AGENT_EVIDENCE_EVENTS)).not.toContain("acmeread");
-    expect(Object.keys(AGENT_PACK_REQUIREMENTS).some((key) => key.includes("acme"))).toBe(false);
     // No pack registers a base definition, a declared language's included.
     expect(Object.keys(LANGUAGE_BASE_DEFINITIONS)).toEqual([]);
 
@@ -504,10 +489,8 @@ describe("a provider package's own declared language", () => {
       expect(variant).toEqual({
         tools: ["run_read_query", "present_answer", "compose_report"],
         narrowedExtras: ["present_answer"],
-        classifierDescription: group.classifierDescription as string,
         objective: group.objective as string,
         planDeliverable: { kind: "statement", noun: group.planStatement as string },
-        canAutoExecute: false,
         requires: [],
         verifier: "agent-data-analysis.1",
       });
@@ -550,7 +533,7 @@ describe("a provider package's own declared language", () => {
         noun: group.planStatement as string,
       });
       expect(planObjectiveOf(language, "data-analysis", packs)).toBe(group.objective as string);
-      // The rail composes the declared entry: the variant offers no hand-over.
+      // The rail composes the declared entry.
       expect(agentRailOf(record, packs)).not.toBeNull();
 
       // A read run under the language's read operation is the answer present_answer accepts, and the verdict is
@@ -567,7 +550,7 @@ describe("a provider package's own declared language", () => {
       ] as const;
       const answer = presentAnswerTool(
         run.context,
-        { runId: run.context.runId, events: read, autoExecute: false },
+        { runId: run.context.runId, events: read },
         { artifact: outcome.artifact.correlationId, presentation: { kind: "table" } },
       );
       if (answer.kind !== "answered") throw new Error(`expected an answer, got ${answer.kind}`);

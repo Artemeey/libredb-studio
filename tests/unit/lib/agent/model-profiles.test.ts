@@ -2,20 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AGENT_THREAD_CONTEXT_MAX_CHARS } from "@/lib/agent/execution-policy";
-import { resetTuning } from "@/lib/agent/model-tuning";
+import { activeTuning, resetTuning } from "@/lib/agent/model-tuning";
 import {
   answersUnreadStop,
   ceilingFor,
   compareHoldLimitFor,
-  modelProfiles,
-  planStatementRetriesFor,
   presentReminderLimitFor,
   reportReminderLimitFor,
   retriesEmptyTurn,
-  retriesUnreadStop,
   samplingFor,
-  threadContextMaxCharsFor,
   turnTimeoutMsFor,
   verdictHoldLimitFor,
 } from "@/lib/agent/models";
@@ -71,16 +66,6 @@ describe("sampling is decided per model, defaulting to deterministic", () => {
     expect(samplingFor("qwen3:8b", "database-assessment")).toEqual({ temperature: 0, topP: 1 });
   });
 
-  test("qwen3:8b is sampled on query-optimization, and nowhere else", async () => {
-    /*
-      The measured exception, and the only one. Determinism pins this model to a losing
-      opening on this surface; on its other five surfaces it locks 5/5 deterministically, so
-      the override is scoped to the one cell that needs it rather than to the model.
-    */
-    expect(samplingFor("qwen3:8b", "query-optimization").temperature).toBeGreaterThan(0);
-    expect(samplingFor("qwen3:8b", "investigation")).toEqual({ temperature: 0, topP: 1 });
-  });
-
   test("samplingFor over an operator-supplied temperature-only entry resolves without topP", () => {
     // Verified against Anthropic/Claude endpoint compatibility: sending both temperature and topP
     // causes Claude models to reject with 400.
@@ -126,13 +111,14 @@ describe("sampling is decided per model, defaulting to deterministic", () => {
       and it is a pin rather than a wish, so implementing tag matching turns this red and asks for
       the measurement that should come with it.
     */
-    expect(samplingFor("qwen3:8b", "query-optimization")).toEqual(samplingFor("QWEN3:8B", "query-optimization"));
+    expect(ceilingFor("GEMMA4:26B")).toBe(10);
+    expect(ceilingFor("gemma4:26b")).toBe(10);
     // Asserted on the REGISTER rather than on a resolved value: the first version of this line
     // compared two `samplingFor` answers, which are equal for this model because its entry states
     // no per-surface sampling — a pass that says nothing about tags. Presence in the register is
     // the fact.
-    expect(modelProfiles()["qwen3.8:latest"]).toBeDefined();
-    expect(modelProfiles()["qwen3.8"]).toBeUndefined();
+    expect(activeTuning().models["qwen3.8:latest"]).toBeDefined();
+    expect(activeTuning().models["qwen3.8"]).toBeUndefined();
   });
 
   test("the unreported-call ceiling moves only where a ledger showed it firing", () => {
@@ -170,39 +156,21 @@ describe("sampling is decided per model, defaulting to deterministic", () => {
     expect(reportReminderLimitFor("some-model-released-tomorrow:70b")).toBe(1);
   });
 
-  test("a plan that names no statement is retried only where a measurement asked for it", () => {
-    /*
-      `qwen3:14b` locks five surfaces and loses `plan` 4 of 5 on one shortfall, `no-statement`.
-      Its losing run is not a bad plan — it lists all eight tables, their columns, both join
-      tables and which key each relation travels on, and it marks the two column-less views as
-      views. What it never writes is a runnable statement or the explicit `NO STATEMENT:`
-      refusal, and plan mode's bar is one of those two.
-
-      Planning has no notice for that today: the run produces its prose and the drive concludes.
-      One extra turn is offered here, and only to the model measured needing it — a planning run
-      costs 15 seconds, so the turn is cheap, but spending it on 24 models that already clear
-      the bar is the trade this repository has twice lost a cell to.
-    */
-    expect(planStatementRetriesFor("qwen3:14b")).toBe(1);
-    expect(planStatementRetriesFor("qwen3:8b")).toBe(0);
-    expect(planStatementRetriesFor("some-model-released-tomorrow:70b")).toBe(0);
-  });
-
-  test("a stop that read nothing is answered for a model nobody has measured, and not against one who has", () => {
-    /*
-      The same distinction, on the other setting that carries it. `retriesUnreadStop` reads the
-      shipped document, where all thirty entries state the field and three — `nemotron3:33b`,
-      `qwen3.5:27b` and `qwen3.6:35b` — state `true`; `answersUnreadStop` is what the drive asks, and it separates a stated `false`
-      from no entry at all. The gate behind it fires only where the run called no tool, so it is
-      reachable only on a run that has already earned `no-report` and cannot cost a pass.
-    */
-    expect(retriesUnreadStop("nemotron3:33b")).toBe(true);
-    expect(retriesUnreadStop("qwen3:8b")).toBe(false);
-    expect(retriesUnreadStop("some-model-released-tomorrow:70b")).toBe(false);
-
-    expect(answersUnreadStop("nemotron3:33b")).toBe(true);
-    expect(answersUnreadStop("qwen3:8b")).toBe(false);
-    expect(answersUnreadStop("some-model-released-tomorrow:70b")).toBe(true);
+  test("a stop that read nothing is answered unless an operator's entry says no", () => {
+    // Studio's own entries state nothing here: no run that a question opens reaches the gate.
+    process.env.AGENT_MODEL_TUNING_PATH = writeDocument({
+      schemaVersion: 1,
+      models: [{ id: "quiet:7b", measured: "m", settings: { retryUnreadStop: false } }],
+    });
+    resetTuning();
+    try {
+      expect(answersUnreadStop("quiet:7b")).toBe(false);
+      expect(answersUnreadStop("qwen3:8b")).toBe(true);
+      expect(answersUnreadStop("some-model-released-tomorrow:70b")).toBe(true);
+    } finally {
+      delete process.env.AGENT_MODEL_TUNING_PATH;
+      resetTuning();
+    }
   });
 
   test("a model whose turn does not fit the shipped limit is given its own", () => {
@@ -221,24 +189,6 @@ describe("sampling is decided per model, defaulting to deterministic", () => {
     expect(turnTimeoutMsFor("qwen3.5:9b")).toBe(150_000);
     expect(turnTimeoutMsFor("qwen3:8b")).toBeUndefined();
     expect(turnTimeoutMsFor("some-model-released-tomorrow:70b")).toBeUndefined();
-  });
-
-  test("no shipped profile sizes the conversation, because nobody has measured one", () => {
-    /*
-      The one setting in this directory that carries NO measurement, and the assertion
-      is about that rather than about a number. It exists so an operator who has
-      measured their own model can size the conversation it is handed — the value
-      depends on the context window, and this product runs a hosted 200k model and a
-      small local one under the same code — and shipping a value nobody measured would
-      make this document claim something it does not have.
-
-      Every model therefore resolves to the compiled budget, including the ten that ARE
-      measured for everything else.
-    */
-    for (const modelId of Object.keys(modelProfiles())) {
-      expect(threadContextMaxCharsFor(modelId)).toBe(AGENT_THREAD_CONTEXT_MAX_CHARS);
-    }
-    expect(threadContextMaxCharsFor("some-model-released-tomorrow:70b")).toBe(AGENT_THREAD_CONTEXT_MAX_CHARS);
   });
 
   test("the model measured answering nothing at all, and nobody else", () => {
@@ -290,7 +240,7 @@ describe("sampling is decided per model, defaulting to deterministic", () => {
       the one it can act on, and the cell closed at five. Every other shipped model still resolves
       to two, and so does a model nobody has measured.
     */
-    for (const [modelId, profile] of Object.entries(modelProfiles())) {
+    for (const [modelId, profile] of Object.entries(activeTuning().models)) {
       expect(verdictHoldLimitFor(modelId)).toBe(profile.verdictHoldLimit ?? 2);
     }
     expect(verdictHoldLimitFor("laguna-xs-2.1:latest")).toBe(5);
@@ -317,21 +267,28 @@ describe("sampling is decided per model, defaulting to deterministic", () => {
       earning `no-plan-comparison`. A run about to pass never reaches it. What a raised limit costs
       is turns on a run that has already lost.
 
-      One remains the default, so no model measured before this bound existed moves. The model that
-      asked for it carries five: at one its optimize cell held 4/5 across five rolls and the run it
-      lost was always the one that reported without comparing; at five it read 5/5.
+      One is the default. Only a query-optimization run holds the comparison, and no question opens
+      one, so the bound is an operator's to raise and Studio's own entries state none.
     */
-    for (const [modelId, profile] of Object.entries(modelProfiles())) {
-      expect(compareHoldLimitFor(modelId)).toBe(profile.compareHoldLimit ?? 1);
+    process.env.AGENT_MODEL_TUNING_PATH = writeDocument({
+      schemaVersion: 1,
+      models: [{ id: "laguna-xs-2.1:latest", measured: "m", settings: { compareHoldLimit: 5 } }],
+    });
+    resetTuning();
+    try {
+      expect(compareHoldLimitFor("laguna-xs-2.1:latest")).toBe(5);
+      expect(compareHoldLimitFor("some-model-released-tomorrow:70b")).toBe(1);
+    } finally {
+      delete process.env.AGENT_MODEL_TUNING_PATH;
+      resetTuning();
     }
-    expect(compareHoldLimitFor("laguna-xs-2.1:latest")).toBe(5);
-    expect(compareHoldLimitFor("some-model-released-tomorrow:70b")).toBe(1);
+    for (const modelId of Object.keys(activeTuning().models)) expect(compareHoldLimitFor(modelId)).toBe(1);
   });
 
   test("every profile states what measured it", () => {
     // The guard against a pile of invented constants: an override with no measurement behind
     // it is indistinguishable from a guess, and this file is where guesses would accumulate.
-    for (const [name, profile] of Object.entries(modelProfiles())) {
+    for (const [name, profile] of Object.entries(activeTuning().models)) {
       expect(profile.measured.length, `${name} has no measurement recorded`).toBeGreaterThan(20);
     }
   });

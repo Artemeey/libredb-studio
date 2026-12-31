@@ -18,7 +18,7 @@
 import * as fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseGrantRegister, type RegisterGrants } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterGrants } from "@/lib/grant-register";
 import { readFunctionSlots } from "@libredb/provider-sdk/calls";
 import type { EngineDeclaration } from "@libredb/provider-sdk/manifest";
 import type { ComposedPackage } from "@/lib/provider-host/composed-admission";
@@ -36,7 +36,7 @@ import { FIXTURE_ENTRY, lockEntryOf, writeArtifact, writeLock } from "./provider
 /** The calls a package can offer, by their contract names. */
 const FACETS = Object.freeze({
   console: ["cancel", "endScope", "transaction"],
-  objects: ["tree", "source", "keyScan", "edit"],
+  objects: ["tree", "source", "keyScan", "edit", "content", "upload"],
   maintenance: ["run", "preview"],
   monitoring: ["panel", "poolStats"],
 } as const);

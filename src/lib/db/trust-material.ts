@@ -39,8 +39,8 @@
  * (`./egress-decision` does the same for the same reason).
  *
  * Sign-in's token trust (`@/lib/openshift-auth/http`) reads the variable on its own, on every token call, by design;
- * it is not a provider. `tests/unit/lib/db/provider-environment-scan.test.ts` holds who reads the variable, who
- * imports this module, and that no module under `packages/` imports it.
+ * it is not a provider. `tests/unit/lib/db/provider-environment-scan.test.ts` holds who reads the variable and who
+ * imports this module.
  *
  * `forgetTrustMaterial` is a test seam.
  */
@@ -95,7 +95,12 @@ function certificateBlocks(content: string): string[] | undefined {
   return begin === undefined ? blocks : undefined;
 }
 
-function read(path: string | undefined): TrustSetting {
+/**
+ * The certificate blocks of the file at `path`, read and refused as this module reads the file NODE_EXTRA_CA_CERTS
+ * names; an unset or empty path is no certificate. `@/lib/pg-ssl` reads the certificate files the URLs of Studio's own
+ * stores name with it.
+ */
+export function readCertificateFile(path: string | undefined): TrustSetting {
   if (path === undefined || path === "") return { material: frozenMaterial([]) };
   let content: string;
   try {
@@ -128,7 +133,7 @@ export function trustMaterialSetting(): TrustSetting {
   const holder = globalThis as SettingHolder;
   const kept = holder[SETTING_KEY];
   if (kept !== undefined) return kept;
-  const setting = read(process.env.NODE_EXTRA_CA_CERTS);
+  const setting = readCertificateFile(process.env.NODE_EXTRA_CA_CERTS);
   holder[SETTING_KEY] = setting;
   if ("material" in setting && setting.path !== undefined) {
     const certificates = setting.material.certificates.length;

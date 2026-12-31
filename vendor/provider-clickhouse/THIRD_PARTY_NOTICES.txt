@@ -1,0 +1,5 @@
+Third-party notices for @libredb/provider-clickhouse
+
+The code of @libredb/provider-clickhouse and of @libredb/provider-sdk, which its bundle includes, is LibreDB's, under the MIT licence.
+Each entry below names another package whose code the bundle includes, its version and its licence,
+followed by the text of the package's licence and notice files.

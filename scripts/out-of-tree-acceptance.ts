@@ -25,9 +25,12 @@
  *    it in the payload (`placeClientTree`), or take an existing payload with `--standalone <dir>`; assert its server.js
  *    and .next and print its BUILD_ID and the commit it was built from: the checkout's HEAD, or the one the payload
  *    recorded.
- * 2. Pack the SDK with `bun run sdk:pack -- --out <tmp>/sdk`; assert the one absolute .tgz path it printed.
+ * 2. Pack the SDK the root install placed, the published package Studio pins, with `npm pack
+ *    node_modules/@libredb/provider-sdk --json --pack-destination <tmp>/sdk --offline`; assert the one .tgz it wrote,
+ *    its answer read in the shape the major of `npm --version` writes (`Npm`): an array under npm 11, an object keyed
+ *    by package name under npm 12, any other major refused.
  * 3. Copy the fixture to <tmp>/provider and install the SDK tarball there with npm; assert that the installed SDK is
- *    the packed one (a directory of its own whose calls entry points under dist/, at the repository SDK's version).
+ *    the packed one (a directory of its own whose calls entry points under dist/, at the root's installed SDK's version).
  *    Run the fixture's own build once for evidence, `bun run --shell=bun build -- --outdir <tmp>/evidence --metafile
  *    <tmp>/bundle-meta.json`, and assert from the metafile that the build read the entry's source acceptance.json
  *    names, that every input lies inside the package's directory, that the SDK came from its packed dist/, and that
@@ -103,7 +106,7 @@
  *     PROVIDER_UNAVAILABLE for the save and the statement. It runs after every step that needs the admitted package.
  * 11. Assert `git status --porcelain` is empty and that neither an engine id of the fixture nor its statement
  *     language's name appears, in any letter case, in a file under src, bin, scripts or vscode-extension/src (the
- *     isolation ratchet's core roots) or packages.
+ *     isolation ratchet's core roots).
  * 12. Run the build output check (scripts/check-build-output.ts) over the standalone and <tmp>/provider, the
  *     package the pack step packed: no file under the standalone's .next or node_modules equals a file of the
  *     package's source or of a driver it declares, or holds its name, and no client chunk under its .next/static holds
@@ -113,9 +116,8 @@
  *
  * The SDK installs offline. `npm install <sdk tarball>` alone would fetch the SDK's dependency, ajv, from a registry;
  * the run instead packs the closure of the SDK's declared `dependencies` from the repository's own install, found as
- * Node finds a package directory from packages/provider-sdk, and installs those tarballs beside the SDK's, with every
- * npm call offline, on its own empty cache and configs and an empty HOME (the route of the SDK's pack test,
- * packages/provider-sdk/tests/pack.test.ts). So the run fails only for reasons inside the repository, installs no
+ * Node finds a package directory from the installed SDK, and installs those tarballs beside the SDK's, with every npm
+ * call offline, on its own empty cache and configs and an empty HOME. So the run fails only for reasons inside the repository, installs no
  * unpinned code, and reproduces without a network. Whether the SDK's declared range resolves from a public registry
  * is a publishing concern this run does not prove.
  *
@@ -198,7 +200,7 @@ import { endpointRequestProblems, STAND_IN_MODEL, startModelEndpoint } from "./o
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const FIXTURE_DIRECTORY = path.join(REPO_ROOT, "tests", "fixtures", "out-of-tree-provider");
-const SDK_DIRECTORY = path.join(REPO_ROOT, "packages", "provider-sdk");
+const SDK_DIRECTORY = path.join(REPO_ROOT, "node_modules", "@libredb", "provider-sdk");
 
 const USAGE = "Usage: heavy bun scripts/out-of-tree-acceptance.ts [--standalone <dir>]";
 
@@ -244,8 +246,8 @@ export const STUDIO = Object.freeze({
   }),
   agent: Object.freeze({
     planning: "planning",
-    agent: "agent",
-    workflow: "investigation",
+    suggestOnly: "suggest-only",
+    readData: "read-data",
     refused: "engine-unsupported",
     driveFailureLine: "Agent run drive ended in failure",
     provider: "custom",
@@ -901,16 +903,12 @@ export function readFixture(directory: string, read: (file: string) => string): 
 // ---------------------------------------------------------------------------------------------------------------------
 // Checks over captured output.
 
-/** The tarball `sdk:pack` printed: its one line, an absolute .tgz path directly inside `outDirectory`. */
-export function sdkTarball(stdout: string, outDirectory: string): string {
-  const lines = stdout.split("\n").filter((line) => line.trim() !== "");
-  if (lines.length !== 1) throw new Error(`sdk:pack printed ${lines.length} lines on standard output, not one line`);
-  const tarball = (lines[0] as string).trim();
-  if (!path.isAbsolute(tarball)) throw new Error(`sdk:pack printed ${tarball}, not an absolute path`);
-  if (!tarball.endsWith(".tgz")) throw new Error(`sdk:pack printed ${tarball}, not a .tgz file`);
-  if (path.dirname(tarball) !== path.resolve(outDirectory)) {
-    throw new Error(`sdk:pack printed ${tarball}, not a file inside ${outDirectory}`);
-  }
+/** The tarball npm pack answered for the installed SDK: its one entry, a .tgz file directly inside `outDirectory`. */
+export function sdkTarball(npm: Npm, npmJson: string, outDirectory: string): string {
+  const tarballs = packedTarballs(npm, npmJson, outDirectory);
+  if (tarballs.length !== 1) throw new Error(`npm pack answered ${tarballs.length} tarballs, not one`);
+  const tarball = tarballs[0] as string;
+  if (!tarball.endsWith(".tgz")) throw new Error(`npm pack answered ${tarball}, not a .tgz file`);
   return tarball;
 }
 
@@ -970,16 +968,54 @@ export function dependencyClosure(
   return [...found].sort();
 }
 
-/** The tarballs `npm pack --json` wrote, as absolute paths in `destination`. */
-export function packedTarballs(npmJson: string, destination: string): string[] {
+/**
+ * The npm that answers: its version, and its major, which names the shape of its `npm pack --json` answer. npm 12
+ * answers an object keyed by package name where npm 11 answers an array.
+ */
+export interface Npm {
+  readonly version: string;
+  readonly major: 11 | 12;
+}
+
+/** Reads `npm --version`; a version whose major is not 11 or 12 is refused, since its answers' shapes are unknown. */
+export function npmOfVersion(answer: string): Npm {
+  const version = answer.trim();
+  const match = /^(\d+)\.\d+\.\d+(?:[-+].*)?$/.exec(version);
+  if (match === null) throw new Error(`npm --version answered ${JSON.stringify(version)}`);
+  const major = Number(match[1]);
+  if (major !== 11 && major !== 12) {
+    throw new Error(`npm ${version} is not a version the acceptance reads; it reads the answers of npm 11 and npm 12`);
+  }
+  return { version, major };
+}
+
+/**
+ * The tarballs `npm pack --json` wrote, as absolute paths in `destination`, read in the shape `npm`'s major writes: an
+ * array of reports under npm 11, an object of reports keyed by each package's name under npm 12. An answer of the other
+ * shape, or a report under a key that is not its name, is refused naming the npm version and the answer.
+ */
+export function packedTarballs(npm: Npm, npmJson: string, destination: string): string[] {
   let answer: unknown;
   try {
     answer = JSON.parse(npmJson);
   } catch {
     throw new Error(`npm pack answered no JSON: ${npmJson.slice(0, 200)}`);
   }
-  if (!Array.isArray(answer) || answer.length === 0) throw new Error("npm pack answered no tarball");
-  return answer.map((item) => {
+  const shaped = npm.major === 11 ? Array.isArray(answer) : isRecord(answer);
+  if (!shaped) throw new Error(`npm ${npm.version} answered npm pack --json with ${npmJson.trim().slice(0, 200)}`);
+  const reports = Array.isArray(answer) ? answer : Object.entries(answer as Record<string, unknown>);
+  if (reports.length === 0) throw new Error("npm pack answered no tarball");
+  return reports.map((entry) => {
+    let item: unknown = entry;
+    if (!Array.isArray(answer)) {
+      const [key, report] = entry as [string, unknown];
+      if (isRecord(report) && report.name !== undefined && report.name !== key) {
+        throw new Error(
+          `npm ${npm.version} answered the report of ${JSON.stringify(report.name)} under the key ${JSON.stringify(key)}`,
+        );
+      }
+      item = report;
+    }
     if (!isRecord(item) || !isText(item.filename)) throw new Error("npm pack answered an entry with no filename");
     if (path.basename(item.filename) !== item.filename) {
       throw new Error(`npm pack answered ${item.filename}, not a file directly in its destination ${destination}`);
@@ -1007,7 +1043,7 @@ export function installedSdkProblems(installed: InstalledSdk): string[] {
   }
   if (manifest.version !== installed.expectedVersion) {
     problems.push(
-      `the installed SDK is version ${JSON.stringify(manifest.version)}, not the repository SDK's ${installed.expectedVersion}`,
+      `the installed SDK is version ${JSON.stringify(manifest.version)}, not the root's installed SDK's ${installed.expectedVersion}`,
     );
   }
   const calls = isRecord(manifest.exports) ? manifest.exports["./calls"] : undefined;
@@ -1324,7 +1360,7 @@ export function buildScanFiles(standalone: string): string[] {
  * The roots the clean-tree step scans for the fixture's engine ids and its statement language's name, relative to the
  * repository root.
  */
-export const NAMING_SCAN_ROOTS: readonly string[] = Object.freeze([...STUDIO.coreRoots, "packages"]);
+export const NAMING_SCAN_ROOTS: readonly string[] = STUDIO.coreRoots;
 
 /** Every regular file under each of `NAMING_SCAN_ROOTS` in `repositoryRoot`, as `regularFiles` lists them. */
 export function namingScanFiles(repositoryRoot: string): string[] {
@@ -2073,6 +2109,7 @@ export interface ServerInput {
 /**
  * The server's environment: bound to 127.0.0.1 on `port`, the providers directory by its absolute path (the standalone
  * server changes into its own directory before boot reads it), the run's credentials, its own HOME and data directory,
+ * an administrator's full file access, which the fixture asks for by refusing a handle denied it,
  * the agent's run ledger under that data directory (WORKFLOW_LOCAL_DATA_DIR, which would otherwise default to a
  * directory beside the standalone), both samples off and no storage provider. The seed file, the stand-in model (the
  * `custom` provider with the endpoint's URL and model, and no key) and MCP (enabled, its URL and token label) are named
@@ -2095,6 +2132,7 @@ export function serverEnvironment(input: ServerInput): Record<string, string> {
     HOSTNAME: "127.0.0.1",
     PORT: String(input.port),
     [STUDIO.providersDirVariable]: input.providersDirectory,
+    LIBREDB_ADMIN_FILE_ACCESS: "full",
     STORAGE_SQLITE_PATH: path.join(input.dataDirectory, "libredb-storage.db"),
     WORKFLOW_LOCAL_DATA_DIR: path.join(input.dataDirectory, "workflow"),
     SEED_CONFIG_PATH: input.seedConfig ?? "",
@@ -2472,6 +2510,8 @@ interface Context {
   standalone?: string;
   /** The standalone's .next/BUILD_ID, which the browser step's evidence prints beside its server's port. */
   buildId?: string;
+  /** The npm step 2 asked, whose major names the shape of every `npm pack --json` answer after it. */
+  npm?: Npm;
   tarball?: string;
   artifact?: string;
   providers?: string;
@@ -2531,17 +2571,47 @@ async function buildStandalone(ctx: Context): Promise<string> {
   return `${standalone}, build ${buildId}, ${commit}`;
 }
 
+/**
+ * Step 2's pack: npm packs the SDK the root install placed, the published package Studio pins, into `out`, offline and
+ * running no script.
+ */
+export function sdkPackSpec(input: {
+  readonly npm: string;
+  readonly out: string;
+  readonly npmDirectory: string;
+  readonly callerPath: string;
+  readonly home: string;
+}): ChildSpec {
+  return childSpec(
+    "npm pack of the installed SDK",
+    [input.npm, "pack", SDK_DIRECTORY, "--json", "--pack-destination", input.out, ...npmFlags(input.npmDirectory)],
+    input.out,
+    { PATH: input.callerPath, HOME: input.home },
+    CHILD_TIMEOUTS_MS.sdkPack,
+  );
+}
+
 async function packSdk(ctx: Context): Promise<string> {
   const out = path.join(ctx.temp, "sdk");
   mkdirSync(out);
-  const spec = childSpec(
-    "bun run sdk:pack",
-    [process.execPath, "run", "sdk:pack", "--", "--out", out],
-    REPO_ROOT,
-    { PATH: ctx.callerPath, HOME: emptyHome(ctx) },
-    CHILD_TIMEOUTS_MS.sdkPack,
+  const spec = sdkPackSpec({
+    npm: npmCommand(ctx),
+    out,
+    npmDirectory: path.join(ctx.temp, "npm"),
+    callerPath: ctx.callerPath,
+    home: emptyHome(ctx),
+  });
+  const asked = await runOk(
+    childSpec(
+      "npm --version",
+      [spec.command[0] as string, "--version"],
+      out,
+      { PATH: ctx.callerPath, HOME: emptyHome(ctx) },
+      CHILD_TIMEOUTS_MS.sdkPack,
+    ),
   );
-  const tarball = sdkTarball((await runOk(spec)).stdout, out);
+  ctx.npm = npmOfVersion(asked.stdout);
+  const tarball = sdkTarball(ctx.npm, (await runOk(spec)).stdout, out);
   if (!statSync(tarball).isFile()) throw new Error(`${tarball} is not a file`);
   ctx.tarball = tarball;
   return `${path.basename(tarball)}, ${statSync(tarball).size} bytes, in ${out}`;
@@ -2578,6 +2648,7 @@ async function packProvider(ctx: Context): Promise<string> {
     closure.length === 0
       ? []
       : packedTarballs(
+          earlier(ctx.npm, "the npm version"),
           (
             await runOk(
               childSpec(
@@ -2844,13 +2915,12 @@ async function planAgentRun(ctx: Context): Promise<string> {
       port,
       async (server) => {
         const cookie = await signIn(server, ctx.credentials.adminPassword);
-        const start = (mode: string) => ({
-          mode,
-          workflowType: STUDIO.agent.workflow,
+        const start = (permission: string) => ({
+          permission,
           objective: agent.objective,
           connectionId,
         });
-        const started = await postJson(server, STUDIO.routes.agentRuns, start(STUDIO.agent.planning), cookie);
+        const started = await postJson(server, STUDIO.routes.agentRuns, start(STUDIO.agent.suggestOnly), cookie);
         const { runId } = started.body;
         if (started.status !== 202 || !isText(runId)) {
           throw new Error(
@@ -2865,7 +2935,7 @@ async function planAgentRun(ctx: Context): Promise<string> {
         );
         assertNone(endpointRequestProblems(endpoint.requests, 1));
         // Agent mode would send statements, which Studio has not reviewed for the engine: refused before any run opens.
-        const refused = await postJson(server, STUDIO.routes.agentRuns, start(STUDIO.agent.agent), cookie);
+        const refused = await postJson(server, STUDIO.routes.agentRuns, start(STUDIO.agent.readData), cookie);
         assertNone(notReviewedProblems(refused, agent.notReviewed));
         assertNone(
           endpointRequestProblems(endpoint.requests, 1).map((problem) => `after the agent-mode start, ${problem}`),
@@ -2880,7 +2950,7 @@ async function planAgentRun(ctx: Context): Promise<string> {
         );
         return {
           runId,
-          evidence: `plan-mode run ${runId} on ${connectionId} (engine ${engine}) succeeded within ${elapsed} ms, stopReason model-stopped, its driver the ${STUDIO.agent.provider} provider's ${STAND_IN_MODEL} model, its closing statement ${JSON.stringify(agent.prose)}; the endpoint was asked once, a streamed ${endpoint.requests[0]?.method} ${endpoint.requests[0]?.path} offering no tools; the agent-mode start answered ${refused.status} ${JSON.stringify(refused.body)}, and the endpoint was asked nothing more`,
+          evidence: `plan-mode run ${runId} on ${connectionId} (engine ${engine}) succeeded within ${elapsed} ms, stopReason model-stopped, its driver the ${STUDIO.agent.provider} provider's ${STAND_IN_MODEL} model, its closing statement ${JSON.stringify(agent.prose)}; the endpoint was asked for one completion, a streamed ${endpoint.requests[0]?.method} ${endpoint.requests[0]?.path} offering no tools; the agent-mode start answered ${refused.status} ${JSON.stringify(refused.body)}, and the endpoint was asked for no other`,
         };
       },
       (answer, output) => {

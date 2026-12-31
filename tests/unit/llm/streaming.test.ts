@@ -1,9 +1,11 @@
 import { describe, test, expect } from "bun:test";
-import { encodeText, decodeText, createSSEParser, createErrorStream } from "@/lib/llm/utils/streaming";
+import { encodeText, createSSEParser, withStreamFailure } from "@/lib/llm/utils/streaming";
 
 // ============================================================================
-// Helper: read all chunks from a ReadableStream
+// Helpers: decode one chunk, and read all chunks from a ReadableStream
 // ============================================================================
+
+const decodeText = (bytes: Uint8Array): string => new TextDecoder().decode(bytes);
 
 async function readAllChunks(stream: ReadableStream<Uint8Array>): Promise<string> {
   const reader = stream.getReader();
@@ -29,7 +31,7 @@ async function pipeSSE(input: string): Promise<string> {
 }
 
 // ============================================================================
-// encodeText / decodeText
+// encodeText
 // ============================================================================
 
 describe("encodeText", () => {
@@ -40,14 +42,7 @@ describe("encodeText", () => {
   });
 });
 
-describe("decodeText", () => {
-  test("converts Uint8Array back to string", () => {
-    const bytes = new Uint8Array([104, 101, 108, 108, 111]); // "hello"
-    expect(decodeText(bytes)).toBe("hello");
-  });
-});
-
-describe("encodeText + decodeText roundtrip", () => {
+describe("encodeText roundtrip", () => {
   test("roundtrip preserves the string", () => {
     const original = "Hello, World! 123 @#$";
     const encoded = encodeText(original);
@@ -121,6 +116,35 @@ describe("createSSEParser", () => {
     expect(output).toBe("obj");
   });
 
+  test("a character cut between two chunks of the response reaches the content whole", async () => {
+    const event = encodeText('data: {"choices":[{"delta":{"content":"müşteri 日本"}}]}\n\n');
+    const outputs = new Set<string>();
+    for (let cut = 1; cut < event.length; cut++) {
+      const response = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(event.slice(0, cut));
+          controller.enqueue(event.slice(cut));
+          controller.close();
+        },
+      });
+      outputs.add(await readAllChunks(response.pipeThrough(createSSEParser())));
+    }
+    expect([...outputs]).toEqual(["müşteri 日本"]);
+  });
+
+  test("two responses read at once do not share a cut character", async () => {
+    const event = encodeText('data: {"choices":[{"delta":{"content":"日"}}]}\n\n');
+    const cut = event.indexOf(encodeText("日")[0]!) + 1;
+    const parsers = [createSSEParser(), createSSEParser()];
+    const outputs = parsers.map((parser) => readAllChunks(parser.readable));
+    const writers = parsers.map((parser) => parser.writable.getWriter());
+    for (const part of [event.slice(0, cut), event.slice(cut)]) {
+      for (const writer of writers) await writer.write(part);
+    }
+    for (const writer of writers) await writer.close();
+    expect(await Promise.all(outputs)).toEqual(["日", "日"]);
+  });
+
   test("skips data lines where delta has no content field", async () => {
     const input = ['data: {"choices":[{"delta":{}}]}', 'data: {"choices":[{"delta":{"content":"real"}}]}', ""].join(
       "\n",
@@ -132,34 +156,10 @@ describe("createSSEParser", () => {
 });
 
 // ============================================================================
-// createErrorStream
-// ============================================================================
-
-describe("createErrorStream", () => {
-  test('emits "Error: <message>" and closes', async () => {
-    const stream = createErrorStream("something went wrong");
-    const output = await readAllChunks(stream);
-    expect(output).toBe("Error: something went wrong");
-  });
-
-  test("stream is finite (closes after emitting)", async () => {
-    const stream = createErrorStream("test");
-    const reader = stream.getReader();
-
-    const first = await reader.read();
-    expect(first.done).toBe(false);
-    expect(decodeText(first.value!)).toBe("Error: test");
-
-    const second = await reader.read();
-    expect(second.done).toBe(true);
-  });
-});
-
-// ============================================================================
 // streamFromAsyncIterable
 // ============================================================================
 
-import { streamFromAsyncIterable, createStreamFromSSEResponse, mergeStreams } from "@/lib/llm/utils/streaming";
+import { streamFromAsyncIterable, createStreamFromSSEResponse } from "@/lib/llm/utils/streaming";
 
 describe("streamFromAsyncIterable", () => {
   test("transforms async iterable items into stream chunks", async () => {
@@ -341,67 +341,6 @@ describe("createStreamFromSSEResponse", () => {
 });
 
 // ============================================================================
-// mergeStreams
-// ============================================================================
-
-describe("mergeStreams", () => {
-  test("merges multiple streams into one", async () => {
-    const stream1 = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encodeText("Hello"));
-        controller.close();
-      },
-    });
-
-    const stream2 = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encodeText(" World"));
-        controller.close();
-      },
-    });
-
-    const merged = mergeStreams([stream1, stream2]);
-    const output = await readAllChunks(merged);
-    expect(output).toBe("Hello World");
-  });
-
-  test("handles empty streams array", async () => {
-    const merged = mergeStreams([]);
-    const output = await readAllChunks(merged);
-    expect(output).toBe("");
-  });
-
-  test("handles single stream", async () => {
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(encodeText("only"));
-        controller.close();
-      },
-    });
-
-    const merged = mergeStreams([stream]);
-    const output = await readAllChunks(merged);
-    expect(output).toBe("only");
-  });
-
-  test("preserves order of streams", async () => {
-    const streams = ["first", "second", "third"].map(
-      (text) =>
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(encodeText(text));
-            controller.close();
-          },
-        }),
-    );
-
-    const merged = mergeStreams(streams);
-    const output = await readAllChunks(merged);
-    expect(output).toBe("firstsecondthird");
-  });
-});
-
-// ============================================================================
 // SSE Parser flush behavior
 // ============================================================================
 
@@ -424,4 +363,27 @@ describe("createSSEParser flush", () => {
     const output = await pipeSSE(input);
     expect(output).toBe("");
   });
+});
+
+// ============================================================================
+// withStreamFailure
+// ============================================================================
+
+test("withStreamFailure asks for nothing before its reader does", async () => {
+  let asked = 0;
+  const source = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        asked += 1;
+        controller.enqueue(encodeText(`${asked}`));
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const reader = withStreamFailure(source, (error) => error).getReader();
+  await Bun.sleep(1);
+  expect(asked).toBe(0);
+  expect(decodeText((await reader.read()).value!)).toBe("1");
+  await Bun.sleep(1);
+  expect(asked).toBe(1);
 });

@@ -18,7 +18,7 @@ let lastReactFlowProps: Record<string, unknown> = {};
 
 // Enhanced XYFlow mock that renders nodes via nodeTypes
 mock.module("@xyflow/react", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   // Resolved once in the factory rather than inside the probe's render body: a
   // `require` there is an untracked call in a component, which the React Compiler
@@ -26,7 +26,7 @@ mock.module("@xyflow/react", () => {
   // fine: CJS require is module-cached and hands back the same function.) The
   // factory only runs once "@xyflow/react" is first imported, by which point
   // mock.module setup has already completed.
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const { useDiagramActions } = require("@/components/schema-diagram/diagram-context");
   // Probe rendered inside the diagram's providers: the only in-card control
   // (the "+N more" expander) disappears once a table is expanded, so tests
@@ -39,7 +39,7 @@ mock.module("@xyflow/react", () => {
     });
   };
   return {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    // oxlint-disable-next-line typescript/no-explicit-any
     ReactFlow: (props: Record<string, any>) => {
       lastReactFlowProps = props;
       const { children, nodes = [], nodeTypes = {}, onNodeClick, onPaneClick } = props;
@@ -838,6 +838,18 @@ describe("SchemaDiagram", () => {
     expect(view.getByText("The objects could not be read")).not.toBeNull();
     expect(view.getByText("Failed to open SQLite database: database is locked")).not.toBeNull();
     expect(view.getByRole("button", { name: "Try again" })).not.toBeNull();
+  });
+
+  test("a long failure is bounded with the whole of it in the title, so Try again stays in view (#3832)", () => {
+    const long = `<html>${"gateway error ".repeat(230)}</html>`;
+    const props = createDefaultProps({ schema: emptySchema, schemaError: long, onRetrySchema: mock(() => {}) });
+    const { container } = render(<SchemaDiagram {...props} />);
+
+    const bounded = within(container).getByTitle(long);
+    expect(bounded.textContent).toBe(long);
+    expect(bounded.className.split(" ")).toContain("line-clamp-6");
+    // The paragraph is centred in a flex column: without a width of its own, one long word widens it past a phone's window.
+    expect(bounded.closest("p")?.className.split(" ")).toContain("w-full");
   });
 
   test("Try again on a failed catalog read asks for the read again", () => {

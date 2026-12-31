@@ -10,22 +10,26 @@ import { assertEditorFieldsOffered, editorTarget } from "@/lib/api/editor-provid
 import { readBoundParams } from "@/lib/api/bound-params";
 import { checkEditorQuery, openWithinBudget, runEditorQuery } from "@/lib/api/editor-query";
 import { isPackageFailure, packageFailureAnswer } from "@/lib/api/package-errors";
+import { VALUE_ROWS } from "@/lib/api/page-rows";
+import { rowAnswer } from "@/lib/api/row-answer";
 import type { EngineConnection, EngineRecord } from "@/lib/db/server-catalog";
 import { packageConnectBudget } from "@/lib/provider-host/open-context";
 import { ObjectRouteError, objectRouteErrorBody, optionalDatabase } from "@/lib/api/object-route";
 import type { PlanMode } from "@libredb/provider-sdk/plan";
 import { classifySelectPrefix } from "@/lib/sql/select-prefix";
-import { planGrammar, planOf, planOfferOf, planStatementOf } from "@/lib/plan/server-plan";
+import { planOf, planStatementOf } from "@/lib/plan/server-plan";
 import { countCodeStatements } from "@/lib/sql/statement-splitter";
 import { hasLoneCarriageReturnInLineComment, hasUnterminatedSpan } from "@/lib/sql/spans";
 import type { QueryPrepareOptions } from "@/lib/db/types";
+import { writtenPosition } from "@/lib/db/utils/query-limiter";
 import { admitQueryExecution } from "@/lib/query-events/admission";
-import { gateRun } from "@/lib/api/run-confirmation";
+import { gateHttpRun } from "@/lib/api/run-confirmation";
 import { runConfirmationIssuerForSession } from "@/lib/api/run-confirmation-token";
 import { queryEventStart } from "@/lib/query-events/build";
 import {
   queryEventRequest,
   recordExecutedUnit,
+  recordGateRefusal,
   recordRefusedRequest,
   requestedConnectionId,
 } from "@/lib/query-events/route-events";
@@ -40,8 +44,7 @@ const ROUTE = "api/db/query";
 const EXPLAIN_REQUEST_MESSAGE = 'explain must be { "mode": "estimate" } or { "mode": "analyze" }';
 
 type ExplainRequestResult =
-  | { valid: true; explain: { mode: PlanMode } | undefined }
-  | { valid: false; message: string };
+  { valid: true; explain: { mode: PlanMode } | undefined } | { valid: false; message: string };
 
 /**
  * Read a request's `explain` field: the ASK for a plan, not a statement (#574).
@@ -81,20 +84,6 @@ function planDeclined(reason: string | null): NextResponse {
   return NextResponse.json({ error: reason ?? NOT_A_QUERY, code: ApiErrorCode.PLAN_DECLINED, reason }, { status: 400 });
 }
 
-/**
- * How `engine`'s plan is asked, for an explain request that passed `assertEditorFieldsOffered`, which refuses an explain
- * on an engine whose record offers no plan.
- *
- * @throws {Error} Naming the engine, a host defect, for a record with no plan offer.
- */
-function offeredPlan(engine: EngineRecord): NonNullable<ReturnType<typeof planOfferOf>> {
-  const offer = planOfferOf(engine);
-  if (offer === null) {
-    throw new Error(`An explain request on ${engine.id} passed the field check, and its record offers no plan`);
-  }
-  return offer;
-}
-
 export async function POST(req: NextRequest) {
   // Moved ahead of req.json(): an unauthenticated caller no longer gets a body parsed on its
   // behalf, and the rate limiter sees the request before any work is done for it.
@@ -117,6 +106,8 @@ export async function POST(req: NextRequest) {
   let stage: "request" | "admission" | "execution" = "request";
   // Whether the failure the `catch` below answers was logged already, as a provider package's (`answeredFailure`).
   const failure = { logged: false };
+  // The rows this request reads, held as text and sent a piece at a time.
+  const response = rowAnswer(req.signal, ROUTE);
 
   try {
     // A body that is not a JSON object is a malformed request, refused before any connection resolves.
@@ -198,11 +189,12 @@ export async function POST(req: NextRequest) {
     // provider refuses a second statement), and the SQL counter would read a `;` in its comment
     // as a boundary; a provider package's engine whose plan Studio builds is offered one only
     // where Studio reads its text as SQL, so its text is always counted, and one whose plan is
-    // asked by request may read as not SQL, its own parser then holding it to one statement.
+    // asked by request may read as not SQL, its own parser then holding it to one statement, or
+    // state no grammar to count it under, its run gate then asking about every statement.
     // Read only where the engine's record offers a plan: any other engine's explain is refused
     // by name below.
-    if (explain.explain && engine.offers.explain && engine.grants.readsSqlText) {
-      const explainGrammar = planGrammar(engine);
+    const explainGrammar = engine.grants.readsSqlText ? engine.statementGrammar : null;
+    if (explain.explain && engine.offers.explain && explainGrammar !== null) {
       if (
         typeof sql === "string" &&
         (countCodeStatements(sql, explainGrammar) > 1 ||
@@ -233,8 +225,8 @@ export async function POST(req: NextRequest) {
 
     // An editor statement or a field the engine's record does not offer is refused by name, 400 not-sent, after every
     // malformed field's 400 and before the gate, so nothing is classified, opened or run for it
-    // (`assertEditorFieldsOffered`).
-    assertEditorFieldsOffered(engine, {
+    // (`assertEditorFieldsOffered`), which hands back the record's plan offer for an explain.
+    const offer = assertEditorFieldsOffered(engine, {
       connection,
       body,
       explain: explain.explain !== undefined,
@@ -243,11 +235,10 @@ export async function POST(req: NextRequest) {
     });
 
     // How the plan is asked: by a statement the server builds of the engine's own language, or by sending the editor's
-    // statement with the execute request field `plan` (`planOfferOf`). The gate reads it, and a built plan is asked only
-    // of a text that leads with SELECT or WITH under the engine record's grammar: any other is declined before the gate
-    // and the open, so nothing is classified, opened or sent for it.
-    const offer = explain.explain === undefined ? null : offeredPlan(engine);
-    if (offer?.asked === "statement" && classifySelectPrefix(sql, planGrammar(engine)) === null) {
+    // statement with the execute request field `plan` (`EngineRecord.plan`). The gate reads it, and a built plan is asked
+    // only of a text that leads with SELECT or WITH under the grammar its offer carries: any other is declined before the
+    // gate and the open, so nothing is classified, opened or sent for it.
+    if (offer?.asked === "statement" && classifySelectPrefix(sql, offer.grammar) === null) {
       return planDeclined(null);
     }
 
@@ -264,9 +255,9 @@ export async function POST(req: NextRequest) {
 
     // The server's confirmation gate, one for every engine, reading the statement with the reader the engine's record
     // offers: after every field check and after the database override, so a token binds the connection that runs, and
-    // before the admission gate and any open, so a request it answers opens nothing, runs nothing and records no
-    // query event.
-    const gate = await gateRun({
+    // before the admission gate and any open, so a request it answers opens nothing and runs nothing, and records a
+    // query event only where the gate refused the statement.
+    const gate = await gateHttpRun({
       route: "query",
       issuer: runConfirmationIssuerForSession(guard.session),
       connection,
@@ -275,9 +266,19 @@ export async function POST(req: NextRequest) {
       sql,
       params: bound.params,
       confirmation: body.confirmation,
-      explain: offer === null ? false : offer.asked === "statement" ? "built" : "by-request",
+      explain:
+        offer === null
+          ? false
+          : offer.asked === "statement"
+            ? "built"
+            : offer.background
+              ? "by-request-unrun"
+              : "by-request",
     });
-    if (gate.kind === "answer") return NextResponse.json(gate.body, { status: gate.status });
+    if (gate.kind === "answer") {
+      recordGateRefusal(events, { connection, statement: submitted, started, explain: explainMode, body: gate.body });
+      return NextResponse.json(gate.body, { status: gate.status });
+    }
 
     // Before the open: a request the gate refuses opens nothing and runs nothing.
     stage = "admission";
@@ -305,7 +306,7 @@ export async function POST(req: NextRequest) {
     // composed, so a provider package's session is sent it as built, every row as its page. A plan asked by request is
     // the one exception: the caller's own statement is sent with the execute request field `plan`, as written and every
     // row as its page, to a session whose execute honours `plan` (`packagePlanOffer`), and only once the gate above
-    // found that it runs without asking (`PLAN_BY_REQUEST_REFUSAL`).
+    // found that it runs without asking (`PLAN_BY_REQUEST_REFUSAL`), or where the engine states it runs nothing it plans.
     //
     // Bound `params` may come with it and are bound to the BUILT statement only where it is the statement asked behind a
     // prefix, so the placeholders are the same ones in the same order, which is what the background plan request of PR
@@ -325,7 +326,7 @@ export async function POST(req: NextRequest) {
       }
       planFormat = capabilities.explainFormat;
       if (offer.asked === "statement") {
-        const built = planStatementOf(engine, planFormat, sql, explain.explain.mode);
+        const built = planStatementOf(engine, offer, planFormat, sql, explain.explain.mode);
         if ("declined" in built) return planDeclined(built.declined);
         if (bound.params !== undefined && !built.statement.endsWith(sql)) return planDeclined(PARAMS_NOT_PREFIXED);
         statement = built.statement;
@@ -334,31 +335,32 @@ export async function POST(req: NextRequest) {
 
     // The run itself, one for every engine, the steps the VS Code extension's backend child runs too
     // (`src/lib/api/editor-query.ts`), on what the open answered.
-    const { body: answered } = await runEditorQuery(target, {
+    const run = {
       statement,
-      ...(planFormat !== undefined && offer?.asked === "statement" && { composed: true as const }),
-      ...(planFormat !== undefined && offer?.asked === "request" && { plan: true as const }),
+      // The engine counts in the statement sent, a plan's with its prefix, and the answer counts in the request's text.
+      inRequest: (position: number) => writtenPosition(position, sql, statement),
       options,
       params: bound.params,
       queryId,
       signal: req.signal,
       route: ROUTE,
       scrub,
-    }).catch(answeredFailure(engine, "execute", scrub, failure));
-    recordExecutedUnit(events, {
-      connection,
-      statement: submitted,
-      started,
-      explain: explainMode,
-      ended: { rowCount: answered.rowCount },
-    });
-    return NextResponse.json({
-      ...answered,
+    };
+    const answering = answeredFailure(engine, "execute", scrub, failure);
+    const ran = { connection, statement: submitted, started, explain: explainMode };
+    const confirmation = gate.unconfirmed ? { confirmation: "unconfirmed" as const } : {};
+    if (planFormat !== undefined) {
+      const asked = offer?.asked === "statement" ? { composed: true as const } : { plan: true as const };
+      const { body: planned } = await runEditorQuery(target, { ...run, ...asked, rows: VALUE_ROWS }).catch(answering);
+      recordExecutedUnit(events, { ...ran, ended: { rowCount: planned.rowCount } });
       // The plan drawn on the server from the rows the plan request answered, or null for rows its reader cannot read;
       // the browser draws it as it arrives and reads no format.
-      ...(planFormat !== undefined && { plan: planOf(engine, planFormat, answered.rows) }),
-      ...(gate.unconfirmed && { confirmation: "unconfirmed" }),
-    });
+      const plan = planOf(engine, planFormat, planned.rows);
+      return NextResponse.json({ ...planned, plan, ...confirmation });
+    }
+    const { body: answered } = await runEditorQuery(target, { ...run, rows: response.rows }).catch(answering);
+    recordExecutedUnit(events, { ...ran, ended: { rowCount: answered.rowCount } });
+    return response.json({ ...answered, ...confirmation });
   } catch (error) {
     if (stage === "execution") {
       recordExecutedUnit(events, {
@@ -369,11 +371,20 @@ export async function POST(req: NextRequest) {
         ended: { error },
       });
     } else if (stage === "admission" || (connection === undefined && error instanceof SeedConnectionError)) {
-      recordRefusedRequest(events, { requestedId, connection, statement: submitted, started, error });
+      recordRefusedRequest(events, {
+        requestedId,
+        connection,
+        statement: submitted,
+        started,
+        explain: explainMode,
+        error,
+      });
     }
     // Once the connection resolved, a provider may have run: its error answers with the connection's scrub, and a
     // package's failure `answeredFailure` logged gets no second line.
     return createErrorResponse(error, { route: ROUTE, scrub, logged: failure.logged });
+  } finally {
+    response.end();
   }
 }
 

@@ -2,12 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
 import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
 import { filterByRoles } from "@/lib/seed/connection-filter";
 import { resolveServedConnection, SeedConnectionError } from "@/lib/seed/resolve-connection";
 import { SeedConfigSchema } from "@/lib/seed/types";
 import type { DatabaseConnection } from "@/lib/types";
+import { parseSources } from "../../../scripts/typescript-syntax.mjs";
 import { seedBase } from "../db/connection-string/fixtures";
 import { admittedFor, admittedManifest, packageRow, withOperatorOnlyFields } from "../../helpers/package-catalog";
 import { servingCommittedPackagesBeside } from "../../helpers/committed-package-catalog";
@@ -18,11 +19,6 @@ import { publishedEngineIds } from "../../helpers/served-subjects";
  * answers; the last one holds that neither seed module names an engine in a comparison, so a provider package engine's
  * `connection.seedOnly` is the only place that fact lives.
  */
-
-// The refusal of a package engine's seed-only field on a bundled engine's seed, at load and at projection, left with
-// LibreDB's move into its provider package (#3182): no engine is bundled, and a package engine's seed refuses a member
-// its package does not declare by name, whoever's seed-only row names it (tests/unit/seed/types.test.ts). The bundled
-// seed-only rows go with the legacy machinery (backlog PP398).
 
 /**
  * A provider package engine states its seed-only fields in its manifest (`connection.seedOnly`), and the server's
@@ -62,9 +58,6 @@ describe("a provider package engine's seed-only fields on another engine's seed"
     expect(loaded.error?.issues).toBeUndefined();
     const [listed] = filterByRoles(loaded.data?.connections ?? [], ["admin"]);
     expect((listed as unknown as Record<string, unknown>).acmePolicy).toBe(policy);
-    // Another engine's seed carrying it was refused at its path in its owner's words by the bundled schema, which parses
-    // no engine since LibreDB's move into its provider package (#3182): a package engine's seed refuses it as a member
-    // its package does not declare (backlog PP398).
     // A connection a browser or a client supplies that sets it is refused by name, in core's one sentence, whatever it
     // holds; an engine that does not declare the name is not refused for it.
     for (const value of [policy, "", null]) {
@@ -91,6 +84,28 @@ describe("a provider package engine's seed-only fields on another engine's seed"
     );
     expect(connection.type).toBe("libredb");
   });
+  test("another engine's seed carrying them is refused once per field, in the sentence their package declares", () => {
+    installOperatorOnly("acmeoperator", ["acmePolicy", "acmeZone"]);
+    // Its seed-only row is an "each" row: one refusal per field present, at the field, with {field} written as the field.
+    const loaded = SeedConfigSchema.safeParse({
+      version: "1",
+      connections: [
+        {
+          id: "app",
+          name: "App",
+          type: "libredb",
+          database: "/data/app.libredb",
+          roles: ["admin"],
+          acmeZone: "z",
+          acmePolicy: "p",
+        },
+      ],
+    });
+    expect(loaded.error?.issues.map((issue) => [issue.path.join("."), issue.message])).toEqual([
+      ["connections.0.acmeZone", 'Seed connection "app": acmeZone is set only by the operator\'s seed file.'],
+      ["connections.0.acmePolicy", 'Seed connection "app": acmePolicy is set only by the operator\'s seed file.'],
+    ]);
+  });
 });
 
 describe("no engine named in a comparison", () => {
@@ -106,23 +121,23 @@ describe("no engine named in a comparison", () => {
     ts.SyntaxKind.ExclamationEqualsToken,
   ]);
 
-  const ownerLiterals = (file: string): string[] => {
+  const ownerLiterals = async (file: string): Promise<string[]> => {
     const path = join(import.meta.dir, "../../../src/lib/seed", file);
-    const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+    const [source] = await parseSources([{ path, text: readFileSync(path, "utf8") }]);
     const found: string[] = [];
-    const isOwner = (n: ts.Node) => ts.isStringLiteralLike(n) && OWNERS.has(n.text);
+    const isOwner = (n: ts.Node) => ts.isStringLiteralLikeNode(n) && OWNERS.has(n.text);
     const visit = (node: ts.Node): void => {
       if (ts.isBinaryExpression(node) && COMPARISONS.has(node.operatorToken.kind)) {
         for (const side of [node.left, node.right]) if (isOwner(side)) found.push(side.getText(source));
       }
       if (ts.isCaseClause(node) && isOwner(node.expression)) found.push(node.expression.getText(source));
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
     visit(source);
     return found;
   };
 
-  test.each(["types.ts", "connection-filter.ts"])("%s", (file) => {
-    expect(ownerLiterals(file)).toEqual([]);
+  test.each(["types.ts", "connection-filter.ts"])("%s", async (file) => {
+    expect(await ownerLiterals(file)).toEqual([]);
   });
 });

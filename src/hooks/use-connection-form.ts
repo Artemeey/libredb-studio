@@ -25,7 +25,6 @@ import {
 import {
   type ConnectionFormSpec,
   declaredFieldStarts,
-  dialogFieldDescriptor,
   isDeclaredField,
   savedDeclaredValues,
 } from "@/lib/db/connection-form";
@@ -64,6 +63,7 @@ import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import { enginePresentation } from "@/lib/engine-presentation";
 import type { WriteReach } from "@/lib/db/write-reach";
 import { credentialWarningFor } from "@/lib/db/credential-warnings";
+import { hostReadingHint, readHostName } from "@/lib/db/connection-field-rules";
 
 /**
  * Whether this editor OWNS a connection field or merely carries it.
@@ -129,9 +129,13 @@ const FIELD_OWNERSHIP: Record<keyof DatabaseConnection, FieldOwnership> = {
   group: "preserved",
   managed: "preserved",
   seedId: "preserved",
-  agentUser: "preserved",
-  agentPassword: "preserved",
+  // The AI access panel's boxes own the agent credential, the MCP tick and the column values tick (#3632): emptying a box, or unticking, has to
+  // CLEAR it. Where no panel is drawn (the published library) no control changes them, so an edit saves them as loaded.
+  agentUser: "edited",
+  agentPassword: "edited",
   agentReadRoots: "preserved",
+  mcp: "edited",
+  agentColumnValues: "edited",
 };
 
 const SSL_OWNERSHIP: Record<keyof SSLConfig, FieldOwnership> = {
@@ -243,6 +247,11 @@ export const CONNECTION_FORM_DEFAULTS = {
   sshPassword: "",
   sshPrivateKey: "",
   sshPassphrase: "",
+  // The AI access panel (#3632): the agent credential, and the tick that lists the connection to the owner's MCP tokens.
+  agentUser: "",
+  agentPassword: "",
+  mcp: false,
+  agentColumnValues: false,
   // Every core field the dialog's one renderer draws, as the empty box, which is also where choosing an engine starts
   // it. A leftover credential, context or choice would reach the next connection, another server,
   // as one nobody typed for it, so each is reset with the rest.
@@ -287,6 +296,11 @@ const TARGET_SCOPED: Record<keyof ConnectionFormDefaults, boolean> = {
   sshPassword: false,
   sshPrivateKey: false,
   sshPassphrase: false,
+  // An agent credential signs in to the server it was typed for, as the login does; the two ticks say nothing about it.
+  agentUser: true,
+  agentPassword: true,
+  mcp: false,
+  agentColumnValues: false,
 };
 
 const TARGET_SCOPED_FIELDS = (Object.keys(TARGET_SCOPED) as (keyof ConnectionFormDefaults)[]).filter(
@@ -363,12 +377,12 @@ export interface DeclaredValueRefusal {
  */
 function declaredValueRefusal(config: ConnectionFormSpec, connection: DatabaseConnection): DeclaredValueRefusal | null {
   const record = connection as unknown as Readonly<Record<string, unknown>>;
-  for (const field of Object.keys(config.declaredFields ?? {})) {
+  for (const [field, { label }] of Object.entries(config.declaredFields ?? {})) {
     const value = record[field];
     if (value === undefined || value === null || typeof value === "string") continue;
     return {
       reason: "declared-value-not-text",
-      sentence: `This connection holds a value in ${dialogFieldDescriptor(config, field).label} that is not text, which the connection dialog cannot draw or save.`,
+      sentence: `This connection holds a value in ${label} that is not text, which the connection dialog cannot draw or save.`,
     };
   }
   return null;
@@ -772,9 +786,9 @@ export function useConnectionForm({
   /**
    * Read no catalog when this connection opens (#765).
    *
-   * Engine-independent, unlike the per-engine fields above: every engine has a catalog and any
-   * of them can hold an owner too big to scan on connect, so this is not gated on `type`
-   * and is not behind the Advanced accordion.
+   * Drawn, and written by `buildConnection`, only for an engine whose package offers the object tree
+   * (`declaredObjectTree`): elsewhere there is no list to leave unread. Any engine that lists objects can hold
+   * an owner too big to scan on connect, so it is not behind the Advanced accordion.
    */
   const [skipObjectScan, setSkipObjectScan] = useState(D.skipObjectScan);
   /**
@@ -801,6 +815,12 @@ export function useConnectionForm({
   const [sshPassword, setSSHPassword] = useState(D.sshPassword);
   const [sshPrivateKey, setSSHPrivateKey] = useState(D.sshPrivateKey);
   const [sshPassphrase, setSSHPassphrase] = useState(D.sshPassphrase);
+
+  // AI access (#3632): drawn by the standalone app's AI access panel alone.
+  const [agentUser, setAgentUser] = useState(D.agentUser);
+  const [agentPassword, setAgentPassword] = useState(D.agentPassword);
+  const [mcp, setMcp] = useState(D.mcp);
+  const [agentColumnValues, setAgentColumnValues] = useState(D.agentColumnValues);
 
   // Every connection-scoped setter but the drawn fields', keyed like the defaults. A mapped type over the defaults'
   // keys, so a field added to CONNECTION_FORM_DEFAULTS without a setter here fails the
@@ -839,6 +859,10 @@ export function useConnectionForm({
       sshPassword: setSSHPassword,
       sshPrivateKey: setSSHPrivateKey,
       sshPassphrase: setSSHPassphrase,
+      agentUser: setAgentUser,
+      agentPassword: setAgentPassword,
+      mcp: setMcp,
+      agentColumnValues: setAgentColumnValues,
     }),
     [],
   );
@@ -930,7 +954,7 @@ export function useConnectionForm({
         ...savedFieldValues(values),
         ...savedDeclaredValues(config, declared),
       });
-      if (layout.advanced.some((field) => (declared[field] ?? "") !== "")) setShowAdvanced(true);
+      if (layout.advanced.some(({ field }) => (declared[field] ?? "") !== "")) setShowAdvanced(true);
     },
     [formOf],
   );
@@ -1013,6 +1037,11 @@ export function useConnectionForm({
       // Overwritten for the same reason: a connection that never accepted a cleartext password must
       // show an unticked box, or the last one edited is saved onto it.
       setAllowInsecureAuth(editConnection.allowInsecureAuth === true);
+      // Overwritten for the same reason: the next save writes what the panel shows.
+      setAgentUser(editConnection.agentUser ?? "");
+      setAgentPassword(editConnection.agentPassword ?? "");
+      setMcp(editConnection.mcp === true);
+      setAgentColumnValues(editConnection.agentColumnValues === true);
       // SSL
       if (editConnection.ssl) {
         setSSLMode(editConnection.ssl.mode);
@@ -1227,7 +1256,7 @@ export function useConnectionForm({
       and password, and a port parsed out of an empty string. That looks harmless and
       is not: a seed descriptor carries none of them, so a copy the editor had touched
       stopped matching its seed, which discarded the user's edit on the next load and
-      made the agent rail refuse a connection it had just accepted.
+      made the agent panel refuse a connection it had just accepted.
     */
     const addressedFields = new Set<string>(config.connectionFields);
     const savedFields: Partial<DatabaseConnection> = {};
@@ -1277,7 +1306,8 @@ export function useConnectionForm({
         : {}),
       // Written only when it says something, like every other optional field here: a
       // stored `false` is noise on every connection ever saved.
-      ...(skipObjectScan ? { skipObjectScan } : {}),
+      // Only for an engine that lists objects, which is where the box is drawn: a type switch keeps it.
+      ...(skipObjectScan && servedEngine(engineCatalog, engine).declaredObjectTree ? { skipObjectScan } : {}),
       // Only for an engine whose write paths are gated (#1089), the rule the tunnel follows above: a type switch keeps
       // the box's state, the factory refuses `readOnly: true` where a path is open, and where Studio has no write
       // path the field changes no write. Written only when true, like the no-scan choice: `false` and absent are one
@@ -1287,6 +1317,14 @@ export function useConnectionForm({
       // box is drawn in (#786): consent left over from a type switch or a TLS mode is not sent.
       ...(allowInsecureAuth && addressedFields.has("allowInsecureAuth") && sslMode === "disable"
         ? { allowInsecureAuth: true }
+        : {}),
+      // Written only when they say something, like the choices above (#3632).
+      ...(agentUser !== "" ? { agentUser } : {}),
+      ...(agentPassword !== "" ? { agentPassword } : {}),
+      ...(mcp ? { mcp: true } : {}),
+      // Only for an engine that declares the reading, which is where the panel draws the tick: a type switch keeps it.
+      ...(agentColumnValues && servedEngine(engineCatalog, engine).declaredColumnValues
+        ? { agentColumnValues: true }
         : {}),
     });
   }, [
@@ -1314,6 +1352,10 @@ export function useConnectionForm({
     skipObjectScan,
     readOnly,
     allowInsecureAuth,
+    agentUser,
+    agentPassword,
+    mcp,
+    agentColumnValues,
     fieldValues,
     declaredValues,
     engineCatalog,
@@ -1356,32 +1398,50 @@ export function useConnectionForm({
     return true;
   }, [queryTimeout]);
 
-  /** An address in the Host box that the engine's declaration refuses, said before anything is sent, as the timeout is. */
+  /**
+   * Why the engine's declaration refuses the address in the Host box, said before anything is sent, as the timeout is:
+   * a URI its Host URI schemes refuse, or a text its host reading reads no host from (a blank box is left to the
+   * field's required rule); undefined where it refuses nothing.
+   */
+  const hostAddressRefusal = useCallback((): string | undefined => {
+    const config = formOf(chosenType(type));
+    const hostBox = readHostBox(config, host);
+    if (hostBox.kind === "refused") return hostBox.sentence;
+    return config.hostReading !== undefined && host.trim() !== "" && readHostName(config.hostReading, host) === null
+      ? config.hostReading.refusal
+      : undefined;
+  }, [type, host, formOf]);
+
   const validateHostAddress = useCallback(() => {
-    const hostBox = readHostBox(formOf(chosenType(type)), host);
-    if (hostBox.kind !== "refused") return true;
-    showHostRefusal(hostBox.sentence);
+    const sentence = hostAddressRefusal();
+    if (sentence === undefined) return true;
+    showHostRefusal(sentence);
     return false;
-  }, [type, host, showHostRefusal, formOf]);
+  }, [hostAddressRefusal, showHostRefusal]);
 
   /**
-   * The engine's declared field checks (`fieldRules`), run on the connection as it would be sent, so the value
-   * judged is the value written; the refusal names the field and never the value, as the timeout's does.
+   * Why the engine's declared field checks (`fieldRules`) refuse the connection as it would be sent, so the value
+   * judged is the value written; the refusal names the field and never the value, as the timeout's does. Undefined
+   * where they refuse nothing.
    */
+  const fieldRulesRefusal = useCallback(
+    (): string | undefined => connectionFieldRefusal(formOf(chosenType(type)), buildConnection()),
+    [type, buildConnection, formOf],
+  );
+
   const validateFieldRules = useCallback(() => {
-    const config = formOf(chosenType(type));
-    const connection = buildConnection();
-    const refusal = connectionFieldRefusal(config, connection);
+    const refusal = fieldRulesRefusal();
     if (refusal === undefined) return true;
     // A refusal of the Host box's own text is drawn under the box too, as a refused address is, and an edit of the box
     // takes it away (SF-025): a Host text its rules refuse was otherwise named only in the result banner.
-    if (connectionFieldRefusal({ ...config, connectionFields: ["host"] }, connection) === refusal) {
+    const hostAlone: ConnectionFormSpec = { ...formOf(chosenType(type)), connectionFields: ["host"] };
+    if (connectionFieldRefusal(hostAlone, buildConnection()) === refusal) {
       showHostRefusal(refusal);
     } else {
       setTestResult({ tone: "error", message: refusal });
     }
     return false;
-  }, [type, buildConnection, showHostRefusal, formOf]);
+  }, [type, fieldRulesRefusal, buildConnection, showHostRefusal, formOf]);
 
   const handleTestConnection = useCallback(async () => {
     if (!validateQueryTimeout() || !validateHostAddress() || !validateFieldRules()) return;
@@ -1548,12 +1608,16 @@ export function useConnectionForm({
       // from an empty form, so the previous engine's or account's password, token, key, passphrase, database or schema
       // is never sent to the server the paste names (SF-002); one naming the same server fills in over what is typed.
       const parsedForm = formOf(parsed.type);
-      const identity = (text: string) => text.trim().toLowerCase();
+      // The host a text names: by the engine's host reading where it declares one, so an account and its URL are one
+      // host; the text trimmed and lower-cased otherwise, and where the reading reads none.
+      const reading = parsedForm.hostReading;
+      const identity = (text: string) =>
+        (reading === undefined ? null : readHostName(reading, text)) ?? text.trim().toLowerCase();
       const newTarget = parsed.type !== type || (parsed.host !== undefined && identity(parsed.host) !== identity(host));
       if (newTarget) startNewTarget(parsed.type, parsedForm.defaultHost ?? host);
       if (parsed.host) setHost(parsed.host);
       // A parse with no port (an np:/lpc: server, #1211) still switched the type above, so
-      // the port is that type's default, as the type buttons in ConnectionModal set it,
+      // the port is that type's default, as `chooseEngine` in ConnectionModal sets it,
       // rather than the previous engine's.
       const port = parsed.port || parsedForm.defaultPort;
       if (port) setPort(port);
@@ -1738,20 +1802,24 @@ export function useConnectionForm({
 
   /**
    * The engine picker's entries: every engine the page's catalog serves, in the picker's order (`inPickerOrder`),
-   * each with its location, which the dialog groups by, and its presentation
+   * each with its location, which the dialog groups by, its presentation
    * (`enginePresentation`), a provider package's engine with the icon and colour its presentation declares, or the
-   * neutral icon and colour where it declares none.
+   * neutral icon and colour where it declares none, and the compatible products its package declares.
    */
   const dbTypes = useMemo(
     () =>
       inPickerOrder(engineCatalog.engines).map((engine) => {
         const { label, icon, color } = enginePresentation(engine);
-        return { value: engine.id, location: engine.client.location, label, icon, color };
+        const products: readonly string[] = engine.relatives.map(({ product }) => product);
+        return { value: engine.id, location: engine.client.location, label, icon, color, products };
       }),
     [engineCatalog],
   );
   // The refusal of the Host box's address, drawn under the box as well as in the result banner; an edit clears both.
   const hostError = testResult !== null && testResult === hostRefusal ? testResult.message : undefined;
+  // The host the Host box names, under an engine that declares a host reading and where the reading reads one.
+  const hostReading = type === null ? undefined : formOf(type).hostReading;
+  const hostHint = hostReading === undefined ? undefined : hostReadingHint(hostReading, host);
   // With no engine chosen there is no control to draw and no credential to warn about.
   const readOnlyShown =
     type === null ? "none" : readOnlyControl(servedEngine(engineCatalog, type).grants.writeReach, editConnection);
@@ -1799,6 +1867,8 @@ export function useConnectionForm({
     takeHostAddress,
     settleHost,
     hostError,
+    /** "Studio connects to <host>." for a Host box its engine's host reading reads, drawn under the box. */
+    hostHint,
     port,
     setPort,
     queryTimeout,
@@ -1838,6 +1908,8 @@ export function useConnectionForm({
     setShowAdvanced,
     skipObjectScan,
     setSkipObjectScan,
+    /** Whether the dialog draws the no-scan choice: only for a chosen engine that lists objects. */
+    offersObjectScanChoice: type !== null && servedEngine(engineCatalog, type).declaredObjectTree,
     readOnly,
     setReadOnly,
     allowInsecureAuth,
@@ -1863,9 +1935,26 @@ export function useConnectionForm({
     sshPassphrase,
     setSSHPassphrase,
 
+    // AI access
+    agentUser,
+    setAgentUser,
+    agentPassword,
+    setAgentPassword,
+    mcp,
+    setMcp,
+    agentColumnValues,
+    setAgentColumnValues,
+
     // Handlers
     handleTestConnection,
     handleConnect,
+    /**
+     * The connection a save would write from the fields as they stand, for a reader that checks it before the save,
+     * as the AI access panel checks its agent credential (#3632). Only once an engine is chosen.
+     */
+    buildConnection,
+    hostAddressRefusal,
+    fieldRulesRefusal,
     handlePasteConnectionString,
     applyImported,
     readImportOnServer,
@@ -1877,3 +1966,6 @@ export function useConnectionForm({
     credentialWarning,
   };
 }
+
+/** The connection form the dialog draws: the form hook's answer. */
+export type ConnectionForm = ReturnType<typeof useConnectionForm>;

@@ -2,7 +2,7 @@
  * What the server does differently for each statement language agent mode reads in.
  *
  * Server only. `agent-manifest.ts` holds the facts a browser may read (which engine speaks which language, which
- * workflows a language offers, the copy the rail shows); the server packs hold the behaviour that must stay on the
+ * workflows a language offers, the copy the panel shows); the server packs hold the behaviour that must stay on the
  * server: the statement text a model's argument is read as, the descriptor a model-written read is evaluated under,
  * the repair ledger's identity of one call, and the advice a refused read carries back. The adapters reach
  * `node:crypto`, which is why they are separate modules and why nothing a client component imports may reach them.
@@ -55,13 +55,14 @@ import {
 import { mergeDisjointMembers } from "../disjoint-merge";
 import { AGENT_ANSWER_CONTRACT, UNAVAILABLE_TEXT } from "../tool-contracts";
 import type { AgentRunWorkflowType } from "../types";
-import { type AgentClientPacks, grantedAgentStatementLanguage, statementFamilyOf } from "./client";
+import { type AgentClientPacks, grantedAgentStatementLanguage, MODULE_CLIENT_PACKS, statementFamilyOf } from "./client";
 import type { DeclaredAgentLanguage } from "./declared-client";
 import { clientPacksOf, composeDeclaredLanguages } from "./declared-registry";
 import { composeDeclaredCard } from "./declared-card";
 import { composeDeclaredInventoryCheck } from "./declared-inventory-check";
 import { composeDeclaredServerPack } from "./declared-server";
 import type { AgentLanguageClientPack, AgentLanguageServerAdapter, AgentLanguageServerPack } from "./pack";
+import type { AgentCoreToolName } from "../tools";
 import { SQL_STATEMENT_DEFINITIONS } from "./sql/definitions";
 import { SQL_RECOMMEND_CHANGE } from "./sql/recommendation";
 import { SQL_SERVER_PACK } from "./sql/server";
@@ -75,8 +76,18 @@ export { declaredPriorProgress, declaredShortfallNotice, readFlatDeclaredEvidenc
  */
 export const CURATED_CALL_LANGUAGE = "sql" as const satisfies AgentStatementLanguageId;
 
-const MODULE_SERVER_PACKS = Object.freeze({
-  sql: SQL_SERVER_PACK,
+/**
+ * The tools each workflow of a module language offers, as its server facet lists them: its client variants' own arrays,
+ * frozen, in their order, since every tool a module language offers is Studio's own, resolved by its name.
+ */
+function moduleWorkflowTools(
+  variants: Readonly<Record<string, { readonly tools: readonly AgentCoreToolName[] }>>,
+): AgentLanguageServerPack["workflowTools"] {
+  return Object.freeze(Object.fromEntries(Object.entries(variants).map(([workflow, { tools }]) => [workflow, tools])));
+}
+
+export const MODULE_SERVER_PACKS = Object.freeze({
+  sql: Object.freeze({ ...SQL_SERVER_PACK, workflowTools: moduleWorkflowTools(MODULE_CLIENT_PACKS.sql.variants) }),
 } satisfies Record<AgentModuleLanguageId, AgentLanguageServerPack>);
 
 /**
@@ -219,7 +230,7 @@ export function languageServer(language: AgentStatementLanguageId): AgentLanguag
  * from the data the installed catalog grants (`clientPacksOf` in `declared-registry.ts`), the very registry object the
  * server's client catalog composes an engine's agent rail words from; frozen, composed once per installed catalog. Every server reader of a language's client
  * facts is handed it: the run header check, the granted language of an engine, the engine packs, the run loop's
- * variants and copy, the workflow classifier, and the start and classify routes through `servedAvailabilityTables`.
+ * variants and copy, and the start route through `servedAvailabilityTables`.
  *
  * @throws {AgentLanguageCompositionOrderError} While boot has begun and not yet installed the server's engine catalog.
  * @throws {AgentLanguageCatalogBootUnfinishedError} After a boot that ended by an error before it installed the
@@ -231,7 +242,7 @@ export function servedClientPacks(): AgentClientPacks {
 }
 
 /**
- * The tables the server decides a workflow's availability from (`workflowAvailability` and `openWorkflows` in
+ * The tables the server decides a workflow's availability from (`workflowAvailability` in
  * `agent-manifest.ts`): its registry of client facets (`servedClientPacks`) and the engines each listed requirement
  * holds on, a served provider package SQL engine's among them (`servedRequirementEngines`); frozen, composed once per
  * installed catalog.
@@ -268,12 +279,11 @@ export function serverLanguageClientPack(language: AgentStatementLanguageId): Ag
 export const REFERENCE_STATEMENT_DEFINITIONS = SQL_STATEMENT_DEFINITIONS;
 
 /**
- * The default family's `recommend_change` definition and the statement card it offers. `AGENT_TOOL_DEFINITIONS` holds
- * the definition, and `recommendChangeTool` reads a call with the card wherever the offered definition is this one:
- * every workflow whose family's `toolOverrides` leave `recommend_change` alone.
+ * The default family's `recommend_change` definition, carrying the statement card. `AGENT_TOOL_DEFINITIONS` holds it,
+ * and `recommendChangeTool` reads a call with its card wherever it is the offered definition: every workflow whose
+ * family's `toolOverrides` leave `recommend_change` alone.
  */
 export const REFERENCE_RECOMMEND_CHANGE = SQL_RECOMMEND_CHANGE;
-export const REFERENCE_RECOMMENDATION_CARD = SQL_SERVER_PACK.recommendationCard;
 
 /**
  * Every pack's base definitions, the tools only one language offers. Global by tool name, because

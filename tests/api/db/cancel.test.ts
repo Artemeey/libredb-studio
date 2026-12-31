@@ -44,7 +44,7 @@ const mockNoCancelProvider = createMockProvider();
 const mockGetOrCreateProvider = mock<(...args: unknown[]) => Promise<never>>(async () => mockCancelProvider as never);
 
 /** A session as `getSession` answers it; under governance it carries the identity provider subject too. */
-type MockSession = { role: string; username: string; idpSubject?: string };
+type MockSession = { role: string; username: string; idpSubject?: string; idpIssuer?: string };
 
 const mockGetSession = mock(async (): Promise<MockSession | null> => ({ role: "admin", username: "admin" }));
 
@@ -114,7 +114,7 @@ const validConnection = {
 };
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
-describe("POST /api/db/cancel", () => {
+describe("control 3.43: POST /api/db/cancel", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetOrCreateProvider.mockClear();
@@ -124,9 +124,10 @@ describe("POST /api/db/cancel", () => {
     // Reset implementations
     mockGetOrCreateProvider.mockImplementation(async () => mockCancelProvider as never);
     mockCancelProvider.cancelQuery.mockImplementation(async () => true);
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
   });
 
   test("an error that holds the connection's credential keeps its status and code and holds none of it", async () => {
@@ -331,9 +332,19 @@ describe("POST /api/db/cancel", () => {
 // that user's own provider: the execution context names the session's identity provider subject as the owner, for the
 // editor request that starts a statement and for the cancel alike. So a query id another user's provider runs is
 // unknown to the caller's own provider, whoever names it.
-describe("POST /api/db/cancel under governance", () => {
-  const ALICE: MockSession = { role: "user", username: "alice@example.com", idpSubject: "alice-subject" };
-  const BOB: MockSession = { role: "user", username: "bob@example.com", idpSubject: "bob-subject" };
+describe("control 0.9: POST /api/db/cancel under governance", () => {
+  const ALICE: MockSession = {
+    role: "user",
+    username: "alice@example.com",
+    idpSubject: "alice-subject",
+    idpIssuer: "https://idp.example.test",
+  };
+  const BOB: MockSession = {
+    role: "user",
+    username: "bob@example.com",
+    idpSubject: "bob-subject",
+    idpIssuer: "https://idp.example.test",
+  };
   const ORDERS = { ...validConnection, id: "seed:orders" };
 
   let savedSource: string | undefined;

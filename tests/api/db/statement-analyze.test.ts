@@ -80,7 +80,7 @@ const { getServerAuditBuffer } = await import("@/lib/audit");
 const { logger } = await import("@/lib/logger");
 const { recordGovernanceSnapshot, resetGovernanceState } = await import("@/lib/governance/state");
 const seedIndex = await import("@/lib/seed");
-const { ABSENT_TYPE_SENTENCE, MALFORMED_TYPE_SENTENCE } = await import("@/lib/db/type-id");
+const { ABSENT_TYPE_SENTENCE, MALFORMED_TYPE_SENTENCE } = await import("@/lib/db/type-id-sentences");
 
 const ISSUER = "https://idp.example.com/realms/libredb";
 const ALICE: auth.UserPayload = {
@@ -527,7 +527,7 @@ describe("POST /api/db/statement/analyze under governance, on the connections gr
   });
 });
 
-describe("POST /api/db/statement/analyze without governance", () => {
+describe("control 3.43: POST /api/db/statement/analyze without governance", () => {
   beforeEach(() => {
     delete process.env.GOVERNANCE_SOURCE;
   });

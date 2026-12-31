@@ -28,7 +28,7 @@ import type {
 import type { DialectRequests } from "@libredb/provider-sdk/manifest";
 import type { MonitoringPanel } from "./engine-facets/types";
 import type { RunReadAllowance } from "./read-allowance";
-import type { DialectRequestColumn, MetadataOnlyDeclaration } from "@libredb/provider-sdk/calls";
+import type { DialectRequestColumn, MetadataOnlyDeclaration, OverviewMetric } from "@libredb/provider-sdk/calls";
 import type { SchemaDiff } from "../schema-diff/types";
 
 // ============================================================================
@@ -259,30 +259,6 @@ export interface MaintenancePreview {
   readonly note?: string;
 }
 
-/** One rule of a `PreviewProjection`: which declared types it reads, and how. */
-export interface PreviewProjectionRule {
-  /**
-   * A regular expression, as source text so the declaration stays plain data, tested against
-   * `ColumnSchema.type`. The author anchors it.
-   */
-  readonly type: string;
-  /**
-   * The expression the column is read through, `{column}` standing for the quoted column name,
-   * or null to leave the column out of the preview.
-   */
-  readonly expression: string | null;
-}
-
-/** How a preview reads its columns (see `ProviderCapabilities.previewProjection`). */
-export interface PreviewProjection {
-  /** Tested in order; the first match wins, and a column no rule matches is read as it is. */
-  readonly rules: readonly PreviewProjectionRule[];
-  /** Why a left-out column is not read, written after the list of them in the comment. */
-  readonly omittedNote: string;
-  /** The comment above a preview whose column list was not loaded, so nothing could be projected. */
-  readonly unprojectedNote: string;
-}
-
 /**
  * A preview that reads a recent window, newest first (see `ProviderCapabilities.previewTimeWindow`):
  * `SELECT * FROM <table> WHERE <column> >= <since> ORDER BY <column> DESC`, under `note`.
@@ -367,52 +343,8 @@ export function maintenanceControl(
   };
 }
 
-/** The placements of one maintenance operation a connected server accepted, as a provider measured them (#1387). */
-export type MeasuredMaintenancePlacements = Readonly<Record<MaintenancePlacement, boolean>>;
-
 /** The maintenance half of `ProviderCapabilities`: the operations and how each is targeted. */
 export type MaintenanceDeclaration = Pick<ProviderCapabilities, "maintenanceOperations" | "maintenanceOperationSpecs">;
-
-/**
- * A provider's declared maintenance narrowed to what the connected server accepted (#1387).
- *
- * One type id may serve a family of wire-compatible engines, and the declaration is then the
- * engine-family default, which a wire-compatible server may refuse part of. A provider that
- * measures its server at connect hands the answer here, one entry per operation it asked about, and
- * the declaration loses every placement the server refused. An operation left with no placement
- * leaves the list, so the gate both surfaces ask (`maintenanceControl`) offers it nowhere and the
- * route refuses it before the engine is reached.
- *
- * An operation the measurement does not name keeps its declaration: `kill` takes a session id and
- * no probe here can ask about it. `measured` undefined is "not measured", the unconnected provider
- * `POST /api/db/provider-meta` reads, and answers the declaration unchanged.
- *
- * A connection's narrowing is the provider's answer for that connection, which no member of the engine declaration
- * states.
- */
-export function narrowMaintenance(
-  declared: Required<MaintenanceDeclaration>,
-  measured: Partial<Record<MaintenanceOperation, MeasuredMaintenancePlacements>> | undefined,
-): Required<MaintenanceDeclaration> {
-  if (measured === undefined) return declared;
-  const maintenanceOperations: MaintenanceOperation[] = [];
-  const maintenanceOperationSpecs: Partial<Record<MaintenanceOperation, MaintenanceOperationSpec>> = {};
-  for (const operation of declared.maintenanceOperations) {
-    const spec = declared.maintenanceOperationSpecs[operation];
-    const accepted = measured[operation];
-    if (spec === undefined || accepted === undefined) {
-      maintenanceOperations.push(operation);
-      if (spec !== undefined) maintenanceOperationSpecs[operation] = spec;
-      continue;
-    }
-    const perEntity = spec.perEntity && accepted.perEntity;
-    const global = spec.global && accepted.global;
-    if (!perEntity && !global) continue;
-    maintenanceOperations.push(operation);
-    maintenanceOperationSpecs[operation] = { ...spec, perEntity, global };
-  }
-  return { maintenanceOperations, maintenanceOperationSpecs };
-}
 
 /**
  * Declared capabilities with the CONNECTED provider's maintenance laid over them (#1387).
@@ -516,10 +448,11 @@ export interface DialectOffers {
 }
 
 /**
- * Whether column profiling may be offered for this engine: the one gate both row menus
+ * Whether column profiling may be offered for this engine: the gate both row menus
  * (`src/components/object-tree/row-actions.ts` and the mobile
- * `src/components/schema-explorer/TableItem.tsx`) and `POST /api/db/profile` ask, so that no
- * menu offers an action the route refuses.
+ * `src/components/schema-explorer/TableItem.tsx`) ask. `POST /api/db/profile` asks the record's
+ * `offers.columnProfile`, which `packageProfileOffer` (src/lib/db/server-catalog-compose.ts) composes by the same rule,
+ * so that no menu offers an action the route refuses.
  *
  * The route writes SQL aggregates for `"sql"`, so profiling is offered for it whatever the engine's dialect row says: a
  * dialect declared beside `"sql"` is offered profiling, while `offersCountQuery` below withholds its count. Beside any
@@ -675,9 +608,7 @@ export function offersSchemaDiagram(
  * not a number to widen here (#789).
  */
 export type ContainerLevels =
-  | readonly []
-  | readonly [ContainerLevelSpec]
-  | readonly [ContainerLevelSpec, ContainerLevelSpec];
+  readonly [] | readonly [ContainerLevelSpec] | readonly [ContainerLevelSpec, ContainerLevelSpec];
 
 /**
  * How an engine lists its key space ONE LEVEL AT A TIME under `separator`, for an engine whose server
@@ -687,7 +618,9 @@ export type ContainerLevels =
 export interface KeyScanLevels {
   /**
    * The object kind whose rows name the key space's FIRST SEGMENT, when one does: a row of this kind
-   * named `sales` is the folder `sales<separator>` of the walk. The row menu offers Browse Keys on it.
+   * named `sales` is the folder `sales<separator>` of the walk. The row menu offers Browse Keys on it,
+   * and activating it opens the same keys unless the kind is a relation or has an activating row action
+   * (`activationBrowsesKeys`).
    * Only for an engine with no container level: a key space per container has no first segment
    * that a row could name.
    * Absent: no tree row stands for a folder of the walk.
@@ -984,11 +917,12 @@ export type AgentCredentialForm = "token" | "service-account-key" | "dedicated-u
  * - `maintenance`: `POST /api/db/maintenance`, through `supportsMaintenance` and `maintenanceOperations`; a session
  *   kill and any other operation that changes what the next user of the engine sees counts as a write.
  * - `transaction`: `POST /api/db/transaction`, which keys on the four transaction methods being present.
+ * - `objectUpload`: a package's `objects.upload` call, which puts a file under an object's name. The upload route sends it.
  *
  * Schema Diff's migration DDL, plan mode, the agent and MCP, cancel and disconnect, and the object reads are not
  * write paths: none of them sends a write.
  */
-export type WritePath = "editor" | "objectEdit" | "maintenance" | "transaction";
+export type WritePath = "editor" | "objectEdit" | "maintenance" | "transaction" | "objectUpload";
 
 /** A named export that keeps a claim: the module path from the repository root and the export's name. */
 export type WriteProof = { readonly module: string; readonly symbol: string };
@@ -1127,8 +1061,11 @@ export interface ProviderCapabilities {
    * value the request was about.
    *
    * WHERE THIS BOUNDARY WILL BREAK. The exemption is read, through `splitMaskedColumns`, by the
-   * grid, `PivotTable.tsx` and `DataCharts.tsx` from the capabilities `BottomPanel.tsx` hands them,
-   * and by `Studio.tsx` for the result rows it hands on. That is enough TODAY only because the two
+   * grid, `PivotTable.tsx` and `DataCharts.tsx` from what `BottomPanel.tsx` hands them, by
+   * `BottomPanel.tsx` itself for the columns its export menu names, and by `Studio.tsx` for the
+   * result rows it hands on. For the tab's own rows it comes from the open connection's
+   * capabilities, and for an agent run's rows from the `maskingExemptColumns` the run's artifact
+   * route answers beside them. That is enough TODAY only because the two
    * other surfaces that mask do not read it and cannot reach the engines needing it: the Graph
    * tab is offered only for a result holding a graph value (`hasGraphValues`), and the column
    * profiler only where `offersColumnProfiling` is true, which every one of the eighteen
@@ -1252,9 +1189,8 @@ export interface ProviderCapabilities {
    *
    * Never read from a provider's own declaration: `/api/db/provider-meta` stamps it, over any
    * value a provider declares, from the same shape check the cancel route and the query route
-   * make (`supportsQueryCancel` in `src/lib/db/query-cancel.ts`), so the declaration and the
-   * route cannot disagree, which a second, hand-written declaration of the same fact would
-   * allow. For a provider package's engine it answers it from the session's declared
+   * make, so the declaration and the route cannot disagree, which a second, hand-written
+   * declaration of the same fact would allow. For a provider package's engine it answers it from the session's declared
    * `console.cancel` call (`recordCapabilities` in `src/lib/db/client-capabilities.ts`), the
    * offer the cancel route checks, before the editor's session is open, and from that open
    * session's own calls once it is (`sessionRunControls` in the same file).
@@ -1331,7 +1267,7 @@ export interface ProviderCapabilities {
    * schema is like that" and "the application enforces them" is wrong in BOTH branches on
    * every such engine, and #414 hit that when grounding reached the six that declared it
    * first. Reading `connection.type` at the consumer was the alternative and is forbidden
-   * by `CLAUDE.md`: engine behaviour is declared by the provider that has it.
+   * by `tests/unit/lib/no-engine-branches.test.ts`: engine behaviour is declared by the provider that has it.
    *
    * Optional for the same published-interface reason as `supportsInlineRowEdit`
    * (`src/exports/types.ts`): a required field added after the fact stops every
@@ -1363,7 +1299,7 @@ export interface ProviderCapabilities {
    * external implementer compiling. Consumers therefore gate on `=== true`, so an
    * absent flag reads as "these rows are real objects" — the ordinary case, and the
    * one every SQL engine and every document engine is in. Reading `connection.type` at
-   * the consumer was the alternative and is forbidden by `CLAUDE.md` for the reason
+   * the consumer was the alternative and is forbidden by `tests/unit/lib/no-engine-branches.test.ts`
    * for the reason the engines that answer true demonstrate: they are not the ones a
    * reader would guess, and the next one would be added to a provider and forgotten here.
    */
@@ -1414,9 +1350,7 @@ export interface ProviderCapabilities {
   /**
    * What this provider can write, per write path: whether each Studio route that can change the engine has no code
    * here that sends a write (`absent`), is refused by a named gate while read-only mode holds (`gated`), or sends
-   * writes no Studio gate refuses (`open`). `summarizeWriteReach` in `src/lib/db/write-reach.ts` folds it into one
-   * value, and `tests/unit/db/write-reach-capability.test.ts` holds Studio's review row of each shipped engine's write
-   * reach equal to that value for every shipped type-id.
+   * writes no Studio gate refuses (`open`).
    *
    * A frozen module constant of static strings, never built from the connection: `GET /api/db/provider-meta` sends
    * the capabilities to the browser, so nothing a connection supplies may reach this field.
@@ -1429,14 +1363,17 @@ export interface ProviderCapabilities {
    * are derived in `src/lib/db/claim-grants.ts` from Studio's grant of the engine's write reach.
    * A package's grant is its register row's summary of the same reach.
    *
-   * Absent means open on every path; every provider whose reach is not open declares all four paths. Optional for the
-   * same published-interface reason as `supportsInlineRowEdit` (`src/exports/types.ts`): a required field added after
-   * the fact stops every external implementer compiling.
+   * Absent means open on every path; every provider whose reach is not open declares the four paths Studio writes on,
+   * and `objectUpload` where its package has code that sends an upload. Optional for the same published-interface reason
+   * as `supportsInlineRowEdit` (`src/exports/types.ts`): a required field added after the fact stops every external
+   * implementer compiling, which is why `objectUpload` is optional beside the four.
    *
    * The engine declaration states it at `safeguards.writePaths`, every path open where it is absent, read back to this
    * declaration by the census.
    */
-  readonly writeReach?: Readonly<Record<WritePath, WritePathReach>>;
+  readonly writeReach?: Readonly<
+    Record<Exclude<WritePath, "objectUpload">, WritePathReach> & { objectUpload?: WritePathReach }
+  >;
   /**
    * How this engine takes the agent's own credential, one of the `AgentCredentialForm` forms; absent is the
    * user-and-password form. Studio never reads this declaration where it decides: every agent acquisition
@@ -1465,7 +1402,7 @@ export interface ProviderCapabilities {
    * values (objects, vectors, payloads, message bodies) that no machine surface may pass on: per metadata operation the
    * provider permits, the typed output projection its answer is built from, column by column, each a name, a count
    * or a flag. Every other operation is refused before anything is sent. Absent: the provider answers as it reads.
-   * The projection helpers are provider-neutral, in `packages/provider-sdk/src/calls/metadata-only.ts`, which derives
+   * The projection helpers are provider-neutral, in `libredb-studio-plugins/sdk/src/calls/metadata-only.ts`, which derives
    * this declaration from the provider's projections, so the two cannot differ. Separate from `machineRedaction`, which
    * masks names and neither names nor withholds a value. The engine declaration states it at `safeguards.metadataOnly`,
    * read back to this declaration by the census.
@@ -1486,7 +1423,7 @@ export interface ProviderCapabilities {
    * Studio's grant of `policy.readsFileAccessPosture` (the cache key through `servedEngineRecord`),
    * rather than this field, because each decides before a provider exists (the cache key is computed
    * to find or open one), and no
-   * `connection.type` branch is needed in `src/lib/db` (forbidden by `CLAUDE.md`).
+   * `connection.type` branch is needed in `src/lib/db` (forbidden by `tests/unit/lib/no-engine-branches.test.ts`).
    *
    * Optional for the same published-interface reason as `supportsInlineRowEdit`: a required field added
    * after the fact stops every external implementer compiling. Only the literal `true` is declared, so
@@ -1626,18 +1563,6 @@ export interface ProviderCapabilities {
    */
   countExpression?: string;
   /**
-   * How a preview reads each column, for an engine whose driver misreads some column types
-   * when they are selected as they are (#786).
-   *
-   * Absent means a preview is `SELECT *`, which is every engine today. Present, the object
-   * browser's preview names every column and reads each through the first rule whose `type`
-   * matches its declared type, so a column the driver would misread arrives as text it reads
-   * correctly, and a column it cannot read at all is left out and named in a comment above the
-   * statement. A preview whose column list is not loaded yet still reads `SELECT *`, under the
-   * `unprojectedNote` comment, because no list exists to project.
-   */
-  previewProjection?: PreviewProjection;
-  /**
    * A preview that reads a recent window, newest first (a time-series engine's spec 6.6, I20), for an engine
    * where an unwindowed `SELECT *` reads the oldest rows first or past a file limit.
    *
@@ -1706,8 +1631,9 @@ export interface ProviderCapabilities {
    * container holding nothing.
    *
    * Read it through `acceptedContainerShapes()` in `src/lib/db/object-kinds.ts` and never
-   * directly, so the provider's own refusal (`assertContainerPathShape`) and the HTTP object routes
-   * in `src/lib/api/object-route.ts` apply one rule to one declaration. It governs an address, the
+   * directly, as the HTTP object routes in `src/lib/api/object-route.ts` do; the host core's tree
+   * request check (`checkTreeRequest` in `treeCall`, src/lib/provider-host/core/objects.ts) refuses a
+   * path the object model does not state for every caller. It governs an address, the
    * `container` a count or a listing names; the `parent` a container listing starts from is a tree
    * cursor and keeps the depth ceiling on every engine.
    *
@@ -1998,7 +1924,7 @@ export interface ProviderLabels {
  *
  * Which of these an engine uses is its provider package's own code.
  *
- * On the agent statement path, the hand-over replay and every MCP statement tool, core holds the provider's answer to
+ * On the agent statement path and every MCP statement tool, core holds the provider's answer to
  * the same caps again (`runReadOnlyExecute` in `src/lib/api/read-only-execute.ts`): it refuses an answer past the row
  * cap (an estimating plan excepted, whose rows are operators), sums each served row's UTF-8 JSON bytes against the
  * byte cap, and stops waiting at the timeout, which for an MCP statement is the call's own deadline. Stopping the wait
@@ -2007,8 +1933,7 @@ export interface ProviderLabels {
  * ended, so no timer of core's bounds it, and its own check once the statement returns is the time bound there.
  *
  * The three caps bound one statement. `readAllowance` is the one bound that spans statements:
- * the billed-read allowance of the agent run, or of the single call (an MCP statement call, the
- * editor's replay of a run's answer), the statement belongs to.
+ * the billed-read allowance of the agent run, or of the single call (an MCP statement call), the statement belongs to.
  */
 export interface ReadOnlyStatementBudget {
   statementTimeoutMs: number;
@@ -2017,8 +1942,8 @@ export interface ReadOnlyStatementBudget {
   /**
    * The billed reads the run this statement belongs to may still spend (`read-allowance.ts`).
    * The same object rides in every budget one agent drive hands out, grounding and catalog
-   * reads included, opened with what the run's earlier drives spent; an MCP call and a
-   * hand-over replay each get their own. So it carries the run identity that a provider shared
+   * reads included, opened with what the run's earlier drives spent; an MCP call
+   * gets its own. So it carries the run identity that a provider shared
    * by many runs cannot keep. An engine that bills every read charges it
    * before each request it sends, with what that request may cost at most, and refuses a
    * budget that carries none; every other engine ignores it. Optional, like every field added
@@ -2026,51 +1951,6 @@ export interface ReadOnlyStatementBudget {
    */
   readonly readAllowance?: RunReadAllowance;
 }
-
-/**
- * What the agent's catalog read asks of `readCatalogReadOnly`: one container's objects, or one object's description.
- */
-export interface ReadOnlyCatalogSelector {
-  /**
-   * The container to read. Absent or empty reads the container the provider is bound to, so the agent layer never
-   * guesses one; a container the provider is not bound to is refused, never read.
-   */
-  readonly container?: string;
-  /**
-   * One object in the container, by the name the engine holds it under, taken whole and never split on a separator
-   * (a document collection may be named `fs.files`). Absent lists the container's objects.
-   */
-  readonly object?: string;
-}
-
-/**
- * What `readCatalogReadOnly` answers. `container` is the container actually read: an absent or empty selector container
- * resolves to the bound one. A listed object's `kind`, and a described one's `objectKind`, are ids of the provider's
- * declared object kinds, as the engine's own catalog classifies the object, so a view is never described as the
- * collection underneath it.
- *
- * `described` carries both halves, columns and indexes, so the caller presents whichever one it was asked for and
- * neither is ever answered empty for not having been read. Its columns are inferred from a sample of the object's own
- * records, because an engine answering this read declares no columns, and `sampled` is how many records that sample
- * held: no columns with `sampled: 0` is an object whose sample held nothing. `not-found` is the only answer for an
- * object the container does not hold.
- */
-export type ReadOnlyCatalogReading =
-  | {
-      readonly kind: "listed";
-      readonly container: string;
-      readonly objects: readonly { readonly name: string; readonly kind: string }[];
-    }
-  | {
-      readonly kind: "described";
-      readonly container: string;
-      readonly object: string;
-      readonly objectKind: string;
-      readonly columns: readonly { readonly name: string; readonly type: string }[];
-      readonly indexes: readonly { readonly name: string; readonly columns: readonly string[] }[];
-      readonly sampled: number;
-    }
-  | { readonly kind: "not-found"; readonly container: string; readonly object: string };
 
 /**
  * What the caller wants out of the one statement it is sending: the statement's own
@@ -2161,20 +2041,6 @@ export interface TransactionProvider {
   rollbackTransaction(): Promise<void>;
   isInTransaction(): boolean;
   queryInTransaction(sql: string, params?: unknown[]): Promise<QueryResult>;
-}
-
-/**
- * Whether `provider` holds the transaction session `POST /api/db/transaction` drives: the duck typing of begin, commit
- * and rollback the route read before every engine moved into a provider package.
- */
-export function isTransactionProvider(provider: unknown): provider is TransactionProvider {
-  return (
-    typeof provider === "object" &&
-    provider !== null &&
-    "beginTransaction" in provider &&
-    "commitTransaction" in provider &&
-    "rollbackTransaction" in provider
-  );
 }
 
 /**
@@ -2300,7 +2166,7 @@ export interface DatabaseProvider {
    * provider types that lack it rather than falling back to `query()` (fail closed).
    *
    * Implementing it is required and never sufficient: the acquisition and the core read path
-   * (`runReadOnlyReading`) also require the engine on Studio's review record
+   * (`runReadOnlyPage` in src/lib/api/read-only-execute.ts) also require the engine on Studio's review record
    * (the `agentExecution` grant of its engine record, `assertStatementsReviewed`), and refuse one off it by name with
    * `PROFILE_ENGINE_NOT_REVIEWED` before this method is reached.
    */
@@ -2309,17 +2175,6 @@ export interface DatabaseProvider {
     budget: ReadOnlyStatementBudget,
     mode?: ReadOnlyStatementMode,
   ): Promise<QueryResult>;
-
-  /**
-   * One container's objects, or one object's columns and indexes, for the agent's catalog read on an engine whose
-   * catalog is not a statement the agent composes (`inspect_schema`). Optional: only a provider whose agent catalog
-   * read needs it has it, and it answers only where `queryReadOnly` on the same provider would, bounded by `budget`
-   * as `queryReadOnly` is. The editor's `listObjects` and `describeObject` are unchanged by it.
-   */
-  readCatalogReadOnly?(
-    selector: ReadOnlyCatalogSelector,
-    budget: ReadOnlyStatementBudget,
-  ): Promise<ReadOnlyCatalogReading>;
 
   /**
    * End a transaction that a statement run through `query()` left open on the session
@@ -2399,7 +2254,7 @@ export interface DatabaseProvider {
    * such a provider lists no container, and a reader of that empty answer could not tell "holds nothing" from
    * "was asked nothing". The tree's top-level `containers` listing answers its reason
    * as the containers answer's `needsConfiguration`, which the
-   * agent's grounding walk reads first (`walkObjectInventory` in `src/lib/agent/tools.ts`), marking every kind
+   * agent's grounding walk reads first (`walkObjectInventory` in `src/lib/agent/inventory-walk.ts`), marking every kind
    * unavailable with this sentence and saying nothing was listed, instead of "reported no tables". The sentence
    * completes "could be listed:", so it is written in lower case and with no stop.
    */
@@ -2526,7 +2381,7 @@ export interface DatabaseProvider {
    * provider either writes the method or the property is `undefined`.
    *
    * ONE OPTIONS OBJECT and not four positional arguments, and the reason is measured in this
-   * repository rather than aesthetic: `requireSourceKind` takes its engine as
+   * repository rather than aesthetic: `requireEditableKind` takes its engine as
    * `{ displayName, type }` because "both are strings, a positional pair of them can be swapped
    * silently, and an object at the call site names each one". `(path, kind, partId, text)` is
    * three adjacent strings, two of them swappable with no compile error and one of them the
@@ -2715,9 +2570,6 @@ export interface ProviderOptions {
  * For an embedder of `@libredb/studio/providers` the posture is a behaviour change: a
  * factory called without a context opens a provider that reads the posture with file access denied, see
  * `allowExternalFileAccess`.
- *
- * A provider built with this context is handed a copy of it with core's egress decision and, for the engines that take
- * it, core's trust material added, as `ProviderBuildContext`.
  */
 export interface ProviderExecutionContext {
   /**
@@ -2784,6 +2636,13 @@ export interface ProviderExecutionContext {
    */
   allowExternalFileAccess?: boolean;
   /**
+   * True for an administrator whose file access the server's setting alone denies (`LIBREDB_ADMIN_FILE_ACCESS`), on a
+   * connection no other role can use. Read only by the open check's file access step (`fileAccessRefusal` in
+   * ./open-check): an engine reviewed to refuse a denied handle still opens for this caller where its package confines
+   * one, and the package is handed the denied posture. Absent, a denied caller is any other.
+   */
+  confinedAdministrator?: true;
+  /**
    * The user this provider is opened for (docs/GOVERNANCE.md#per-user-providers): in Studio, the identity provider
    * subject of the session, which `editorExecutionContext` sets under governance only.
    *
@@ -2815,13 +2674,13 @@ export interface ProviderExecutionContext {
  */
 export type EditorExecutionContext = Pick<
   ProviderExecutionContext,
-  "allowExternalFileAccess" | "owner" | "ownerPoolMax"
+  "allowExternalFileAccess" | "confinedAdministrator" | "owner" | "ownerPoolMax"
 >;
 
 /**
  * The egress decision: which way the process decided `DB_HTTP_BLOCK_PRIVATE_HOSTS`, and whether that is the
  * documented default (an unset, empty or blank variable). Core takes it once per process (`./egress-decision`); it
- * lives here, beside `ProviderBuildContext`, so a provider names the type without importing the module that reads the
+ * lives here, so a provider names the type without importing the module that reads the
  * variable.
  */
 export interface EgressDecision {
@@ -2833,34 +2692,11 @@ export interface EgressDecision {
  * The trust material: the certificate blocks of the file `NODE_EXTRA_CA_CERTS` names, in the file's order, each from its
  * `-----BEGIN CERTIFICATE-----` line through its `-----END CERTIFICATE-----` line, with every other text of the file
  * dropped; no certificate when the variable is unset or empty. Core reads it once per process (`./trust-material`); it
- * lives here, beside `ProviderBuildContext`, so a provider names the type without importing the module that reads the
+ * lives here, so a provider names the type without importing the module that reads the
  * file. It holds certificates only, never the path. Frozen, with its list.
  */
 export interface TrustMaterial {
   readonly certificates: readonly string[];
-}
-
-/**
- * What a provider built in process is handed as its context argument: the caller's execution context, `egress`, the
- * egress decision core took, and `trust`, the trust material core read (FND-2, the provider plugins design section
- * 0.1). Core builds it; `egress`
- * and `trust` are always core's, never a caller's. A provider whose
- * connections pass the shared egress guard keeps `egress` and, when it builds its origin, transport or dial, hands
- * `requireEgressDecision(context.egress)` from `./http/egress-policy` to the guard, so a provider built without a
- * decision refuses by name and dials nothing.
- * Internal: the package exports `ProviderExecutionContext`, not this type.
- */
-export interface ProviderBuildContext extends ProviderExecutionContext {
-  readonly egress?: EgressDecision;
-  /**
-   * Core's trust material, for an engine whose declaration reads it (`connection.readsTrustMaterial`), the engines
-   * whose TLS library does not read Node.js's trust store and so never sees `NODE_EXTRA_CA_CERTS` on its own;
-   * `undefined` for every other engine, whose TLS Node.js already gives the variable's certificates. Such a
-   * provider hands `requireTrustMaterial(context.trust)` from `./utils/require-trust-material` to its TLS wherever a
-   * connection verifies against the system trust store, so built without it the provider refuses by name and dials
-   * nothing.
-   */
-  readonly trust?: TrustMaterial;
 }
 
 /**
@@ -2947,6 +2783,8 @@ export interface DatabaseOverview {
    */
   tableCountSampledFrom?: string;
   indexCount: number;
+  /** The engine's own figures, for one whose state is not a database size and a table count, in the order they are shown. */
+  metrics?: readonly OverviewMetric[];
 }
 
 /**
@@ -3199,7 +3037,7 @@ export interface MonitoringOptions {
 /**
  * Behaviour the UI may derive from an object. CLOSED on purpose: a new engine adds
  * kinds, never roles. The UI switches on this and never on `ObjectKindSpec.id`, which
- * is what keeps `CLAUDE.md`'s "never branch on the type id" rule true one level up.
+ * is what keeps the "never branch on the type id" rule of `tests/unit/lib/no-engine-branches.test.ts` true one level up.
  */
 export type ObjectRole =
   | "relation" // has rows, is selected from
@@ -3228,6 +3066,18 @@ export interface ObjectKindSpec {
   readonly hasSource?: boolean;
   /** Phase 2. The Monaco language id the source renders in. */
   readonly sourceLanguage?: string;
+  /**
+   * Whether an object of this kind has stored bytes the engine's package hands over as a file (#3854). Absent and
+   * undeclared both read as FALSE: read through `kindHasContent()`. What is drawn follows it, and the route asks the
+   * session again.
+   */
+  readonly hasContent?: boolean;
+  /**
+   * The largest file a reader may put under the name of an object of this kind (#3874). Absent means that the kind takes
+   * none, and nothing to upload with is drawn. The route asks the session again, and its look answers what holds for one
+   * name.
+   */
+  readonly takesUpload?: { readonly maxBytes: number };
   /**
    * Whether an object of THIS KIND has COLUMNS a reader can be shown (#789, and the restoration
    * of what the flat explorer drew until 0.15.0).
@@ -3412,9 +3262,7 @@ export interface Container {
  * a command quotes it for the place it lands.
  */
 export type ObjectReadRange =
-  | { readonly key: string }
-  | { readonly prefix: string }
-  | { readonly start: string; readonly end: string };
+  { readonly key: string } | { readonly prefix: string } | { readonly start: string; readonly end: string };
 
 /**
  * One object. `path` ADDRESSES it and `name` LABELS it, and they are allowed to differ.
@@ -3474,7 +3322,7 @@ export interface DatabaseObject {
    * own vocabulary rather than a normalised one, and leaves it unset otherwise.
    */
   readonly status?: string;
-  /** Relations only, and only where the engine counts. */
+  /** What the object holds, only where the engine counts it: rows, or what the provider's `rowName` label names. */
   readonly rowCount?: number;
   readonly sizeBytes?: number;
   /**
@@ -3598,8 +3446,8 @@ export interface ObjectReadOptions {
  * would buy accuracy on two engines by making the comparison conditional on every engine.
  *
  * `reason` is ONE SENTENCE for one event across every engine, and that is a rule rather
- * than a convention: build the caller's half with `callerBoundTruncationReason()` in
- * `src/lib/db/object-kinds.ts` and never spell it per provider. Eleven implementers wrote
+ * than a convention: the caller's half reads "the bulk column read was bounded at <limit>
+ * objects by its caller" and is never spelled per provider. Eleven implementers wrote
  * three unrelated phrasings for the same bound before this was written down, so the same
  * event read three ways depending on which engine was open, and once the flat surface is
  * gone this sentence is the only thing explaining a short answer. A provider that applies
@@ -3769,11 +3617,11 @@ export interface ObjectSourceDocument {
 /**
  * Which request is asked for, of an engine whose provider package writes its own requests: the one an object's
  * activation runs (`table`), the one Generate Query writes into a tab (`select`), the one Generate Count Query writes
- * into a tab (`count`), or the one a row action the engine's object model declares for the object's kind runs
- * (`rowAction`). The words are the forms a package's dialect row names
- * its request functions under (`editor.dialect.requestFunctions`).
+ * into a tab (`count`), the whole request Generate Test Data shows to copy or run (`insert`), or the one a row action
+ * the engine's object model declares for the object's kind runs (`rowAction`). The words are the forms a package's
+ * dialect row names its request functions under (`editor.dialect.requestFunctions`).
  */
-export type ObjectRequestForm = "table" | "select" | "count" | "rowAction";
+export type ObjectRequestForm = "table" | "select" | "count" | "insert" | "rowAction";
 
 /**
  * One of the object's columns as a request is written from it: its name and the type its column reader answered, and
@@ -3787,6 +3635,9 @@ export type ObjectRequestColumn = DialectRequestColumn;
  *   empty list where it holds none), each a record of a name and a type alone, `namesKey`, true where the path names
  *   one key the key browser opened and left out otherwise, and `readRanges`, the object's readable pieces as the tree
  *   listed them (`DatabaseObject.readRanges`), left out where it listed none;
+ * - Generate Test Data's (`insert`): the object's path, its columns as the tree holds them, each a record of a name and
+ *   a type alone, `rows`, the number of rows to write, a whole number from 1 to the SDK's `TEST_DATA_ROWS_MAX`, and
+ *   `unique`, the names of the columns under a unique constraint, each one of `columns`;
  * - a row action's (`rowAction`): the object's path, `action`, the id of the row action the row menu offered, and
  *   `kind`, the object's kind, both as the engine's object model declares them, which Studio checks against that model
  *   before the package is called.
@@ -3803,11 +3654,29 @@ export type ObjectRequestInput =
       readonly readRanges?: readonly ObjectReadRange[];
     }
   | {
+      readonly form: "insert";
+      readonly path: readonly string[];
+      readonly columns: readonly ObjectRequestColumn[];
+      readonly rows: number;
+      readonly unique: readonly string[];
+    }
+  | {
       readonly form: "rowAction";
       readonly path: readonly string[];
       readonly action: string;
       readonly kind: string;
     };
+
+/**
+ * What one object's data profile is read from: the object's path, one element per segment, and the names of the
+ * columns to profile, in order. The profile reads the first 20 of them and names the rest as omitted. It holds no
+ * read-only mode, no catalog and no statement timeout: Studio reads those from the connection the host's server passes.
+ * A record rather than arguments, as `ObjectRequestInput` is.
+ */
+export interface ObjectProfileInput {
+  readonly path: readonly string[];
+  readonly columns: readonly string[];
+}
 
 /**
  * What Studio's server writes an engine's SQL from, for an engine whose provider package names a function of its own
@@ -3848,9 +3717,15 @@ export type SqlWritingInput =
  * bound edits each edit's SET right-hand side in their order and the values those bind (`{ values, binds }`), the
  * placeholders numbered from one in the order the binds are listed, so the browser binds them first, before its key.
  */
-export type SqlWritingAnswer =
-  | { readonly text: string }
-  | { readonly values: readonly string[]; readonly binds: readonly string[] };
+export type SqlWritingAnswer = SqlWritingAnswerOf<SqlWritingInput["form"]>;
+
+/**
+ * The arm of `SqlWritingAnswer` Studio's server answers the form `F` with: the text for an export or a migration, the
+ * values and binds for the bound edits (`answerOfForm` in src/lib/db/sql-writing-answer.ts reads it).
+ */
+export type SqlWritingAnswerOf<F extends SqlWritingInput["form"]> = F extends "bound-edit"
+  ? { readonly values: readonly string[]; readonly binds: readonly string[] }
+  : { readonly text: string };
 
 export type ObjectPartEdit = { readonly offered: true } | { readonly offered: false; readonly reason: string };
 
@@ -3920,8 +3795,7 @@ export type ObjectEditSegment =
  * position takes no bind on any engine and a routine body is not a value, so nothing is lost.
  *
  * `text` is AUTHORITATIVE and is what executes, per ruling 1a. `segments` is the coordinate map
- * and never a second source of the bytes, and `renderSegments` in `src/lib/db/object-edit.ts`
- * pins them together.
+ * and never a second source of the bytes.
  */
 export interface ObjectEditStep {
   readonly text: string;
@@ -4333,7 +4207,7 @@ export type ObjectEditOutcome =
    * closed the transaction itself, which is `transactional-replace`.
    *
    * There is NO `retryable` field on this type and no retry advice in it. MEASURED on the general
-   * query path (`POST /api/db/query`), which routes through `mapDatabaseError`: since #1145 a
+   * query path (`POST /api/db/query`): since #1145 a
    * statement timeout answers HTTP 504 `TIMEOUT_ERROR` `retryable: true`, the same as a provider
    * package's failure of the `timeout` kind. The apply route
    * (`edit-apply/route.ts`) deliberately does NOT inherit that 504: it always answers 200 and never

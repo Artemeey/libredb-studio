@@ -29,6 +29,7 @@ beforeEach(() => {
     delete process.env[key];
   }
   process.env.GOVERNANCE_SOURCE = "postgres";
+  process.env.GOVERNANCE_ALLOWED_ENGINES = GOVERNED_ENGINE;
 });
 
 afterEach(() => {
@@ -82,7 +83,7 @@ const WITH_METADATA_ENDPOINT = governedCatalog([
 const optInSentence = (name: string, packageNames: string): string =>
   `${name} is "true": the provider package ${packageNames} would hand its sessions the server's own identity from its metadata endpoint in place of the credential a grant selects, so unset it`;
 
-describe("governance/preflight verifyGovernanceCatalogAtBoot", () => {
+describe("control 3.40: governance/preflight verifyGovernanceCatalogAtBoot", () => {
   test("an allowed engine the installed catalog serves passes, silently", () => {
     process.env.GOVERNANCE_ALLOWED_ENGINES = GOVERNED_ENGINE;
     const run = runCheck(SERVED_AND_REFUSED);
@@ -108,11 +109,6 @@ describe("governance/preflight verifyGovernanceCatalogAtBoot", () => {
     expect(run).toEqual({ passed: true, exitCalls: [], banner: "", problems: [] });
   });
 
-  test("an unset allow list passes: governance then admits no engine", () => {
-    const run = runCheck(SERVED_AND_REFUSED);
-    expect(run.passed).toBe(true);
-  });
-
   test("a served package's metadata endpoint opt-in set to true stops a governance boot, naming the variable", () => {
     for (const value of ["", "false", "TRUE", "1", " true"]) {
       process.env[PLANTED_OPT_IN] = value;
@@ -128,6 +124,7 @@ describe("governance/preflight verifyGovernanceCatalogAtBoot", () => {
 
   test("the committed bigquery and firestore packages' metadata endpoint opt-ins set to true stop a governance boot, each named", () => {
     const committed = servingCommittedPackages("provider-bigquery", "provider-firestore");
+    process.env.GOVERNANCE_ALLOWED_ENGINES = "bigquery,firestore";
     expect(runCheck(committed).passed).toBe(true);
     for (const name of COMMITTED_OPT_INS) process.env[name] = "true";
     const run = runCheck(committed);

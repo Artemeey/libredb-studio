@@ -260,7 +260,7 @@ describe.each(TEMPLATES)("$name: what this repository requires of the template",
   test("the login rate limiter keys on the address CapRover's nginx saw", () => {
     // CapRover's nginx is one proxy hop in front of the app. With TRUSTED_PROXY_HOPS at its
     // default of 0 the limiter keys on the leftmost X-Forwarded-For entry, which the client
-    // writes, so a client could choose the bucket it lands in (docs/SECURITY.md, Known
+    // writes, so a client could choose the bucket it lands in (docs/SECURITY_CONTROLS.md, Known
     // limits). Read from the parsed env block, for the reason the cookie test gives.
     expect(environment.TRUSTED_PROXY_HOPS).toBe("1");
   });
@@ -316,7 +316,7 @@ describe.each(TEMPLATES)("$name: what this repository requires of the template",
     // are two separate controls, a button (caprover-frontend, apps.app_active_ssl_button)
     // and a checkbox (apps.force_http_text, "Force HTTPS by redirecting all HTTP traffic to
     // HTTPS"), so turning the flag on after the first and before the second returns the same
-    // silent loop to anyone arriving over http.
+    // sign-in error to anyone arriving over http.
     expect(instructionsEnd).toMatch(/set AUTH_COOKIE_SECURE to true/i);
     expect(instructionsEnd).toContain("App Configs");
     expect(instructionsEnd).toContain("Force HTTPS");
@@ -364,11 +364,14 @@ describe.each(TEMPLATES)("$name: what this repository requires of the template",
     // It used to say they "have no effect on their own" while NEXT_PUBLIC_AUTH_PROVIDER
     // stays local. Measured 2026-09-29 against the pinned image: with the provider at local
     // and OIDC_* set, GET /api/auth/oidc/login answered 307 to the provider and set the
-    // oidc-state cookie. With it at oidc, POST /api/auth/login still answered 200 for the
-    // admin password. The variable decides only what the sign-in page renders, so the old
-    // sentence invited an operator to stage a live, unreviewed login path.
+    // oidc-state cookie, so the old sentence invited an operator to stage a live, unreviewed
+    // login path. With it at oidc, images after 2.3.0 refuse password sign-in and earlier ones
+    // accept it, and the operator picks the image tag, so the text says both.
     expect(instructionsEnd).not.toMatch(/no effect on their own/i);
     expect(instructionsEnd).toMatch(/OIDC_ADMIN_ROLES/);
+    expect(instructionsEnd.replace(/\s+/g, " ")).toContain(
+      "In image versions after 2.3.0 your provider is then the only sign-in and the two logins above are refused; up to 2.3.0 they keep working.",
+    );
   });
 
   test("the credentials paragraph does not claim the passwords are unreadable afterwards", () => {

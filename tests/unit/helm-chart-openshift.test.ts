@@ -48,7 +48,7 @@ interface RenderedManifest {
 function helmTemplate(
   args: string[],
   chartDir: string = CHART_DIR,
-): { exitCode: number; stdout: string; stderr: string } {
+): { exitCode: number | null; stdout: string; stderr: string } {
   const run = Bun.spawnSync(["helm", "template", "release-under-test", chartDir, ...args], {
     stdout: "pipe",
     stderr: "pipe",
@@ -537,6 +537,8 @@ describe("charts/libredb-studio OpenShift trusted CA bundle", () => {
     const governance = [
       "--set",
       "governance.enabled=true",
+      "--set",
+      "governance.allowedEngines=postgres",
       "--set",
       "authProvider=oidc",
       "--set",

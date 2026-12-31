@@ -43,7 +43,7 @@ const guardAccepts = (sql: string) => inspectAgentStatement(sql) === null;
 /**
  * A planted provider package SQL engine stating an agent overlay, the engine of the cases of Studio's selector checks,
  * literal quoting and estimating plan composition. PostgreSQL stood in for them until it moved into its provider
- * package (#3177), where packages/provider-postgres/tests/unit/overlay.test.ts holds its own catalog reads and plan
+ * package (#3177), where libredb-studio-plugins/providers/postgres/tests/unit/overlay.test.ts holds its own catalog reads and plan
  * prefix against the legacy golden file; no SQL engine left on the legacy path is free to stand in.
  */
 const PLANTED = plantedSqlOverlay();
@@ -51,7 +51,7 @@ const PLANTED = plantedSqlOverlay();
 /** Runs `read` over the planted engine's id with its catalog installed. */
 const onPlanted = (read: (id: string) => void) => withCatalog(PLANTED.catalog, () => read(PLANTED.id));
 
-describe("composeCatalogRead — the relation and index inventories (#329 T8)", () => {
+describe("control 3.4: composeCatalogRead, the relation and index inventories (#329 T8)", () => {
   test("every kind on every served dialect is a statement the guard admits", () =>
     // No legacy engine composes since PostgreSQL's and DuckDB's moves into their provider packages (#3177), so the
     // served dialect read here is the planted package engine's (backlog PP398).
@@ -93,7 +93,7 @@ describe("composeCatalogRead — the relation and index inventories (#329 T8)", 
  * consumer must be able to tell "no statistics" from "zero rows", and an omitted
  * table reads as silence.
  */
-describe("composeCatalogRead — the statistics inventory", () => {
+describe("control 3.4: composeCatalogRead, the statistics inventory", () => {
   test("a hostile selector is quoted here too", () =>
     onPlanted((id) => {
       const sql = composeCatalogRead(id, { kind: "statistics", table: "orders'; DROP TABLE users --" });
@@ -119,7 +119,7 @@ describe("composeCatalogRead — the statistics inventory", () => {
 // composer serves no probe for; no engine Studio bundles is left since its move into its provider package (#3182), so a
 // by-type name is refused as no type id at all, and the by-type composer goes with the legacy machinery (PP398).
 
-describe("composeCatalogRead — a hostile selector becomes a literal, never statement text", () => {
+describe("control 3.4: composeCatalogRead, a hostile selector becomes a literal, never statement text", () => {
   test("a quote in a selector cannot close the literal", () =>
     onPlanted((id) => {
       const sql = composeCatalogRead(id, { table: "orders'; DROP TABLE users --" });
@@ -201,7 +201,7 @@ describe("composeCatalogRead — dialects this milestone does not serve", () => 
   });
 });
 
-describe("composeEstimatingExplain", () => {
+describe("control 3.4: composeEstimatingExplain", () => {
   // The composing engine of the next two cases is the planted package engine's: no legacy engine composes since
   // PostgreSQL's and DuckDB's moves into their provider packages (#3177; backlog PP398).
   test("every composed form is accepted by the plan-inspection input contract", () =>
@@ -355,7 +355,7 @@ describe("composeEstimatingExplain", () => {
 });
 
 // DuckDB's arms, which ran each composed statement against a real embedded DuckDB, moved with its overlay into its
-// provider package (packages/provider-duckdb/tests/integration/catalog-reads.test.ts), whose overlay test holds the
+// provider package (libredb-studio-plugins/providers/duckdb/tests/integration/catalog-reads.test.ts), whose overlay test holds the
 // composed text to the legacy golden file.
 
 /**
@@ -364,5 +364,5 @@ describe("composeEstimatingExplain", () => {
  * from SYSIBM.COLUMNS, which keeps no stored value, the schemas the system owns are left out by SYSCAT.SCHEMATA.OWNERTYPE rather than by their names, and each kind is pinned whole here, a
  * selector's literals included.
  */
-// Db2's catalog reads left with its overlay: packages/provider-db2/tests/unit/overlay.test.ts holds each kind's
+// Db2's catalog reads left with its overlay: libredb-studio-plugins/providers/db2/tests/unit/overlay.test.ts holds each kind's
 // statement, and its refused estimating plan, byte for byte against Studio's answers before the move.

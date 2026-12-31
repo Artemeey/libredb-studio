@@ -26,9 +26,8 @@ const { clearRateLimitState } = await import("@/lib/api/rate-limit");
 const { clearTotpReplayState } = await import("@/lib/totp");
 const { closeStorageProvider, getStorageProvider } = await import("@/lib/storage/factory");
 const { hashPassword, passwordVerificationCount, SCRYPT_N } = await import("@/lib/password-hash");
-const { beginTotpEnrolment, disableOwnTotp, ownFactorStatus, rehashStoredPassword, seedAccountsIfEmpty } = await import(
-  "@/lib/local-accounts"
-);
+const { beginTotpEnrolment, disableOwnTotp, ownFactorStatus, rehashStoredPassword, seedAccountsIfEmpty } =
+  await import("@/lib/local-accounts");
 
 const dir = mkdtempSync(join(tmpdir(), "libredb-accounts-"));
 // The suite password lives in tests/setup.ts. Repeating the literal here is what GitGuardian flags.
@@ -169,11 +168,6 @@ describe("stored local accounts", () => {
     const stored = await provider.getAccount("admin@libredb.org");
     expect(stored?.passwordHash.startsWith("scrypt$")).toBe(true);
     expect(stored?.passwordHash.includes(adminPassword)).toBe(false);
-    // mergeData has to run in this process: it is the one whose coverage map is the
-    // authority for sqlite.ts, and an unexecuted function is reported as a coarse
-    // zero-hit span that includes the SQL template's continuation lines.
-    await provider.mergeData("merge@example.com", { history: [] });
-    expect(await provider.getCollection("merge@example.com", "history")).toEqual([]);
   });
 
   test("create rejects a bad body and a duplicate, then accepts a third account", async () => {
@@ -478,6 +472,8 @@ describe("stored local accounts", () => {
 
   test("oidc mode and local storage mode both refuse the registry", async () => {
     process.env.NEXT_PUBLIC_AUTH_PROVIDER = "oidc";
+    const identity = { idpSubject: "subject-admin", idpIssuer: "https://sso.example.com" };
+    cookieStore["auth-token"] = { value: await signJWT({ role: "admin", username: "admin@libredb.org", ...identity }) };
     const oidc = await GET(request("GET", "/api/admin/accounts"));
     expect(oidc.status).toBe(409);
     expect((await oidc.json()) as { error: string }).toEqual({
@@ -490,7 +486,7 @@ describe("stored local accounts", () => {
           request("POST", "/api/auth/login", { email: "admin@libredb.org", password: adminPassword }) as never,
         )
       ).status,
-    ).toBe(200);
+    ).toBe(403);
 
     process.env.NEXT_PUBLIC_AUTH_PROVIDER = "local";
     delete process.env.STORAGE_PROVIDER;

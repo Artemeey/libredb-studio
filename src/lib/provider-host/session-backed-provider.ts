@@ -47,6 +47,8 @@
  * cancels, so the package's `console.cancel` is sent the run id `query` sent; `queryReadOnly` through `runReadOnlyExecute`; the tree reads through `objectTree`; `readObjectSource`
  * through `objectSource`; `scanKeysPage` through `keyScanPage`; `getHealth`, `getMonitoringData` and each panel
  * member through `providerMonitoring`; `runMaintenance` and `previewMaintenance` through `providerMaintenance`.
+ * `query` and `queryReadOnly` answer no text of a JSON document (`QueryResult.jsonTexts`): a host may mask or drop a cell
+ * of the rows it is answered, and the text is that cell as the engine sent it.
  * `getCapabilities` answers what `POST /api/db/provider-meta` answers: for the record before any open (`recordCapabilities`
  * of its declared model, calls and maintenance), and while a session is held, with that session's own run controls
  * (`sessionRunControls`), since its open may withdraw `console.cancel` or state that it runs on the host's thread; `getLabels` the record's declared labels, `engineUser` the engine user the
@@ -61,7 +63,7 @@
  *
  * An optional member of the published shape is present exactly where the session's declared calls offer its call:
  * `readObjectSource` where they offer `objects.source`, `scanKeysPage` `objects.keyScan`, `previewMaintenance`
- * `maintenance.preview`, `cancelQuery` `console.cancel`, so `supportsQueryCancel` (src/lib/db/query-cancel.ts) answers
+ * `maintenance.preview`, `cancelQuery` `console.cancel`, so a check for `cancelQuery` answers
  * what `getCapabilities` answers before an open (a held session whose open withdrew the cancel keeps the member, which
  * then refuses, while `getCapabilities` answers `supportsQueryCancel` false), `queryReadOnly` where the record offers `readOnlyStatements`, and `testConnectionWarnings`
  * where it offers `testCautions`. A required member whose call the session does not offer is refused before the
@@ -102,7 +104,7 @@
  * recorded as the package's own (`isProviderPackageOpenFailure` in ./package-open-failures.ts, which the providers entry
  * publishes), and Studio's own answer of an open is not. A sentence a package writes in a success answer, a count's
  * `unavailable` or `sampledFrom`, a description's `indexes.unavailable`, a batch's `truncated.reason`, a source part's
- * reasons, a key page's reasons, the overview's `tableCountSampledFrom`, the performance panel's `cacheHitAdvice`, a
+ * reasons, a key page's reasons, the overview's `tableCountSampledFrom` and its metrics' `detail`, the performance panel's `cacheHitAdvice`, a
  * dashboard's `errors` and a maintenance run's or preview's sentences, reaches the host as the route of that call
  * answers it, under the record's grant of its words (`ProviderWords` in src/lib/db/operations/provider-text.ts): through
  * core's scrub where it is granted, and as Studio's sentence, the words logged once, where it is not. Log lines name
@@ -143,9 +145,12 @@
  * caller. `createDatabaseProvider`'s is in no cache, so no profile, owner removal or idle sweep applies to it. Nothing
  * in Studio's server imports this module.
  */
-import { deadlineSignal, type KeyScanRequest } from "@libredb/provider-sdk/calls";
+import type { KeyScanRequest } from "@libredb/provider-sdk/calls";
+import { callDeadline } from "@/lib/provider-host/core/call-deadline";
 import { callStudioVersion } from "@/lib/app-version";
 import { cancelEditorRun, runEditorQuery } from "@/lib/api/editor-query";
+import { assertObjectProfileOffered, objectProfile } from "@/lib/api/object-profile";
+import { withoutJsonTexts } from "@/lib/api/json-texts";
 import { type ObjectTree, objectTree } from "@/lib/api/object-tree";
 import { objectSource } from "@/lib/api/object-source";
 import {
@@ -155,9 +160,16 @@ import {
   keyScanLevelRefusal,
   keyScanPage,
 } from "@/lib/api/key-scan";
-import { isPackageFailure, type PackageCall, packageAnswers, packageFailureAnswer } from "@/lib/api/package-errors";
+import {
+  isPackageFailure,
+  type PackageCall,
+  packageAnswers,
+  packageFailureAnswer,
+  packageOpenFailureAnswer,
+} from "@/lib/api/package-errors";
 import { type ProviderMaintenance, providerMaintenance } from "@/lib/api/provider-maintenance";
 import { type ProviderMonitoring, providerMonitoring } from "@/lib/api/provider-monitoring";
+import { VALUE_ROWS } from "@/lib/api/page-rows";
 import { runReadOnlyExecute } from "@/lib/api/read-only-execute";
 import {
   entryConsoleTarget,
@@ -197,7 +209,6 @@ import {
 } from "@/lib/db/factory";
 import { assertOpenable, assertOpenableBeforeTunnel } from "@/lib/db/open-check";
 import type { QueryCancelProvider } from "@/lib/db/query-cancel";
-import { quoteTypeId } from "@/lib/db/type-id";
 import {
   providerSentence,
   type ProviderTextScrub,
@@ -208,12 +219,14 @@ import {
   scrubMaintenancePreview,
   scrubMaintenanceResult,
   scrubMonitoringData,
+  scrubOverview,
   scrubObjectDetail,
   scrubProviderWarnings,
   scrubSourceDocument,
+  withheldProviderError,
   withholdProviderError,
 } from "@/lib/db/operations/provider-text";
-import { declaredSessionModel, type EngineRecord, servedPackage } from "@/lib/db/server-catalog";
+import { declaredKeyScan, declaredSessionModel, type EngineRecord, servedPackage } from "@/lib/db/server-catalog";
 import type {
   DatabaseConnection,
   DatabaseProvider,
@@ -221,10 +234,12 @@ import type {
   KeyScanOptions,
   KeyScanPage,
   MonitoringOptions,
+  ObjectProfileInput,
   ProviderExecutionContext,
   QueryWarning,
 } from "@/lib/db/types";
 import { DEFAULT_QUERY_LIMIT } from "@/lib/db/utils/query-limiter";
+import type { ProfileData } from "@/lib/export/data-profile";
 import { logger } from "@/lib/logger";
 import type { ObjectsSession } from "./core/objects";
 import { HostDefectError } from "./access";
@@ -308,11 +323,11 @@ type Answered = (call: PackageCall, error: unknown, member: string) => unknown;
  */
 function answeredBy(engine: EngineRecord, scrub: ProviderTextScrub): Answered {
   return (call, error, member) => {
-    const answer = withholdProviderError(scrub, packageFailureAnswer(engine, call, error, scrub, route(member)));
-    if (call !== "open" || !isPackageFailure(error)) return answer;
-    if (!(answer instanceof Error)) {
-      throw new TypeError("The library answered a provider package's failed open with a value that is no Error.");
+    if (call !== "open" || !isPackageFailure(error)) {
+      return withholdProviderError(scrub, packageFailureAnswer(engine, call, error, scrub, route(member)));
     }
+    const opened = packageOpenFailureAnswer(engine, error, scrub, route(member));
+    const answer = withheldProviderError(scrub, opened) ?? opened;
     recordPackageOpenFailure(answer);
     return answer;
   };
@@ -403,7 +418,8 @@ function ownSessionHold(
   const open = async (stop: AbortSignal): Promise<void> => {
     const budget = packageConnectBudget(engine);
     const deadline = Date.now() + budget;
-    const signal = deadlineSignal(deadline, stop);
+    const opening = callDeadline(deadline, stop);
+    const { signal } = opening;
     let current: TargetEntry;
     try {
       const opened = await openEngineOnce(connection, engine, execution, { deadline, signal }, statementTimeoutMs);
@@ -413,6 +429,8 @@ function ownSessionHold(
       if (stop.aborted) throw notSent(new ConnectionError(OVERTAKEN_OPEN));
       if (signal.aborted) throw notSent(new StudioTimeoutRefusal(openDeadlineSentence(budget)));
       throw answered("open", error, "connect");
+    } finally {
+      opening.release();
     }
     if (stop.aborted) {
       await close(current);
@@ -481,6 +499,66 @@ export async function cachedSessionBackedProvider(
   const scrub = providerTextScrub(connection, "any");
   const hold = await cachedSessionHold(connection, engine, execution, answeredBy(engine, scrub), wait);
   return providerOver(connection, engine, scrub, hold, false);
+}
+
+/**
+ * The data profile of the object `input` names, read on the editor cache's session of `connection` under `execution`,
+ * as `POST /api/db/profile` reads it (`objectProfile` in src/lib/api/object-profile.ts), for the providers entry's
+ * `readObjectProfile`:
+ * 1. refuses an `execution` that names `readOnly` (`CACHED_READ_ONLY`), as `cachedSessionBackedProvider` does, then a
+ *    statement timeout the host cannot wait on and an engine whose record offers no column profile
+ *    (`assertObjectProfileOffered`), each before anything is opened;
+ * 2. installs the host core from the `library` composition root, as `cachedSessionBackedProvider` does;
+ * 3. acquires the editor cache's session of the connection (`getOrCreateEditorSession`) within the engine's connect
+ *    budget and while `signal` stays, and reads the profile on its console target, each read under `signal`.
+ *
+ * The session is acquired directly, as the profile route's `editorTarget` acquires it, and not through a
+ * `cachedSessionHold`: a hold serves a provider object that outlives the call, with a `connect()` and a `disconnect()`
+ * to overtake, and this read holds the session for the call alone. Nothing is held to release: the cache owns the
+ * session, and each read marks itself running on the entry only while it runs (`markedCall` in
+ * src/lib/api/session-target.ts), so the idle sweep may close the session once the profile ended, refused, failed or
+ * stopped. No query event is recorded: there is no Studio session to record it under, and the host owns its audit.
+ * Every failure leaves with the connection's credentials withheld, the open's and the reads' answered as the routes
+ * answer them, logged under `library/readObjectProfile`.
+ *
+ * @throws {DatabaseConfigError} Not-sent, for an `execution` that names `readOnly`, and when the open check refuses
+ *   the connection.
+ * @throws {HostCoreBootOrderError} When another composition root installed the process's host core.
+ * @throws Every refusal and failure `objectProfile` throws, as it answers it.
+ */
+export async function cachedSessionProfile(
+  connection: DatabaseConnection,
+  engine: EngineRecord,
+  execution: EditorExecutionContext,
+  input: ObjectProfileInput,
+  signal: AbortSignal = NEVER_ABORTED,
+): Promise<ProfileData> {
+  const scrub = providerTextScrub(connection, "any");
+  try {
+    await buildPhase(async () => {
+      if ((execution as ProviderExecutionContext).readOnly !== undefined) {
+        throw new DatabaseConfigError(CACHED_READ_ONLY, connection.type);
+      }
+    });
+    assertObjectProfileOffered(engine, connection);
+    installHostCoreOf(createHostCore, "library");
+    const answered = answeredBy(engine, scrub);
+    return await objectProfile({
+      engine,
+      connection,
+      path: input.path,
+      columns: input.columns,
+      caller: signal,
+      route: route("readObjectProfile"),
+      scrub,
+      answer: (call, error) => answered(call, error, "readObjectProfile"),
+      open: async (wait) =>
+        entryConsoleTarget(await getOrCreateEditorSession(connection, engine, execution, wait), connection),
+      recorded: (_statement, run) => run(),
+    });
+  } catch (error) {
+    throw withholdProviderError(scrub, error);
+  }
 }
 
 /**
@@ -687,6 +765,8 @@ function providerOver(
         const { body } = await runEditorQuery(entryConsoleTarget(entry(), connection), {
           statement: sql,
           options: {},
+          rows: VALUE_ROWS,
+          withoutJsonTexts: true,
           ...(params === undefined ? {} : { params }),
           ...(queryId === undefined ? {} : { queryId }),
           signal: NEVER_ABORTED,
@@ -727,7 +807,7 @@ function providerOver(
         const current = entry();
         if (!readOnlyStatementSession) throw notSent(new QueryError(NOT_READ_ONLY, undefined, statement));
         try {
-          return await runReadOnlyExecute(entryReadOnlyTarget(current, connection, scrub), {
+          const answer = await runReadOnlyExecute(entryReadOnlyTarget(current, connection, scrub), {
             type: engine.id,
             statement,
             budget,
@@ -735,6 +815,7 @@ function providerOver(
             caller: NEVER_ABORTED,
             route: route("queryReadOnly"),
           });
+          return withoutJsonTexts(answer);
         } catch (error) {
           throw withholdProviderError(scrub, error);
         }
@@ -786,13 +867,7 @@ function providerOver(
     }),
     ...(calls.objects.keyScan === "offered" && {
       scanKeysPage: async (options: KeyScanOptions): Promise<KeyScanPage> => {
-        // Admission requires a key scan shape of every engine whose package offers the key scan.
-        const shape = declaredSessionModel(engine)?.keyScan ?? null;
-        if (shape === null) {
-          throw new Error(
-            `The engine ${quoteTypeId(engine.id)} offers the key scan and its declaration states no key scan shape, which admission refuses: a host defect.`,
-          );
-        }
+        const shape = declaredKeyScan(engine);
         if (options.database !== undefined && shape.database !== "numbered") {
           throw notSent(new FacetNotOfferedError(KEY_SCAN_DATABASE_NOT_TAKEN, undefined, "objects", "keyScan"));
         }
@@ -832,13 +907,7 @@ function providerOver(
         words("getMonitoringData"),
         await monitoringRead("getMonitoringData", (monitoring) => monitoring.readDashboard(options)),
       ),
-    getOverview: async () => {
-      const overview = await panel("getOverview", { panel: "overview" });
-      const sampled = overview.tableCountSampledFrom;
-      return sampled === undefined
-        ? overview
-        : { ...overview, tableCountSampledFrom: providerSentence(words("getOverview"), sampled) };
-    },
+    getOverview: async () => scrubOverview(words("getOverview"), await panel("getOverview", { panel: "overview" })),
     getPerformanceMetrics: async () => {
       const performance = await panel("getPerformanceMetrics", { panel: "performance" });
       const advice = performance.cacheHitAdvice;

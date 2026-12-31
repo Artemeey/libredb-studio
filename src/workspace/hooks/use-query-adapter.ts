@@ -9,10 +9,12 @@ import { newLocalId } from "@/lib/ids";
 import { isDangerousQuery } from "@/components/QuerySafetyDialog";
 import { confirmationReadByServer, statementRefusal } from "@/lib/db/destructive-commands";
 import type { StatementVerdict, TypedConfirmation } from "@/lib/editor/statement-analysis";
+import { appendResultPage } from "@/lib/results/append-page";
 import { heldStatementVerdict, VERDICT_ELSEWHERE_SENTENCE, VERDICT_READER_FAILED } from "@/workspace/statement-verdict";
 import { servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
-import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
+import { storage } from "@/lib/storage";
+import { historyMaskOf, maskStatementForHistory } from "@/lib/history-mask";
 
 /**
  * The channels a host result carries beyond rows and counts (#285).
@@ -29,26 +31,21 @@ import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
  * nothing in it.
  *
  * The host's vector columns ride the same channel (vector-family spec 3.10), so
- * every path that builds a tab result carries them: a run, a confirmed run, a page
- * and an unlimited run. A page of the same statement names the same columns, so a
- * page that declares none keeps the declaration of the rows already on screen
- * (`previous`), which is what keeps a vector column from turning back into JSON
- * after Load More; a page that declares its own is believed.
+ * every path that builds a tab result carries them: a run, a confirmed run and a
+ * page. What a page keeps of the rows already on screen is `appendResultPage`'s rule.
  */
 function carriedChannels(
   result: WorkspaceQueryResult,
-  previous?: QueryTab["result"],
 ): Pick<QueryTab["result"] & object, "warnings" | "columnTypes" | "vectorColumns"> {
   // A column the host declared without a type contributes no entry rather than an
   // undefined one every reader would have to test for.
   const declared = (result.columns ?? []).filter((column) => column.type !== undefined);
-  const vectorColumns = result.vectorColumns ?? previous?.vectorColumns;
   return {
     ...(result.warnings && { warnings: result.warnings }),
     ...(declared.length > 0 && {
       columnTypes: Object.fromEntries(declared.map((column) => [column.name, column.type as string])),
     }),
-    ...(vectorColumns !== undefined && { vectorColumns }),
+    ...(result.vectorColumns !== undefined && { vectorColumns: result.vectorColumns }),
   };
 }
 
@@ -89,7 +86,7 @@ interface UseQueryAdapterParams {
   /**
    * The host's verdict on a statement of an engine whose catalog entry names its package's own confirmation reader
    * (`confirmationReadByServer`), asked once per run entry before the safety dialog and before `onQueryExecute`; never
-   * asked for any other engine, on Proceed, on a later page or on an unlimited run. Where it is missing, such an engine's
+   * asked for any other engine, on Proceed or on a later page. Where it is missing, such an engine's
    * every statement asks one click and nothing typed, as before.
    */
   onStatementVerdict?: (connectionId: string, statement: string) => Promise<StatementVerdict>;
@@ -192,15 +189,46 @@ export function useQueryAdapter({
     (query: string | null) => setSafetyCheck(query === null ? null : { query, connectionId: activeConnection?.id }),
     [activeConnection],
   );
-  const [unlimitedWarningOpen, setUnlimitedWarningOpen] = useState(false);
-  const [pendingUnlimitedQuery, setPendingUnlimitedQuery] = useState<{
-    query: string;
-    tabId: string;
-  } | null>(null);
   const [historyKey, setHistoryKey] = useState(0);
   const [bottomPanelMode, setBottomPanelMode] = useState<BottomPanelMode>("results");
 
   const { toast } = useToast();
+
+  /**
+   * Writes one run the host answered into the browser's query history, which the History tab reads, with the entry
+   * `use-query-execution.ts` writes for a run of the standalone editor: the statement, and a failure's text, through the
+   * history mask of the connection's dialect, and the row count of a run that succeeded. A statement refused before the
+   * host is asked and a page enter none, as in the standalone editor, and neither does a cancelled run or one a newer run
+   * superseded, whose answer this shell drops unread.
+   */
+  const recordRun = useCallback(
+    (
+      connection: DatabaseConnection,
+      tabName: string,
+      statement: string,
+      outcome: { executionTime: number } & ({ rowCount: number } | { errorMessage: string }),
+    ) => {
+      const engine = servedEngine(engineCatalog, connection.type);
+      const failure = "errorMessage" in outcome ? outcome.errorMessage : undefined;
+      storage.addToHistory({
+        id: newLocalId(),
+        connectionId: connection.id,
+        connectionName: connection.name,
+        tabName,
+        query: maskStatementForHistory(statement, historyMaskOf(engine.client.editor.dialect)),
+        executionTime: outcome.executionTime,
+        status: failure === undefined ? "success" : "error",
+        executedAt: new Date(),
+        ...("rowCount" in outcome && { rowCount: outcome.rowCount }),
+        errorMessage:
+          failure === undefined
+            ? undefined
+            : maskStatementForHistory(failure, historyMaskOf(engine.client.editor.dialect)),
+      });
+      setHistoryKey((prev) => prev + 1);
+    },
+    [engineCatalog],
+  );
 
   /**
    * Shows a statement this connection type's editor refuses on the tab it was run in, and hands the host nothing.
@@ -237,7 +265,12 @@ export function useQueryAdapter({
     async (
       overrideQuery?: string,
       tabId?: string,
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
+      /**
+       * Not read: this shell offers no Explain. Studio's server builds a plan statement with the engine package's own
+       * function and draws the plan from its rows, and `onQueryExecute` carries no plan request, so `StudioWorkspace`
+       * withholds the Explain tab and hands the editor no `onExplain` (#3741). Kept in place so this function takes the
+       * tab manager's `RunTabStatement` arguments in their order.
+       */
       _isExplain: boolean = false,
       /**
        * Carried to the host verbatim (#816).
@@ -249,7 +282,7 @@ export function useQueryAdapter({
        * table — which is why the prop's own docblock in `src/workspace/types.ts` now
        * says so.
        */
-      executionOptions?: { limit?: number; offset?: number; unlimited?: boolean },
+      executionOptions?: { limit?: number; offset?: number },
       /**
        * Handed the message of a run that failed: the refusal, the verdict's or the host's sentence, the same text the
        * tab shows. A dialog that ran a statement for the user keeps itself open and shows it there, where the results
@@ -257,8 +290,8 @@ export function useQueryAdapter({
        *
        * Not called for a run that did not fail at all: a run handed to the safety dialog (which runs it on Proceed,
        * through `proceedSafetyCheck`), a cancel, a run a newer one superseded, or an empty statement. Those resolve
-       * `false` with no message, and the import dialog closes for them, so the statement the safety dialog runs is
-       * never offered a second time. Kept out of `executionOptions`, which is carried to the host verbatim.
+       * `false` with no message, and the Import and Test Data dialogs close for them, so the statement the safety dialog
+       * runs is never offered a second time. Kept out of `executionOptions`, which is carried to the host verbatim.
        */
       onFailure?: (message: string) => void,
     ): Promise<boolean> => {
@@ -421,13 +454,11 @@ export function useQueryAdapter({
           }),
         );
 
-        setHistoryKey((prev) => prev + 1);
+        recordRun(activeConnection, tabToExec.name, queryToExecute, { executionTime, rowCount: result.rowCount });
 
-        // The embedded workspace runs its queries here rather than through
-        // `useQueryExecution`, so the one-shot star invitation has to be offered
-        // from both paths or it would exist for standalone users only. Last in
-        // the block and unable to throw: the result is already in the tab.
-        maybeInviteToStar();
+        // No star invitation from here: `maybeInviteToStar` is the standalone editor's. A host that mounts a sonner
+        // Toaster shows this package's toasts, and an invitation to star the project inside a host's product is not
+        // the workspace's to make (#3744).
         return true;
       } catch (error) {
         // Skip updates if cancelled, or if a newer run now owns the tab: clearing its
@@ -438,7 +469,7 @@ export function useQueryAdapter({
         // The failure REPLACES the previous result, as it does in `use-query-execution`: the
         // rows on screen were fetched by another statement, and a reader of one must never be
         // handed the other's (#881). This shell mounts no Toaster, so the inline block the
-        // results panel renders for `runError` is the only failure signal a host's user sees.
+        // results panel renders for `runError` is the failure signal every host's user sees.
         setTabs((prev) =>
           prev.map((t) =>
             t.id === targetTabId
@@ -458,6 +489,11 @@ export function useQueryAdapter({
 
         toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
         onFailure?.(errorMessage);
+        // After the failure's signals, so a history store that throws cannot swallow them.
+        recordRun(activeConnection, tabToExec.name, queryToExecute, {
+          executionTime: Date.now() - startTime,
+          errorMessage,
+        });
         return false;
       }
     },
@@ -473,6 +509,7 @@ export function useQueryAdapter({
       setTabs,
       beginRun,
       refuseRun,
+      recordRun,
     ],
   );
 
@@ -560,8 +597,7 @@ export function useQueryAdapter({
             }),
           );
 
-          setHistoryKey((prev) => prev + 1);
-          maybeInviteToStar();
+          recordRun(activeConnection, currentTab.name, query, { executionTime, rowCount: result.rowCount });
         })
         .catch((error) => {
           if (cancelledRef.current || !ownsTab()) return;
@@ -586,9 +622,22 @@ export function useQueryAdapter({
           );
 
           toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
+          // After the toast, for the reason the catch in `executeQuery` states.
+          recordRun(activeConnection, currentTab.name, query, { executionTime: Date.now() - startTime, errorMessage });
         });
     },
-    [activeConnection, engineCatalog, activeTabId, toast, onQueryExecute, setTabs, beginRun, refuseRun],
+    [
+      activeConnection,
+      engineCatalog,
+      activeTabId,
+      currentTab,
+      toast,
+      onQueryExecute,
+      setTabs,
+      beginRun,
+      refuseRun,
+      recordRun,
+    ],
   );
 
   /**
@@ -683,7 +732,7 @@ export function useQueryAdapter({
       return;
     }
 
-    // The same reset `executeQuery`, `forceExecuteQuery` and `handleUnlimitedQuery` make,
+    // The same reset `executeQuery` and `forceExecuteQuery` make,
     // and for the same reason: `cancelledRef` is one sticky hook-wide boolean, and a page
     // is an entry point too. Left set by an earlier Cancel it would make this page refuse
     // its own commit, leaving `isLoadingMore` set - which the guard above then reads as a
@@ -739,35 +788,33 @@ export function useQueryAdapter({
         setTabs((prev) =>
           prev.map((t) => {
             if (t.id !== currentTab.id) return t;
+            // The tab was left for another connection and loaded again since, without its rows. On its own this page
+            // would pass for the whole result.
+            if (t.result === null) return { ...t, isLoadingMore: false };
 
-            const existingRows = t.allRows || t.result?.rows || [];
-            const newAllRows = [...existingRows, ...result.rows];
-
-            return {
-              ...t,
-              result: {
-                rows: newAllRows,
-                // THE SHAPE COMES FROM THE ROWS ON SCREEN, NOT FROM THE PAGE THAT ARRIVED.
-                //
-                // A page of the same statement cannot legitimately name different columns,
-                // and an empty page often names none at all: one embedded engine answers `... LIMIT 50
-                // OFFSET 100` on a hundred-row table with `rows: 0, fields: []`. Taking the
-                // page's own list left the grid holding its hundred rows under zero columns
-                // - the strip read "100 rows / 0 columns" and the table rendered
-                // header-less, cell-less stripes. The standalone hook applies the same
-                // guard, for the same reason (#816), through `appendResultPage` in
-                // `src/lib/results/append-page.ts`.
-                fields: result.fields.length > 0 ? result.fields : (t.result?.fields ?? []),
-                rowCount: newAllRows.length,
-                executionTime: t.result?.executionTime || 0,
+            const existingRows = t.allRows || t.result.rows;
+            // The append rule (rows, the fields and declarations they are rendered under, rowCount) is
+            // `appendResultPage` in `src/lib/results/append-page.ts`, the standalone hook's too.
+            const merged = appendResultPage(
+              { ...t.result, rows: existingRows },
+              {
+                rows: result.rows,
+                fields: result.fields,
+                rowCount: result.rowCount,
+                executionTime: t.result.executionTime,
                 pagination: result.pagination,
                 // The first-page commit above carries these, and this one did not: a
                 // paged result silently lost the engine warnings and the declared column
                 // types the first page had shown (#285's class, on the paging path).
-                ...carriedChannels(result, t.result),
+                ...carriedChannels(result),
               },
+            );
+
+            return {
+              ...t,
+              result: merged,
               resultQuery: pagedStatement,
-              allRows: newAllRows,
+              allRows: merged.rows,
               currentOffset: currentOffset + result.rows.length,
               isExecuting: false,
               isLoadingMore: false,
@@ -797,117 +844,6 @@ export function useQueryAdapter({
       });
   }, [currentTab, activeConnection, engineCatalog, onQueryExecute, setTabs, toast, beginRun, refuseRun]);
 
-  // Unlimited query handler
-  const handleUnlimitedQuery = useCallback(() => {
-    if (!pendingUnlimitedQuery) return;
-    if (!activeConnection) return;
-
-    const { query, tabId } = pendingUnlimitedQuery;
-
-    const refusal = statementRefusal(query, servedEngine(engineCatalog, activeConnection.type));
-    if (refusal !== undefined) {
-      refuseRun(tabId, refusal);
-      setUnlimitedWarningOpen(false);
-      setPendingUnlimitedQuery(null);
-      return;
-    }
-
-    cancelledRef.current = false;
-    const ownsTab = beginRun(tabId);
-
-    // The same claim rule as `executeQuery` and `forceExecuteQuery`, for the same reason:
-    // `beginRun` above disowns a page in flight, a disowned page may not write, and so it
-    // can no longer clear the `isLoadingMore: true` it set itself. Without this write the
-    // tab spins a Load More over a page whose rows will never be shown, and the control is
-    // `disabled={isLoadingMore}` in `StatsBar`, so it stays dead until some later run
-    // settles the flag (#816).
-    //
-    // Nothing in `src/` opens the unlimited warning or sets a pending query today, in
-    // either product, so there is no click that reaches this claim: do not go looking for
-    // the repro. It is fixed and covered anyway, because the hook exports the handler and
-    // the dialog wired to it is already rendered in both products, so the day something
-    // sets a pending query this becomes the fourth live claim on a tab.
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.id === tabId
-          ? {
-              ...t,
-              isExecuting: true,
-              isLoadingMore: false,
-              // The previous run's error goes with the claim, as in `executeQuery` (#1294).
-              runError: undefined,
-            }
-          : t,
-      ),
-    );
-
-    onQueryExecute(activeConnection.id, query, { unlimited: true })
-      .then((result) => {
-        if (cancelledRef.current || !ownsTab()) return;
-
-        setTabs((prev) =>
-          prev.map((t) => {
-            if (t.id !== tabId) return t;
-
-            return {
-              ...t,
-              result: {
-                rows: result.rows,
-                fields: result.fields,
-                rowCount: result.rowCount,
-                executionTime: result.executionTime,
-                pagination: result.pagination,
-                // The other three paths carry these and this one did not: an unlimited run
-                // dropped the host's warnings and declared types (#285's class), and would
-                // have dropped its vector columns.
-                ...carriedChannels(result),
-              },
-              // The rows and the statement that fetched them are committed together, the way
-              // `use-query-execution` does it: a reader of one must never be handed the other's
-              // (#881). Inline editing is off in this surface, so the wrong-table WRITE cannot
-              // happen here - a tab holding rows from two tables while naming one still can.
-              resultQuery: query,
-              allRows: result.rows,
-              currentOffset: result.rows.length,
-              isExecuting: false,
-              isLoadingMore: false,
-              runError: undefined,
-            };
-          }),
-        );
-
-        setHistoryKey((prev) => prev + 1);
-        maybeInviteToStar();
-      })
-      .catch((error) => {
-        if (cancelledRef.current || !ownsTab()) return;
-
-        // Replaces the previous result, for the reason the catch in `executeQuery` states.
-        const errorMessage = error instanceof Error ? error.message : "Unknown error";
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === tabId
-              ? {
-                  ...t,
-                  result: null,
-                  resultQuery: undefined,
-                  allRows: undefined,
-                  currentOffset: 0,
-                  runError: errorMessage,
-                  isExecuting: false,
-                  isLoadingMore: false,
-                }
-              : t,
-          ),
-        );
-
-        toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
-      });
-
-    setUnlimitedWarningOpen(false);
-    setPendingUnlimitedQuery(null);
-  }, [pendingUnlimitedQuery, activeConnection, engineCatalog, onQueryExecute, setTabs, toast, beginRun, refuseRun]);
-
   return {
     executeQuery,
     executeDialogStatement,
@@ -915,14 +851,9 @@ export function useQueryAdapter({
     proceedSafetyCheck,
     cancelQuery,
     handleLoadMore,
-    handleUnlimitedQuery,
     safetyCheckQuery,
     safetyCheckTypedConfirmation,
     setSafetyCheckQuery,
-    unlimitedWarningOpen,
-    setUnlimitedWarningOpen,
-    pendingUnlimitedQuery,
-    setPendingUnlimitedQuery,
     historyKey,
     bottomPanelMode,
     setBottomPanelMode,

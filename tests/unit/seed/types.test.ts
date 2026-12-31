@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, it, expect, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { parseGrantRegister, type RegisterGrants } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterGrants } from "@/lib/grant-register";
 import {
   type ProviderFunction,
   READ_ROOT_MAX_CHARACTERS,
@@ -30,8 +30,6 @@ import { filterByRoles, withoutListedSecrets } from "@/lib/seed/connection-filte
 import type { ManagedConnection } from "@/lib/seed/types";
 import {
   refuseInvalidAgentCredential,
-  refuseMcpWithoutAgentCredential,
-  refuseMcpWithoutReadRoots,
   LiteralSeedConfigSchema,
   SeedCatalogBootUnfinishedError,
   SeedCompositionOrderError,
@@ -53,6 +51,7 @@ import {
   withOperatorOnlyFields,
   withSaslMechanismField,
   withApiKeyPair,
+  API_KEY_PAIR_REFUSAL,
   SASL_MECHANISMS,
   SASL_MECHANISM_GRANTS,
 } from "../../helpers/package-catalog";
@@ -176,6 +175,12 @@ describe("SeedConnectionSchema", () => {
 
   it("leaves the MCP opt-in absent when the seed does not make one", () => {
     expect(parsedEntry(validConn).data?.mcp).toBeUndefined();
+  });
+
+  it("carries a connection's column values setting through validation, and refuses one that is not a boolean", () => {
+    expect(parsedEntry({ ...validConn, agentColumnValues: true }).data?.agentColumnValues).toBe(true);
+    expect(parsedEntry(validConn).data?.agentColumnValues).toBeUndefined();
+    expect(parsedEntry({ ...validConn, agentColumnValues: "yes" }).success).toBe(false);
   });
 
   it("refuses an MCP opt-in that is not a boolean", () => {
@@ -418,25 +423,34 @@ describe("SeedConnectionSchema: an engine's API key pair", () => {
     expect([entry?.apiKeyId, entry?.apiKeySecret]).toEqual([pair.apiKeyId, pair.apiKeySecret]);
   });
 
-  it("rejects the pair on another engine rather than stripping it", () => {
-    const result = installedWhile(keyPairCatalog(), () =>
-      parsedEntry({
-        id: "logs",
-        name: "Logs",
-        type: "libredb",
-        database: "/data/app.libredb",
-        ...keyPair(),
-        roles: ["*"],
-      }),
-    );
+  it("rejects the pair on another engine once, in the sentence the pair's package declares, rather than stripping it", () => {
+    const seedOf = (pair: Record<string, string>) =>
+      installedWhile(keyPairCatalog(), () =>
+        parsedEntry({
+          id: "logs",
+          name: "Logs",
+          type: "libredb",
+          database: "/data/app.libredb",
+          ...pair,
+          roles: ["*"],
+        }),
+      );
+    const { apiKeyId, apiKeySecret } = keyPair();
+    const refused = (result: ReturnType<typeof seedOf>) =>
+      result.error?.issues.map((issue) => [issue.path.join("."), issue.message]);
+    const declared = `Seed connection "logs": ${API_KEY_PAIR_REFUSAL}`;
 
-    // A package engine's seed refuses each member its package does not declare by name (#3182), the pair's two fields
-    // among them; the pair's own sentence was the bundled schema's.
-    const undeclared = (field: string) =>
-      `Seed connection "logs": ${field} is refused: the libredb engine's provider package declares no such connection field, so its provider would never read it. Remove ${field} from this connection.`;
-    expect(result.error?.issues.map((issue) => [issue.path.join("."), issue.message])).toEqual([
-      ["apiKeyId", undeclared("apiKeyId")],
-      ["apiKeySecret", undeclared("apiKeySecret")],
+    // The package states the pair as one "set" row: one refusal for the pair, at the first field of the row present,
+    // in its own sentence rather than core's sentence once per field.
+    expect(refused(seedOf({ apiKeySecret, apiKeyId }))).toEqual([["apiKeyId", declared]]);
+    expect(refused(seedOf({ apiKeySecret }))).toEqual([["apiKeySecret", declared]]);
+    // A key no engine's seed-only row names keeps core's sentence beside it.
+    expect(refused(seedOf({ apiKeyId, otherKey: "x" }))).toEqual([
+      ["apiKeyId", declared],
+      [
+        "otherKey",
+        'Seed connection "logs": otherKey is refused: the libredb engine\'s provider package declares no such connection field, so its provider would never read it. Remove otherKey from this connection.',
+      ],
     ]);
   });
 });
@@ -446,6 +460,13 @@ describe("SeedConnectionSchema: an engine's API key pair", () => {
 
 describe("SeedDefaultsSchema and the MCP opt-in", () => {
   servingLibreDB();
+  it("refuses agentColumnValues in defaults, naming the per-connection rule", () => {
+    const result = SeedDefaultsSchema.safeParse({ managed: true, agentColumnValues: true });
+    expect(result.error?.issues.map((issue) => issue.message)).toEqual([
+      "agentColumnValues is set per connection and never in defaults: add agentColumnValues: true to each seed connection whose column values the agent's model may be sent",
+    ]);
+  });
+
   it("refuses mcp in defaults, naming the per-connection rule, because a default would opt in every later connection", () => {
     const result = SeedDefaultsSchema.safeParse({ managed: true, mcp: true });
     expect(result.success).toBe(false);
@@ -459,10 +480,10 @@ describe("SeedDefaultsSchema and the MCP opt-in", () => {
   });
 });
 
-// The MCP opt-in refusal of a bundled engine's seed (`refuseMcpWhereNotOffered` over `SeedConnectionSchema`) left with
-// LibreDB's move into its provider package (#3182): the distribution bundles no engine, and a package engine's seed
-// keeps its opt-in for MCP to decide (`mcpConnectionUnavailable`, held by tests/unit/mcp/availability.test.ts). The
-// bundled schema goes with the legacy machinery (backlog PP398).
+// The MCP opt-in refusal of a bundled engine's seed left with LibreDB's move into its provider package (#3182), and
+// its refinement with the bundled schema's, which ran for no entry: the distribution bundles no engine, and a package
+// engine's seed keeps its opt-in for MCP to decide (`mcpConnectionUnavailable`, held by
+// tests/unit/mcp/availability.test.ts).
 
 // The consent to a cleartext password, `warehouse` and `region` were members of the bundled schema with no type gate,
 // which a legacy engine's seed carried; that schema parses no engine since LibreDB's move into its provider package
@@ -723,12 +744,12 @@ describe("SeedConfigSchema: a select field's value and its engine's declared cho
 
 /**
  * Read roots on a seed, as core frames them for every engine: a seed of an engine whose grant reads none is refused,
- * the same entry loads where the installed record states the grant, mcp: true is refused without roots where the grant
- * reads them, and defaults never carry them. Each case is held on the embedded store's row and a crafted grant of it,
+ * the same entry loads where the installed record states the grant, and defaults never carry them. An MCP opt-in
+ * without roots is kept for MCP to decide when it opens the connection (tests/unit/mcp and tests/integration/mcp). Each case is held on the embedded store's row and a crafted grant of it,
  * with a root generated at run time, so no engine's root grammar is implied: PostgreSQL, which held them, is a provider
  * package's engine (#3177), whose seeds the seed file's schema reads.
  */
-describe("SeedConnectionSchema and SeedDefaultsSchema: read roots", () => {
+describe("control 3.39: SeedConnectionSchema and SeedDefaultsSchema: read roots", () => {
   servingLibreDB();
   it("refuses read roots on a seed of an engine whose grant reads none, in Studio's sentence, and takes them where a crafted row states the grant", () => {
     const root = `root-${randomUUID()}`;
@@ -770,24 +791,6 @@ describe("SeedConnectionSchema and SeedDefaultsSchema: read roots", () => {
     }
   });
 
-  it("refuses mcp: true without read roots where the engine's grant reads them, at the mcp field, and loads it with them", () => {
-    const type = PACKAGE_STAND_IN.type;
-    // The refusal at the mcp field of a bundled engine's seed (`SeedConnectionSchema`) left with LibreDB's move into its
-    // provider package (#3182): a package engine's seed keeps its opt-in for MCP to decide, and the bundled schema goes
-    // with the legacy machinery (backlog PP398).
-    // The refusal reads the grant it is handed, not the served record's: handed none, it adds no issue, and handed the
-    // claim, it adds one.
-    const issuesUnder = (required: boolean): unknown[] => {
-      const issues: unknown[] = [];
-      refuseMcpWithoutReadRoots(() => ({ readRootsRequired: required }))({ id: "pg", type, mcp: true }, {
-        addIssue: (issue: unknown) => issues.push(issue),
-      } as never);
-      return issues;
-    };
-    expect(issuesUnder(false)).toEqual([]);
-    expect(issuesUnder(true)).toHaveLength(1);
-  });
-
   it("refuses the field in defaults", () => {
     const result = SeedDefaultsSchema.safeParse({ agentReadRoots: [`root-${randomUUID()}`] });
     expect(result.success).toBe(false);
@@ -803,7 +806,7 @@ describe("SeedConnectionSchema and SeedDefaultsSchema: read roots", () => {
  * only on an engine whose write reach is not open, never a reference, never a default, and only on a
  * managed seed.
  */
-describe("SeedConnectionSchema: the read-only mode (#1089)", () => {
+describe("control 3.8: SeedConnectionSchema: the read-only mode (#1089)", () => {
   beforeEach(plantKeeping);
   afterEach(forgetServerCatalog);
 
@@ -1207,7 +1210,7 @@ const installedWhile = <T>(catalog: ServerCatalog, read: () => T): T => {
  * refusal names the connection and the field, never the value. A reference is unknown at load, so only what the file
  * shows is refused.
  */
-describe("SeedConnectionSchema: an agent credential", () => {
+describe("control 3.38: SeedConnectionSchema: an agent credential", () => {
   /** Where each engine's seed points: LibreDB's package takes a file path and refuses a host. */
   const LOCATION: Readonly<Record<string, Record<string, unknown>>> = { libredb: { database: "/data/app.libredb" } };
   const base = (type: string, fields: Record<string, unknown> = {}) => ({
@@ -1452,37 +1455,9 @@ describe("refuseInvalidAgentCredential: a dedicated agent user", () => {
   });
 });
 
-describe("refuseMcpWithoutAgentCredential", () => {
-  const required: Readonly<Record<string, boolean>> = { postgres: true };
-  const schema = z
-    .object({
-      id: z.string(),
-      type: z.enum(["postgres", "mysql"]),
-      mcp: z.boolean().optional(),
-      agentUser: z.string().optional(),
-      agentPassword: z.string().optional(),
-    })
-    .superRefine(refuseMcpWithoutAgentCredential((engine) => ({ agentCredentialRequired: required[engine] })));
-  const issues = (fields: Record<string, unknown>) =>
-    (schema.safeParse({ id: "store", ...fields }).error?.issues ?? []).map((issue) => [
-      issue.path.join("."),
-      issue.message,
-    ]);
-
-  it("refuses mcp: true without an agent credential on an engine the registry names, at mcp", () => {
-    const refusal =
-      'Seed connection "store" sets mcp: true on postgres without a read credential of its own (agentUser and agentPassword): MCP reads this engine only under that credential, whose grants are what bound what it reads. Set agentUser and agentPassword to a read credential, or remove mcp from this connection.';
-    expect(issues({ type: "postgres", mcp: true })).toEqual([["mcp", refusal]]);
-    expect(issues({ type: "postgres", mcp: true, agentUser: "", agentPassword: "" })).toEqual([["mcp", refusal]]);
-  });
-
-  it("admits one with an agent credential, one without mcp, and every engine the registry does not name", () => {
-    expect(issues({ type: "postgres", mcp: true, agentUser: "agent", agentPassword: "${P}" })).toEqual([]);
-    expect(issues({ type: "postgres", mcp: true, agentPassword: "${P}" })).toEqual([]);
-    expect(issues({ type: "postgres" })).toEqual([]);
-    expect(issues({ type: "mysql", mcp: true })).toEqual([]);
-  });
-
+// No seed schema refuses an MCP opt-in without an agent credential: the refusal was the bundled schema's, which parses
+// no engine, and MCP refuses such a connection when it opens it (tests/integration/mcp/agent-credential-required.test.ts).
+describe("SeedConfigSchema: an MCP opt-in without an agent credential", () => {
   it("the shipped seed schema admits an MCP opt-in without an agent credential on an engine its registry does not require one of", () => {
     // PostgreSQL is a provider package's engine (#3177): its seed is read by the seed file's schema against the catalog
     // serving its package.
@@ -1494,7 +1469,7 @@ describe("refuseMcpWithoutAgentCredential", () => {
   });
 });
 
-describe("SeedDefaultsSchema and SeedConfigSchema: an agent credential", () => {
+describe("control 3.38: SeedDefaultsSchema and SeedConfigSchema: an agent credential", () => {
   const conn = {
     id: "store",
     name: "Store",
@@ -1756,7 +1731,7 @@ describe("SeedConfigSchema: the file-wide checks run once every entry's own fiel
  * save a required user or password its complete agent credential meets, its credential warnings and its grants,
  * so a package's engine is configured in a seed file as a bundled one is. Each case installs a catalog composed in memory (tests/helpers/package-catalog.ts) and forgets it after.
  */
-describe("SeedConfigSchema: a seed of a provider package's engine", () => {
+describe("control 3.8, 3.38, 3.39: SeedConfigSchema: a seed of a provider package's engine", () => {
   afterEach(() => {
     forgetServerCatalog();
   });
@@ -1867,8 +1842,8 @@ describe("SeedConfigSchema: a seed of a provider package's engine", () => {
   });
 
   // The probe of #3252's question A3: a package engine's seed refuses every member its package does not declare by
-  // name, so another engine's seed-only row, its scope and its sentence, decides nothing for it.
-  it("a seed of another engine that carries a seed-only field is refused as a member its package does not declare, under an owner engine that states the field seed-only and under one that states none", () => {
+  // name, in the sentence of the seed-only row of another engine that names it, and in core's sentence where no row does.
+  it("a seed of another engine that carries a seed-only field is refused in the owner's declared sentence, and as a member its package does not declare under an owner that states no seed-only row", () => {
     const entry = {
       id: "acme",
       name: "Acme",
@@ -1878,8 +1853,12 @@ describe("SeedConfigSchema: a seed of a provider package's engine", () => {
       roles: ["admin"],
     };
     const plain = admittedFor("acme-acmeseedplain", admittedManifest("acmeseedplain"));
-    const owners: readonly (readonly [string, (engine: EditableEngine) => void])[] = [
-      ["acmeseedowner", withOperatorOnlyFields(["acmeZone"])],
+    const owners: readonly (readonly [string, (engine: EditableEngine) => void, string])[] = [
+      [
+        "acmeseedowner",
+        withOperatorOnlyFields(["acmeZone"]),
+        'Seed connection "acme": acmeZone is set only by the operator\'s seed file.',
+      ],
       [
         "acmeseednoowner",
         (engine) => {
@@ -1887,16 +1866,16 @@ describe("SeedConfigSchema: a seed of a provider package's engine", () => {
           withDeclaredFields([{ name: "acmeZone", class: "identity", cacheKey: true }])(engine);
           delete engine.connection.seedOnly;
         },
+        'Seed connection "acme": acmeZone is refused: the acmeseedplain engine\'s provider package declares no such connection field, so its provider would never read it. Remove acmeZone from this connection.',
       ],
     ];
-    const refusal = [
-      "connections.0.acmeZone",
-      'Seed connection "acme": acmeZone is refused: the acmeseedplain engine\'s provider package declares no such connection field, so its provider would never read it. Remove acmeZone from this connection.',
-    ];
-    for (const [owner, edit] of owners) {
+    for (const [owner, edit, refusal] of owners) {
       const ownerPackage = admittedFor(`acme-${owner}`, admittedManifest(owner, edit));
       installServerCatalog(composeServerCatalog([plain, ownerPackage], [], STUDIO_GRANT_REGISTER));
-      expect({ owner, issues: issues([{ ...entry, acmeZone: "zone-a" }]) }).toEqual({ owner, issues: [refusal] });
+      expect({ owner, issues: issues([{ ...entry, acmeZone: "zone-a" }]) }).toEqual({
+        owner,
+        issues: [["connections.0.acmeZone", refusal]],
+      });
       forgetServerCatalog();
     }
   });

@@ -13,6 +13,7 @@ import { emitAuditEvent, MAX_AUDIT_FIELD_LENGTH, type AuditReason } from "@/lib/
 import { governanceEnabled } from "@/lib/governance/config";
 import { accessReviewEnabled } from "@/lib/kubernetes-access/config";
 import { logger } from "@/lib/logger";
+import { settingsUpToDate } from "@/lib/settings/values";
 import { claimTotpStep, verifyTotp } from "@/lib/totp";
 
 const ROUTE = "POST /api/auth/login";
@@ -33,6 +34,7 @@ const PASSWORD_LOGIN_DISABLED_MESSAGE =
   "Password sign-in is disabled: this server signs in through the identity provider only";
 
 export async function POST(request: NextRequest) {
+  await settingsUpToDate();
   const ip = clientAddress(request);
   const clientKey = ip;
 
@@ -43,13 +45,13 @@ export async function POST(request: NextRequest) {
     // which the catch below cannot reach for the same reason it cannot be enforced afterwards.
     enforceLoginLimit("login_client", clientKey, "anonymous", ip, ROUTE);
 
-    // Under governance the identity provider is the only way in (docs/GOVERNANCE.md), and so it is with the Kubernetes
-    // access review on, where every sign-in passes the review and admin comes only from it (docs/SEED_CONNECTIONS.md),
-    // and in openshift sign-in mode, where the cluster's OAuth server is (docs/OPENSHIFT.md).
-    // So every caller is refused here, before the body is read, even when the boot check that refuses ADMIN_PASSWORD
-    // was bypassed. The refusal is a wasted attempt from this address, as a malformed body is: it spends the client
-    // bucket, so a flood is refused with 429 and its audit lines stay bounded.
-    if (governanceEnabled() || accessReviewEnabled() || authProvider() === "openshift") {
+    // In oidc mode the identity provider is the only sign-in (docs/OIDC.md), and in openshift mode the cluster's OAuth
+    // server is (docs/OPENSHIFT.md), whether or not ADMIN_PASSWORD is set. Under governance (docs/GOVERNANCE.md) and
+    // with the Kubernetes access review on (docs/SEED_CONNECTIONS.md) the same holds whatever the mode says, even when
+    // the boot check that refuses ADMIN_PASSWORD was bypassed.
+    // So every caller is refused here, before the body is read. The refusal is a wasted attempt from this address, as a
+    // malformed body is: it spends the client bucket, so a flood is refused with 429 and its audit lines stay bounded.
+    if (governanceEnabled() || accessReviewEnabled() || authProvider() !== "local") {
       consumeRateLimit("login_client", clientKey);
       // Isolated like every other emit in this route: the 403 below is already decided.
       try {

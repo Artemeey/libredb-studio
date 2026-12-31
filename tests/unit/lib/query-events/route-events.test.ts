@@ -15,12 +15,11 @@ mock.module("@/lib/query-events/sink", () => ({
   },
 }));
 
-const { queryEventRequest, recordExecutedUnit, recordRefusedRequest, requestedConnectionId } = await import(
-  "@/lib/query-events/route-events"
-);
+const { queryEventRequest, recordExecutedUnit, recordGateRefusal, recordRefusedRequest, requestedConnectionId } =
+  await import("@/lib/query-events/route-events");
+const { ApiErrorCode } = await import("@/lib/api/error-codes");
 const { QueryCancelledError, QueryError } = await import("@/lib/db/errors");
 const { withheldErrorMessage } = await import("@/lib/db/operations/provider-text");
-const { mapDatabaseError } = await import("@/lib/db/map-database-error");
 const { queryEventStart } = await import("@/lib/query-events/build");
 
 const session = { role: "user" as const, username: "alice@example.com", idpSubject: "subject-1" };
@@ -90,7 +89,7 @@ describe("recordExecutedUnit", () => {
     const started = queryEventStart();
     const fail = (error: unknown) =>
       recordExecutedUnit(request, { connection, statement: "SELECT x", started, ended: { error } });
-    fail(mapDatabaseError(Object.assign(new Error("column x does not exist"), { code: "42703" }), "libredb"));
+    fail(Object.assign(new QueryError("column x does not exist", "libredb"), { sqlstate: "42703" }));
     fail(new QueryError("column x does not exist", "libredb"));
     fail(Object.assign(new Error("refused"), { code: "SOME_CODE" }));
     fail("a thrown string");
@@ -113,7 +112,7 @@ describe("recordExecutedUnit", () => {
   });
 });
 
-describe("recordExecutedUnit with a failure that holds the connection's credential", () => {
+describe("control 3.43: recordExecutedUnit with a failure that holds the connection's credential", () => {
   const password = crypto.randomUUID();
   const held = { ...connection, password };
 
@@ -153,7 +152,7 @@ describe("recordExecutedUnit with a failure that holds the connection's credenti
   });
 });
 
-describe("recordExecutedUnit on a connection of any engine the server serves", () => {
+describe("control 3.43: recordExecutedUnit on a connection of any engine the server serves", () => {
   test("an executed unit on a package engine's connection names its engine by its id, and a failure whose text holds that connection's credential records the withheld sentence", () => {
     const password = crypto.randomUUID();
     const keys: EngineConnection = {
@@ -219,16 +218,44 @@ describe("recordRefusedRequest", () => {
   });
 });
 
-describe("mapDatabaseError keeps the driver's SQLSTATE", () => {
-  test("from code, sqlState or sqlstate, and only a five-character one", () => {
-    const sqlstateOf = (fields: Record<string, unknown>) =>
-      mapDatabaseError(Object.assign(new Error("failed"), fields), "postgres").sqlstate;
-    expect(sqlstateOf({ code: "42P01" })).toBe("42P01");
-    expect(sqlstateOf({ sqlState: "42000" })).toBe("42000");
-    expect(sqlstateOf({ sqlstate: "42704" })).toBe("42704");
-    expect(sqlstateOf({ code: "ECONNRESET" })).toBeUndefined();
-    expect(sqlstateOf({ code: "EPIPE" })).toBeUndefined();
-    expect(sqlstateOf({ code: "HY000" })).toBe("HY000");
-    expect(sqlstateOf({})).toBeUndefined();
+describe("recordGateRefusal", () => {
+  const answered = { connection: { ...connection, grantLevel: "read" as const }, statement: "aws s3 rm s3://b/k" };
+
+  test("a statement the run gate refuses is recorded with its connection's engine and level and the gate's code, not its sentence", () => {
+    const started = queryEventStart();
+    recordGateRefusal(request, {
+      ...answered,
+      started,
+      body: { error: "Writes are not allowed.", code: ApiErrorCode.STATEMENT_REFUSED },
+    });
+    expect(recorded).toEqual([
+      {
+        ...request,
+        connection: { id: "seed:orders", name: "Orders", engine: "postgres", accessLevel: "read" },
+        statement: "aws s3 rm s3://b/k",
+        started,
+        status: "refused",
+        errorCode: "STATEMENT_REFUSED",
+      },
+    ]);
+  });
+
+  test("an answer that asks for a confirmation, or names why the one sent does not hold, records nothing", () => {
+    const offer = {
+      token: "t",
+      expiresAt: "2026-01-01T00:00:00.000Z",
+      unreadable: false,
+      typedConfirmation: null,
+      classificationFailed: false,
+    };
+    for (const body of [
+      { error: "Confirm it.", code: ApiErrorCode.CONFIRMATION_REQUIRED, confirmation: offer },
+      { outcome: "confirmation-required" as const, message: "Confirm it.", confirmation: offer },
+      { error: "The token expired.", code: ApiErrorCode.CONFIRMATION_INVALID },
+      { error: "confirmation must be a token" },
+    ]) {
+      recordGateRefusal(request, { ...answered, started: queryEventStart(), body });
+    }
+    expect(recorded).toEqual([]);
   });
 });

@@ -11,7 +11,6 @@
 import { describe, expect, jest, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import path from "node:path";
 import {
   type AgentReadingRequest,
   type CallContext,
@@ -50,6 +49,7 @@ import {
 } from "@/lib/provider-host/core/contract-session";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { acmereadReading, acmereadReadingData } from "../../../../helpers/declared-agent-language";
+import { sdkFixtureFile } from "../../../../helpers/sdk-files";
 
 const NOT = "not-offered" as const;
 const OFFERED = "offered" as const;
@@ -168,6 +168,14 @@ function implOf(
       edit: function (this: unknown, ...args: unknown[]) {
         log.push({ name: "edit", self: this === impl.objects, args });
         return Promise.resolve({ current: { text: "", language: "sql" } });
+      } as never,
+      content: function (this: unknown, ...args: unknown[]) {
+        log.push({ name: "content", self: this === impl.objects, args });
+        return Promise.resolve({ unavailable: "none" });
+      } as never,
+      upload: function (this: unknown, ...args: unknown[]) {
+        log.push({ name: "upload", self: this === impl.objects, args });
+        return Promise.resolve({ there: null });
       } as never,
     },
     maintenance: {
@@ -397,12 +405,7 @@ describe("a session opened on a provider package", () => {
   });
 
   test("an open answer refused for its refinement and for its cautions answers the same first refusal through serve and through the host core", async () => {
-    const manifest = JSON.parse(
-      readFileSync(
-        path.join(import.meta.dir, "../../../../../packages/provider-sdk/tests/fixtures/minimal-manifest.json"),
-        "utf8",
-      ),
-    );
+    const manifest = JSON.parse(readFileSync(sdkFixtureFile("minimal-manifest.json"), "utf8"));
     const cautions: Caution[] = [{ id: "empty-map", sentence: "No register map is declared." }];
     manifest.engines[0].cautions = cautions;
     const engine = manifest.engines[0];
@@ -616,6 +619,56 @@ describe("a session opened on a provider package", () => {
     expect(log.at(-1)).toEqual({ name: "keyScan", self: true, args: [handle, request, ctx] });
   });
 
+  test("a session binds content exactly where its calls offer objects.content, and states its declaration's object model for it", async () => {
+    const handle = { session: randomUUID() };
+    const log: Recorded[] = [];
+    const none = callsOf();
+    const handing: ComposedCalls = { ...none, objects: { ...none.objects, content: OFFERED } };
+    const offering = await sessionOf(
+      implOf(async () => ({ handle }), log),
+      handing,
+    );
+    const withdrawn = await sessionOf(
+      implOf(async () => ({ handle, refine: { calls: { objects: { content: NOT } } } }), log),
+      handing,
+    );
+
+    expect(offering.objectModel).toBe(MODEL);
+    expect(Object.hasOwn(offering, "content")).toBe(true);
+    expect(Object.hasOwn(withdrawn, "content")).toBe(false);
+    expect(Object.hasOwn(withdrawn, "objectModel")).toBe(false);
+
+    const request = { action: "stat", path: ["a"], kind: "item" } as const;
+    const ctx = callContext();
+    await offering.content?.(request, ctx);
+    expect(log.at(-1)).toEqual({ name: "content", self: true, args: [handle, request, ctx] });
+  });
+
+  test("a session binds upload exactly where its calls offer objects.upload, and states its declaration's object model for it", async () => {
+    const handle = { session: randomUUID() };
+    const log: Recorded[] = [];
+    const none = callsOf();
+    const taking: ComposedCalls = { ...none, objects: { ...none.objects, upload: OFFERED } };
+    const offering = await sessionOf(
+      implOf(async () => ({ handle }), log),
+      taking,
+    );
+    const withdrawn = await sessionOf(
+      implOf(async () => ({ handle, refine: { calls: { objects: { upload: NOT } } } }), log),
+      taking,
+    );
+
+    expect(offering.objectModel).toBe(MODEL);
+    expect(Object.hasOwn(offering, "upload")).toBe(true);
+    expect(Object.hasOwn(withdrawn, "upload")).toBe(false);
+    expect(Object.hasOwn(withdrawn, "objectModel")).toBe(false);
+
+    const request = { action: "look", path: ["a"], kind: "item" } as const;
+    const ctx = callContext();
+    await offering.upload?.(request, ctx);
+    expect(log.at(-1)).toEqual({ name: "upload", self: true, args: [handle, request, ctx] });
+  });
+
   test("a session binds edit exactly where its calls offer objects.edit", async () => {
     const handle = { session: randomUUID() };
     const log: Recorded[] = [];
@@ -661,11 +714,15 @@ describe("a session opened on a provider package", () => {
     const notOffered = await sessionOf(impl, { ...callsOf(), testConnection: { check: NOT } });
     const leftOut = await sessionOf(impl, callsOf());
 
-    expect(typeof offering.testConnectionCheck).toBe("function");
-    expect(Object.hasOwn(notOffered, "testConnectionCheck")).toBe(false);
-    expect(Object.hasOwn(leftOut, "testConnectionCheck")).toBe(false);
+    const notOfferedRefusals = [
+      { rule: "facet-not-offered", pointer: "/testConnection/check", name: "testConnection.check" },
+    ];
+    expect(offering.testConnectionCheck.offered).toBe(true);
+    expect<unknown>(notOffered.testConnectionCheck).toEqual({ offered: false, refusals: notOfferedRefusals });
+    expect<unknown>(leftOut.testConnectionCheck).toEqual({ offered: false, refusals: notOfferedRefusals });
+    if (!offering.testConnectionCheck.offered) throw new Error("the offering session holds no check");
     const ctx = callContext();
-    expect(await offering.testConnectionCheck?.(ctx)).toBe(answer);
+    expect(await offering.testConnectionCheck.call(ctx)).toBe(answer);
     expect(log.at(-1)).toEqual({ name: "check", self: true, args: [handle, ctx] });
 
     // The host core's call runs on the session unchanged, and answers Studio's copy of the cautions.
@@ -718,9 +775,11 @@ describe("a session opened on a provider package", () => {
     const ctx = callContext();
     expect(await granted.agentReading?.(request, ctx)).toBe(answer as never);
     expect(log.at(-1)).toEqual({ name: "reading", self: true, args: [handle, request, ctx] });
+    const refusal = readings[0]?.refusals.find(({ code }) => code === answer.code);
+    expect(refusal).toBeDefined();
     expect(await core.agentReadingCall(granted, { ...request }, callContext(), { late: onLate })).toEqual({
       kind: "answered",
-      answer,
+      answer: { ...answer, refusal },
     } as never);
 
     // Offered with no reading granted: bound, its readings none, every request refused as not stated.
@@ -745,12 +804,7 @@ describe("a session opened on a provider package", () => {
   });
 
   test("an agent reading refused for its session answers the same first refusal through serve and through the host core", async () => {
-    const manifest = JSON.parse(
-      readFileSync(
-        path.join(import.meta.dir, "../../../../../packages/provider-sdk/tests/fixtures/minimal-manifest.json"),
-        "utf8",
-      ),
-    );
+    const manifest = JSON.parse(readFileSync(sdkFixtureFile("minimal-manifest.json"), "utf8"));
     const engine = manifest.engines[0];
     engine.agent = { statementLanguage: "acmeread" };
     engine.statementLanguageData = acmereadReadingData();
@@ -903,6 +957,54 @@ describe("a session opened on a provider package", () => {
         refusals: [{ rule: "refinement-widens", pointer: "/explain" }],
       });
     }
+  });
+
+  test("an opened session's object model serves the kinds its open names among the open-named ones, and a kind outside them is refused", async () => {
+    // A MariaDB session names package and sequence, which a MySQL session does not, so the routes that read
+    // the session's model (search, counts, list, describe, source) serve them on MariaDB alone.
+    const handle = { session: randomUUID() };
+    const modelled: ComposedObjectModel = composeObjectModel({
+      containerLevels: [{ id: "schema", label: "Folder", labelPlural: "Folders" }],
+      containerPathShapes: "exact",
+      containerNameSpelling: null,
+      containersNameKinds: false,
+      tablesAreDerivedGroupings: false,
+      agentWalkScope: null,
+      schemaDiffScope: null,
+      objectKinds: [
+        { id: "item", role: "relation", label: "Item", labelPlural: "Items", enumeratedBy: null, machineNames: null },
+        {
+          id: "sequence",
+          role: "config",
+          label: "Sequence",
+          labelPlural: "Sequences",
+          enumeratedBy: null,
+          machineNames: null,
+          servedWhereOpenNames: true,
+        },
+      ],
+    });
+    const opened = async (refine: unknown) =>
+      openContractSession(
+        implOf(async () => ({ handle, ...(refine === undefined ? {} : { refine }) }), []),
+        contextOf(),
+        { ...declared(callsOf(["objects.tree"])), objectModel: modelled },
+        onLate,
+      );
+
+    const named = await opened({ objectKinds: ["sequence"] });
+    const unnamed = await opened(undefined);
+    if (named.kind !== "opened" || unnamed.kind !== "opened")
+      throw new Error("an open naming a declared kind was refused");
+    expect(named.session.objectModel?.objectKinds.map(({ id }) => id)).toEqual(["item", "sequence"]);
+    expect(unnamed.session.objectModel).toBe(modelled);
+    expect(unnamed.session.objectModel?.objectKinds.map(({ id }) => id)).toEqual(["item"]);
+
+    expect(await opened({ objectKinds: ["package"] })).toEqual({
+      kind: "refused",
+      called: true,
+      refusals: [{ rule: "refinement-widens", pointer: "/objectKinds/0" }],
+    });
   });
 
   test("an opened session keeps the claim its open stated, and a value outside the form is the open's defect", async () => {

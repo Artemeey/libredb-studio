@@ -29,12 +29,18 @@ const mockGetOrCreateProvider = mock(async () => mockProvider);
 const mockGetOrCreateMetadataProvider = mock<(...args: unknown[]) => Promise<DatabaseProvider>>(
   async () => mockProvider,
 );
+/**
+ * The factory's lookup of a connection's open metadata session, which an auto-refresh reads instead of opening one
+ * (#3534): none by default, so an auto-refresh row finds no open session.
+ */
+const mockFindCachedMetadataEntry = mock<(...args: unknown[]) => Promise<unknown>>(async () => null);
 // The real factory is evaluated before its mock below replaces it: a module the route loads imports members of it the
 // mock does not list, and they bind to the real module's.
 await import("@/lib/db/factory");
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 // ─── Mock @/lib/auth BEFORE importing the route ─────────────────────────────
 mock.module("@/lib/auth", () => ({
@@ -80,6 +86,8 @@ mock.module("@/lib/db/factory", () => ({
   getOrCreateEditorSession: mock(async () => {
     throw new Error("getOrCreateEditorSession is not read by this route");
   }),
+  findCachedMetadataEntry: (connection: unknown, engine: unknown, execution: unknown) =>
+    mockFindCachedMetadataEntry(connection, engine, execution),
   getOrCreateMetadataSession: async (connection: unknown, engine: unknown, execution: unknown) =>
     packageEntryOf(
       slot,
@@ -130,15 +138,16 @@ const connections = [
 ];
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
-describe("POST /api/admin/fleet-health", () => {
+describe("control 0.7, 3.43: POST /api/admin/fleet-health", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetSession.mockClear();
     mockGetOrCreateProvider.mockClear();
     mockGetOrCreateMetadataProvider.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateMetadataProvider.mockImplementation(async () => mockProvider);
     (mockProvider.getHealth as ReturnType<typeof mock>).mockClear();
   });
@@ -444,6 +453,75 @@ describe("POST /api/admin/fleet-health", () => {
 // on any statement and is charged until it suspends again, so a fleet check every 60 s would keep
 // it awake for as long as the dashboard is open. The route reads the declaration off an unconnected
 // provider and answers that row `not-checked`, building no cached provider and sending nothing.
+describe("POST /api/admin/fleet-health auto-refresh (#3534)", () => {
+  beforeEach(() => {
+    clearRateLimitState();
+    mockGetOrCreateMetadataProvider.mockClear();
+    mockGetOrCreateMetadataProvider.mockImplementation(async () => mockProvider);
+    mockFindCachedMetadataEntry.mockReset();
+    mockFindCachedMetadataEntry.mockImplementation(async () => null);
+    (mockProvider.getHealth as ReturnType<typeof mock>).mockClear();
+  });
+
+  async function post(body: Record<string, unknown>) {
+    const res = await POST(createMockRequest("/api/admin/fleet-health", { method: "POST", body }));
+    return { res, data: await parseResponseJSON<{ results: Record<string, unknown>[]; error?: string }>(res) };
+  }
+
+  test("an auto-refresh row whose connection has no open session answers not-checked, no open session, and opens none", async () => {
+    const { res, data } = await post({ connections: [connections[0]], mode: "open-only" });
+
+    expect(res.status).toBe(200);
+    expect(data.results).toEqual([
+      {
+        connectionId: "conn-1",
+        connectionName: "Production DB",
+        type: "libredb",
+        status: "not-checked",
+        reason: "no-open-session",
+        latencyMs: 0,
+      },
+    ]);
+    expect(mockGetOrCreateMetadataProvider).not.toHaveBeenCalled();
+    expect(mockProvider.getHealth).not.toHaveBeenCalled();
+  });
+
+  test("an auto-refresh row whose connection has an open session reads its health there and leaves its idle clock where it was", async () => {
+    let entry: { lastUsed: number; running: number } | undefined;
+    mockFindCachedMetadataEntry.mockImplementation(async (connection, engine) => {
+      const found = await packageEntryOf(slot, mockProvider, connection as never, engine as never);
+      found.lastUsed = 12_345;
+      entry = found;
+      return found;
+    });
+
+    const { res, data } = await post({ connections: [connections[0]], mode: "open-only" });
+
+    expect(res.status).toBe(200);
+    expect(data.results[0]).toMatchObject({ connectionId: "conn-1", status: "healthy" });
+    expect(mockProvider.getHealth).toHaveBeenCalled();
+    expect(mockGetOrCreateMetadataProvider).not.toHaveBeenCalled();
+    expect(entry).toMatchObject({ lastUsed: 12_345, running: 0 });
+  });
+
+  test("a request that names no mode opens what is not open, as the first load and Refresh do", async () => {
+    const { res, data } = await post({ connections: [connections[0]] });
+
+    expect(res.status).toBe(200);
+    expect(data.results[0]).toMatchObject({ status: "healthy" });
+    expect(mockGetOrCreateMetadataProvider).toHaveBeenCalledTimes(1);
+    expect(mockFindCachedMetadataEntry).not.toHaveBeenCalled();
+  });
+
+  test("a mode other than open or open-only answers 400 and opens nothing", async () => {
+    const { res, data } = await post({ connections: [connections[0]], mode: "lazy" });
+
+    expect(res.status).toBe(400);
+    expect(data.error).toBe('mode must be "open" or "open-only"');
+    expect(mockGetOrCreateMetadataProvider).not.toHaveBeenCalled();
+  });
+});
+
 describe("POST /api/admin/fleet-health billed compute", () => {
   const billed = {
     id: "conn-billed",
@@ -459,9 +537,10 @@ describe("POST /api/admin/fleet-health billed compute", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetOrCreateMetadataProvider.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateMetadataProvider.mockImplementation(async () => mockProvider);
   });
 
@@ -560,9 +639,10 @@ describe("POST /api/admin/fleet-health fan-out cap", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetOrCreateMetadataProvider.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateMetadataProvider.mockImplementation(async () => mockProvider);
   });
 
@@ -594,10 +674,7 @@ describe("POST /api/admin/fleet-health fan-out cap", () => {
   });
 });
 
-// The role denial's audit line is asserted in tests/security/route-auth.test.ts, not here: this
-// file's process neighbours mock @/lib/audit process-wide (tests/api/db/maintenance.test.ts among
-// them), so an assertion on the authoritative stdout line would read whichever mock happened to
-// win the module registry. Nothing under tests/security mocks that module.
+// The role denial's audit line is asserted in tests/security/route-auth.test.ts, not here.
 
 /**
  * What fleet health answers today, at the provider's own `getHealth` and `getOverview`, which the host core keeps when
@@ -611,9 +688,10 @@ describe("what fleet health answers today, which the host core keeps", () => {
 
   beforeEach(() => {
     clearRateLimitState();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     now = spyOn(Date, "now").mockImplementation(() => clock);
   });
 
@@ -723,9 +801,10 @@ describe("fleet health on the host core", () => {
 
   beforeEach(() => {
     clearRateLimitState();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     now = spyOn(Date, "now").mockImplementation(() => clock);
   });
 
@@ -883,9 +962,10 @@ describe("fleet health on the metadata session", () => {
 
   beforeEach(() => {
     clearRateLimitState();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateProvider.mockClear();
     mockGetOrCreateMetadataProvider.mockClear();
   });
@@ -917,7 +997,7 @@ describe("fleet health on the metadata session", () => {
       expect([id, options]).toEqual([id, {}]);
       // The row's open reads no legacy provider declarations, which held the same posture before LibreDB's move into its
       // provider package (#3182; backlog PP398).
-      expect(execution).toEqual({ allowExternalFileAccess: true });
+      expect(execution).toEqual({ allowExternalFileAccess: false, confinedAdministrator: true });
       expect(metadata.has(id)).toBe(true);
       const provider = metadata.get(id) as DatabaseProvider;
       expect([id, (provider.getHealth as Mocked).mock.calls.length]).toEqual([id, 1]);

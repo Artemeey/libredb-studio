@@ -2,24 +2,29 @@ import { OAuthError, OAuthErrorCode, type AuthInfo, type OAuthTokenVerifier } fr
 import { jwtVerify, SignJWT, type JWTPayload } from "jose";
 import type { Role } from "@/lib/auth";
 import { getJwtSecret } from "@/lib/config/auth-env";
-import { McpConfigError, readMcpTokenLabel, readMcpTokenTtlDays, readMcpUrl } from "./config";
+import { McpConfigError, mcpProblems, readMcpTokenLabel, readMcpTokenTtlDays, readMcpUrl } from "./config";
 
 /**
- * The credential an MCP client presents on /api/mcp (#246), verified by src/proxy.ts and again by
- * the route, in the shape of src/lib/agent/drive-token.ts:
+ * The credential an MCP client presents on /api/mcp (#246), verified by the route, and before it by
+ * src/proxy.ts while the environment holds the address and the token label:
  *
  *  - Not a session, by construction rather than by inspection. The signing key is DERIVED from
  *    JWT_SECRET under "libredb.mcp.token:" plus the configured label, so a session token does not
  *    verify here and an MCP token does not verify as a session. The fixed prefix frames the label,
- *    so no configured value can reproduce the session key or the drive key.
- *  - Revoked only by rotating LIBREDB_MCP_TOKEN_LABEL, which changes the key under every token at
- *    once. Nothing about a token is stored, so there is no per-token revocation and no list.
+ *    so no configured value can reproduce the session key.
+ *  - Revoked as a whole by a change of the label, in the environment or on Admin, Settings, which
+ *    changes the key under every token at once; the route also refuses the token of a stored account that changed since it was
+ *    minted (./account-check.ts). Nothing about a token is stored, so there is no per-token
+ *    revocation and no list.
  *  - Bound to one deployment: aud is the canonical LIBREDB_MCP_URL, read from configuration and
  *    never from a request's Host, so two deployments sharing a JWT_SECRET refuse each other's.
+ *  - It names its owner as the session it was minted from did: `sub` is the username, for display,
+ *    and idpSubject with idpIssuer the identity provider's subject where the session had one. In
+ *    oidc mode a token without them is refused by the route (./account-check.ts).
  *  - It carries the owner's role at minting time. What that role may reach is decided again on
  *    every call, over the seed file, so a claimed role is never sufficient on its own.
  *
- * Every token fault is one answer to the caller, as the drive token answers; the closed reason
+ * Every token fault is one answer to the caller; the closed reason
  * goes to the audit line through the OAuthError's cause.
  */
 
@@ -37,6 +42,9 @@ export interface McpTokenOwner {
   /** The stored account's session version (src/lib/local-accounts.ts), when it has one. */
   readonly sessionVersion?: number;
   readonly claimRoles?: readonly string[];
+  /** The session's identity provider subject and its issuer, set together. */
+  readonly idpSubject?: string;
+  readonly idpIssuer?: string;
 }
 
 export interface MintedMcpToken {
@@ -55,6 +63,8 @@ export interface McpTokenClaims {
   readonly aud: string;
   readonly sv?: number;
   readonly claimRoles?: readonly string[];
+  readonly idpSubject?: string;
+  readonly idpIssuer?: string;
 }
 
 export type McpTokenFailure = "invalid" | "channel_unconfigured";
@@ -64,6 +74,14 @@ export class McpTokenError extends Error {
     super(reason === "invalid" ? MCP_TOKEN_INVALID_MESSAGE : "The MCP token channel is not configured on this server");
     this.name = "McpTokenError";
   }
+}
+
+/** The identity claims of a payload: both non-empty text, none at all, or null for anything else. */
+function identityClaims({ idpSubject, idpIssuer }: JWTPayload): Pick<McpTokenOwner, "idpSubject" | "idpIssuer"> | null {
+  if (idpSubject === undefined && idpIssuer === undefined) return {};
+  if (typeof idpSubject !== "string" || idpSubject === "") return null;
+  if (typeof idpIssuer !== "string" || idpIssuer === "") return null;
+  return { idpSubject, idpIssuer };
 }
 
 /**
@@ -81,7 +99,7 @@ export async function mintMcpToken(owner: McpTokenOwner, clock: () => number = D
   const url = readMcpUrl();
   const ttl = readMcpTokenTtlDays();
   if (!label.ok || !url.ok || !ttl.ok) {
-    throw new McpConfigError([label, url, ttl].flatMap((setting) => (setting.ok ? [] : [setting.problem])));
+    throw new McpConfigError(mcpProblems([label, url, ttl]));
   }
   const issuedAt = Math.floor(clock() / 1000);
   const expiresAt = issuedAt + ttl.value * DAY_SECONDS;
@@ -92,6 +110,7 @@ export async function mintMcpToken(owner: McpTokenOwner, clock: () => number = D
     scope: MCP_TOKEN_SCOPE,
     ...sessionVersion,
     ...claimRolesClaim,
+    ...(owner.idpSubject === undefined ? {} : { idpSubject: owner.idpSubject, idpIssuer: owner.idpIssuer }),
   })
     .setProtectedHeader({ alg: "HS256", typ: MCP_TOKEN_TYPE })
     .setSubject(owner.username)
@@ -105,6 +124,8 @@ export async function mintMcpToken(owner: McpTokenOwner, clock: () => number = D
 
 export async function verifyMcpToken(token: string): Promise<McpTokenClaims> {
   const label = readMcpTokenLabel();
+  // Read beside the label, before the first await, so that a token is judged by the settings of one moment.
+  const url = readMcpUrl();
   if (!label.ok) throw new McpTokenError("channel_unconfigured");
   // Outside the try on purpose: a missing JWT_SECRET is the server's fault, not the token's.
   const key = await mcpSigningKey(label.value);
@@ -119,7 +140,9 @@ export async function verifyMcpToken(token: string): Promise<McpTokenClaims> {
     throw new McpTokenError("invalid");
   }
   const { sub, role, scope, jti, iat, exp, aud, sv, claimRoles } = payload;
+  const identity = identityClaims(payload);
   if (
+    identity === null ||
     (sv !== undefined && (typeof sv !== "number" || !Number.isSafeInteger(sv) || sv < 0)) ||
     (claimRoles !== undefined && (!Array.isArray(claimRoles) || !claimRoles.every((r) => typeof r === "string"))) ||
     typeof sub !== "string" ||
@@ -133,7 +156,6 @@ export async function verifyMcpToken(token: string): Promise<McpTokenClaims> {
   ) {
     throw new McpTokenError("invalid");
   }
-  const url = readMcpUrl();
   if (!url.ok) throw new McpTokenError("channel_unconfigured");
   if (aud !== url.value) throw new McpTokenError("invalid");
   return {
@@ -146,6 +168,7 @@ export async function verifyMcpToken(token: string): Promise<McpTokenClaims> {
     aud,
     ...(sv === undefined ? {} : { sv }),
     ...(claimRoles !== undefined ? { claimRoles: claimRoles as string[] } : {}),
+    ...identity,
   };
 }
 
@@ -173,6 +196,7 @@ export const mcpTokenVerifier: OAuthTokenVerifier = {
         role: claims.role,
         ...(claims.sv === undefined ? {} : { sessionVersion: claims.sv }),
         ...(claims.claimRoles === undefined ? {} : { claimRoles: claims.claimRoles }),
+        ...(claims.idpSubject === undefined ? {} : { idpSubject: claims.idpSubject, idpIssuer: claims.idpIssuer }),
       },
     };
   },

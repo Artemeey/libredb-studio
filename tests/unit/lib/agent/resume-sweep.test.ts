@@ -1,12 +1,10 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { createLocalWorld, type LocalWorld } from "@workflow/world-local";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import type { LocalWorld } from "@workflow/world-local";
 import { logger } from "@/lib/logger";
 import { agentResumeSweepIntervalMs, agentStaleRunAfterMs } from "@/lib/agent/config";
 import { AgentRunService } from "@/lib/agent/run-service";
-import { AgentRunStore, AgentRunStoreError, ledgerStreamName } from "@/lib/agent/run-store";
+import { AGENT_RUN_INDEX_STREAM, AgentRunStore, AgentRunStoreError, ledgerStreamName } from "@/lib/agent/run-store";
 import {
   isStaleRun,
   listLocalAgentRunIds,
@@ -18,6 +16,10 @@ import {
 import { ExecutionArtifactStore } from "@/lib/db/operations/artifacts";
 import { ExecutionBudgetTracker } from "@/lib/db/operations/budgets";
 import type { QueryResult } from "@/lib/types";
+import { ledgerFolder, localWorldAt, releaseLedgerFolders } from "../../../helpers/local-world";
+import { NOTHING_FOR_THE_AGENT, settingsChecks, useStoredSettings } from "../../../helpers/stored-settings";
+
+const RUNS = { available: true, ledgerVerified: false } as const;
 
 const ACTOR = { sessionId: "sess_1", role: "admin" } as const;
 
@@ -28,12 +30,8 @@ const START_INPUT = {
   objective: "Why is the orders report slow?",
 } as const;
 
-const dataDirs: string[] = [];
-
 function freshDataDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-resume-sweep-"));
-  dataDirs.push(dir);
-  return dir;
+  return ledgerFolder("agent-resume-sweep-");
 }
 
 function fakeClock(startAt = 1_700_000_000_000): { read: () => number; set: (value: number) => void } {
@@ -48,18 +46,15 @@ function fakeClock(startAt = 1_700_000_000_000): { read: () => number; set: (val
 
 function harness(clock?: () => number): { service: AgentRunService; dataDir: string; world: LocalWorld } {
   const dataDir = freshDataDir();
-  const world = createLocalWorld({ dataDir, recoverActiveRuns: false });
+  const world = localWorldAt(dataDir);
   const store = new AgentRunStore({ world, clock });
   const tracker = new ExecutionBudgetTracker();
   const artifacts = new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 20 });
   return { service: new AgentRunService({ store, resources: { tracker, artifacts }, clock }), dataDir, world };
 }
 
-afterEach(() => {
-  while (dataDirs.length > 0) {
-    const dir = dataDirs.pop();
-    if (dir) fs.rmSync(dir, { recursive: true, force: true });
-  }
+afterEach(async () => {
+  expect(await releaseLedgerFolders()).toEqual([]);
 });
 
 describe("isStaleRun", () => {
@@ -81,65 +76,63 @@ describe("isStaleRun", () => {
 });
 
 describe("listLocalAgentRunIds", () => {
-  /**
-   * Writes the registry the way `@workflow/world-local` writes it: one
-   * `streams/runs/<id>.json` per run, holding the stream names that run wrote.
-   * Built here rather than by hand-making `streams/<name>` directories, which
-   * the world never creates — a fixture in that shape passes while the real
-   * ledger returns nothing.
-   */
-  function writeRunRegistry(dir: string, id: string, streams: readonly string[]): void {
-    const runsDir = path.join(dir, "streams", "runs");
-    fs.mkdirSync(runsDir, { recursive: true });
-    fs.writeFileSync(path.join(runsDir, `${id}.json`), JSON.stringify({ streams }, null, 2));
+  const WORLD_ENV = ["WORKFLOW_TARGET_WORLD", "VERCEL_DEPLOYMENT_ID"] as const;
+
+  async function withWorldTarget(target: string | undefined, body: () => Promise<void>): Promise<void> {
+    const saved = WORLD_ENV.map((key) => [key, process.env[key]] as const);
+    for (const key of WORLD_ENV) delete process.env[key];
+    if (target !== undefined) process.env.WORKFLOW_TARGET_WORLD = target;
+    try {
+      await body();
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   }
 
-  test("lists only agent-ledger streams, by run id", async () => {
-    const dir = freshDataDir();
-    writeRunRegistry(dir, "arun_a", ["agent-ledger-arun_a"]);
-    writeRunRegistry(dir, "sess_1", ["agent-history-sess_1"]);
-    writeRunRegistry(dir, "other", ["other"]);
+  test("a real local world's runs are discoverable through the store's run index", async () => {
+    const h = harness();
+    const first = await h.service.start(START_INPUT);
+    const second = await h.service.start({ ...START_INPUT, objective: "And the invoices report?" });
 
-    expect(await listLocalAgentRunIds(dir)).toEqual(["arun_a"]);
-  });
-
-  test("reads the run id out of a registry that names several streams", async () => {
-    const dir = freshDataDir();
-    writeRunRegistry(dir, "arun_b", ["agent-history-sess_2", "agent-ledger-arun_b"]);
-
-    expect(await listLocalAgentRunIds(dir)).toEqual(["arun_b"]);
-  });
-
-  test("a real local world's ledger is discoverable, not just a hand-built fixture", async () => {
-    const dir = freshDataDir();
-    const store = new AgentRunStore({ world: createLocalWorld({ dataDir: dir, recoverActiveRuns: false }) });
-    const service = new AgentRunService({
-      store,
-      resources: {
-        tracker: new ExecutionBudgetTracker(),
-        artifacts: new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 20 }),
-      },
+    await withWorldTarget(undefined, async () => {
+      expect(await listLocalAgentRunIds(h.service)).toEqual([first.runId, second.runId]);
     });
-    const { runId } = await service.start(START_INPUT);
-
-    // The point of this case: the layout is the world's, never the test's.
-    expect(await listLocalAgentRunIds(dir)).toEqual([runId]);
   });
 
-  test("skips a registry file that is unreadable or not the shape it should be", async () => {
-    const dir = freshDataDir();
-    const runsDir = path.join(dir, "streams", "runs");
-    fs.mkdirSync(runsDir, { recursive: true });
-    fs.writeFileSync(path.join(runsDir, "broken.json"), "{ not json");
-    fs.writeFileSync(path.join(runsDir, "wrong-shape.json"), JSON.stringify({ streams: "nope" }));
-    fs.writeFileSync(path.join(runsDir, "not-a-registry.txt"), "ignored");
-    writeRunRegistry(dir, "arun_c", ["agent-ledger-arun_c"]);
+  test("lists nothing on the world-postgres backend, which the sweep does not cover", async () => {
+    const h = harness();
+    await h.service.start(START_INPUT);
 
-    expect(await listLocalAgentRunIds(dir)).toEqual(["arun_c"]);
+    await withWorldTarget("@workflow/world-postgres", async () => {
+      expect(await listLocalAgentRunIds(h.service)).toEqual([]);
+    });
   });
 
-  test("returns an empty list when the streams directory is absent", async () => {
-    expect(await listLocalAgentRunIds(freshDataDir())).toEqual([]);
+  test("an index entry whose run has no ledger is skipped by the sweep, and the run beside it is driven", async () => {
+    const clock = fakeClock();
+    const h = harness(clock.read);
+    // What a crash between the index line and the header leaves behind.
+    await h.world.streams.write("arun_ghost", AGENT_RUN_INDEX_STREAM, "arun_ghost\n");
+    const { runId } = await h.service.start(START_INPUT);
+    await h.service.markRunning(runId);
+    clock.set(clock.read() + 60_001);
+
+    const driven: string[] = [];
+    await withWorldTarget(undefined, async () => {
+      const outcome = await sweepOnce({
+        service: h.service,
+        drive: async (id) => {
+          driven.push(id);
+        },
+        now: clock.read,
+        staleAfterMs: 60_000,
+      });
+      expect(outcome).toEqual({ claimed: 1, skipped: 0, unavailable: 0 });
+    });
+    expect(driven).toEqual([runId]);
   });
 });
 
@@ -279,7 +272,7 @@ describe("sweepStaleRuns", () => {
     const clock = fakeClock();
     const h = harness(clock.read);
     const { runId: broken } = await h.service.start(START_INPUT);
-    await h.world.writeToStream(ledgerStreamName(broken), broken, "not json\n");
+    await h.world.streams.write(broken, ledgerStreamName(broken), "not json\n");
     const { runId: stale } = await h.service.start({ ...START_INPUT, objective: "another question" });
     await h.service.markRunning(stale);
     clock.set(clock.read() + 60_001);
@@ -392,7 +385,7 @@ describe("runResumeSweepOnce", () => {
       async () => {
         throw new Error("the runtime must not be touched");
       },
-      () => false,
+      () => ({ available: false, reason: "OPERATOR_DISABLED", detail: "off" }),
       async () => {
         throw new Error("the sweep must not run");
       },
@@ -407,7 +400,7 @@ describe("runResumeSweepOnce", () => {
     try {
       const outcome = await runResumeSweepOnce(
         async () => ({ driveAgentRun: async () => {}, getAgentRunService: async () => h.service }),
-        () => true,
+        () => RUNS,
         async () => ({ claimed: 1, skipped: 1, unavailable: 0 }),
       );
 
@@ -429,7 +422,7 @@ describe("runResumeSweepOnce", () => {
     try {
       const outcome = await runResumeSweepOnce(
         async () => ({ driveAgentRun: async () => {}, getAgentRunService: async () => h.service }),
-        () => true,
+        () => RUNS,
         async () => ({ claimed: 0, skipped: 0, unavailable: 0 }),
       );
 
@@ -445,7 +438,7 @@ describe("runResumeSweepOnce", () => {
     try {
       const outcome = await runResumeSweepOnce(
         async () => ({ driveAgentRun: async () => {}, getAgentRunService: async () => harness().service }),
-        () => true,
+        () => RUNS,
         async () => ({ claimed: 0, skipped: 0, unavailable: 2 }),
       );
 
@@ -463,7 +456,7 @@ describe("runResumeSweepOnce", () => {
         async () => {
           throw new Error("world unavailable");
         },
-        () => true,
+        () => RUNS,
         async () => ({ claimed: 0, skipped: 0, unavailable: 0 }),
       );
 
@@ -472,6 +465,166 @@ describe("runResumeSweepOnce", () => {
     } finally {
       error.mockRestore();
     }
+  });
+});
+
+describe("a sweep on a server that nobody asks anything of", () => {
+  const NOTHING = { ...NOTHING_FOR_THE_AGENT, LIBREDB_AI_ON_USER_CONNECTIONS: null };
+  const NAMES = Object.keys(NOTHING);
+  const saved = new Map(NAMES.map((name) => [name, process.env[name]]));
+  let remove = () => {};
+
+  beforeEach(() => {
+    for (const name of NAMES) delete process.env[name];
+    process.env.LLM_API_KEY = randomUUID();
+  });
+  afterEach(() => {
+    remove();
+    remove = () => {};
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  /** One pass with the real gate; answers whether it came to look for runs. */
+  async function looked(): Promise<boolean> {
+    let swept = false;
+    await runResumeSweepOnce(
+      async () => ({ driveAgentRun: async () => {}, getAgentRunService: async () => harness().service }),
+      undefined,
+      async () => {
+        swept = true;
+        return { claimed: 0, skipped: 0, unavailable: 0 };
+      },
+    );
+    return swept;
+  }
+
+  test.each(["LIBREDB_AGENT_ENABLED", "LLM_MODEL"] as const)(
+    "has the stored settings checked while %s is not known, and goes on once it is",
+    async (name) => {
+      const stored: Record<string, null | { readonly unknown: "unread" }> = {
+        ...NOTHING_FOR_THE_AGENT,
+        [name]: { unknown: "unread" },
+      };
+      let answers = false;
+      remove = useStoredSettings(stored, () => {
+        if (answers) stored[name] = null;
+      });
+      expect(await looked()).toBe(false);
+      expect(settingsChecks()).toBe(1);
+      answers = true;
+      expect(await looked()).toBe(true);
+      expect(settingsChecks()).toBe(2);
+      // From here on the settings are known, and an idle store is left alone.
+      expect(await looked()).toBe(true);
+      expect(settingsChecks()).toBe(2);
+    },
+  );
+
+  /** One pass with the real gate over a ledger that holds a run on each connection, begun long ago or just now. */
+  async function drivenOf(
+    begun: "long ago" | "just now",
+    {
+      connections = ["seed:one", "seed:two"],
+      whileDriven = () => {},
+    }: { readonly connections?: readonly string[]; readonly whileDriven?: () => void } = {},
+  ): Promise<{ driven: string[]; runIds: string[] }> {
+    const h = harness(() => (begun === "long ago" ? 1_700_000_000_000 : Date.now()));
+    const runIds: string[] = [];
+    for (const connectionId of connections) {
+      const { runId } = await h.service.start({ ...START_INPUT, connectionId });
+      await h.service.markRunning(runId);
+      runIds.push(runId);
+    }
+    const driven: string[] = [];
+    await runResumeSweepOnce(
+      async () => ({
+        driveAgentRun: async (runId) => {
+          driven.push(runId);
+          whileDriven();
+        },
+        getAgentRunService: async () => h.service,
+      }),
+      undefined,
+      (options) => sweepOnce({ ...options, listRunIds: async () => runIds }),
+    );
+    return { driven, runIds };
+  }
+
+  test.each([
+    ["is no longer known", { unknown: "refused" }],
+    ["now switches the agent off", "false"],
+  ] as const)("leaves a stale run as it is when the check before its drive finds that a setting %s", async (_, now) => {
+    const stored: Record<string, null | string | { readonly unknown: "refused" }> = { ...NOTHING };
+    remove = useStoredSettings(stored, () => {
+      stored.LIBREDB_AGENT_ENABLED = now;
+    });
+    expect((await drivenOf("long ago")).driven).toEqual([]);
+    expect(settingsChecks()).toBe(1);
+
+    remove();
+    remove = useStoredSettings(NOTHING);
+    const later = await drivenOf("long ago");
+    expect(later.driven).toEqual(later.runIds);
+  });
+
+  test.each([
+    ["is no longer known", { unknown: "refused" }],
+    ["now switches the agent off", "false"],
+  ] as const)("has the settings checked before every drive: during the first one a setting %s", async (_, now) => {
+    const stored: Record<string, null | string | { readonly unknown: "refused" }> = { ...NOTHING };
+    remove = useStoredSettings(stored);
+    const { driven, runIds } = await drivenOf("long ago", {
+      whileDriven: () => {
+        stored.LIBREDB_AGENT_ENABLED = now;
+      },
+    });
+    expect(driven).toEqual(runIds.slice(0, 1));
+    expect(settingsChecks()).toBe(2);
+  });
+
+  test("leaves only the runs on own connections while it is not known whether they may be used", async () => {
+    const connections = ["own:mine", "seed:shop"];
+    remove = useStoredSettings({ ...NOTHING, LIBREDB_AI_ON_USER_CONNECTIONS: { unknown: "invalid" } });
+    const unknown = await drivenOf("long ago", { connections });
+    expect(unknown.driven).toEqual(unknown.runIds.slice(1));
+
+    remove();
+    // A switch that is known to be off ends the run, which is the drive's to record.
+    remove = useStoredSettings({ ...NOTHING, LIBREDB_AI_ON_USER_CONNECTIONS: "false" });
+    const known = await drivenOf("long ago", { connections });
+    expect(known.driven).toEqual(known.runIds);
+  });
+
+  test.each(["LIBREDB_AGENT_ENABLED", "LLM_PROVIDER"])("names a typo in %s once for a pass", async (name) => {
+    delete process.env.LLM_API_KEY;
+    process.env[name] = "maybe";
+    const printed = (["warn", "error"] as const).map((level) => spyOn(console, level).mockImplementation(() => {}));
+    try {
+      expect(await looked()).toBe(false);
+      const lines = printed.flatMap(({ mock }) => mock.calls.map(([line]) => String(line)));
+      expect(lines.filter((line) => line.includes(name))).toHaveLength(1);
+    } finally {
+      for (const spy of printed) spy.mockRestore();
+    }
+  });
+
+  test("leaves the store alone while no run is stale", async () => {
+    remove = useStoredSettings(NOTHING);
+    expect((await drivenOf("just now")).driven).toEqual([]);
+    expect(settingsChecks()).toBe(0);
+  });
+
+  test("leaves the store alone while the agent is off for a reason that is known", async () => {
+    remove = useStoredSettings({ ...NOTHING_FOR_THE_AGENT, LIBREDB_AGENT_ENABLED: "false" });
+    expect(await looked()).toBe(false);
+    remove();
+    remove = useStoredSettings("unread");
+    process.env.LIBREDB_AGENT_ENABLED = "false";
+    expect(await looked()).toBe(false);
+    expect(settingsChecks()).toBe(0);
   });
 });
 

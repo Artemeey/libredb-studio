@@ -16,7 +16,7 @@ import path from "node:path";
 import { PROVIDER_CONTRACT } from "@libredb/provider-sdk/calls";
 import type { ProviderManifest } from "@libredb/provider-sdk/manifest";
 import { build } from "esbuild";
-import { engineLanguageSha256, languageDataSha256 } from "@/lib/db/language-digest";
+import { engineLanguageSha256, languageDataSha256 } from "@libredb/provider-sdk/digests";
 import { declaredLanguageDataRequest, declaredSqlTextRequest } from "@/lib/db/server-catalog-compose";
 import { MANIFEST_FILE_NAME } from "@/lib/provider-host/provider-artifact";
 import { contractRefusal, schemaRefusal } from "@/lib/provider-host/provider-refusals";
@@ -32,6 +32,7 @@ import { CONSOLE_ROUTE_DATA, consoleRouteLanguageData } from "../../helpers/cons
 import { artifactDirectoryOf, removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
 import { readFixture } from "../../../scripts/out-of-tree-acceptance";
 import { packageKeys } from "../../../scripts/providers-key";
+import { assertOwnExit } from "../../helpers/spawn-outcome";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const SCRIPT = path.join(REPOSITORY_ROOT, "scripts", "providers-key.ts");
@@ -39,6 +40,13 @@ const FIXTURE = path.join(REPOSITORY_ROOT, "tests", "fixtures", "out-of-tree-pro
 const USAGE = "Usage: bun run providers:key -- --dir <absolute artifact directory>";
 const scratch = scratchDirectory("libredb-providers-key-command-");
 let counter = 0;
+
+/**
+ * Every test of this file but one runs the key command, a fresh bun process that packs and hashes a package. On CI's
+ * runner a test that runs it twice took 4.1 s, and the test that runs it seven times went past bun's 5 s default, so
+ * the file states its own bound, above the 30 s its spawns allow a command.
+ */
+setDefaultTimeout(60_000);
 
 afterAll(() => {
   removeScratch(scratch);
@@ -64,19 +72,13 @@ function runScript(script: string, args: readonly string[]): Run {
     cwd: REPOSITORY_ROOT,
     stdout: "pipe",
     stderr: "pipe",
-    timeout: 60_000,
+    timeout: 30_000,
   });
+  assertOwnExit(run, `bun run ${script}`);
   return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
 }
 
 const runKey = (...args: string[]): Run => runScript("providers:key", args);
-
-/**
- * Every test of this file but one runs the key command, a fresh bun process that packs and hashes a package. On CI's
- * runner a test that runs it twice took 4.1 s, and the test that runs it seven times went past bun's 5 s default, so
- * the file states its own bound.
- */
-setDefaultTimeout(30_000);
 
 /** The digest the lock command writes for the one package of `providers`. */
 function lockedDigest(providers: string): string {
@@ -132,11 +134,14 @@ function admitted(raw: unknown): ProviderManifest {
 function composerKeys(manifest: ProviderManifest) {
   return [...manifest.engines]
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map((engine) => ({
-      engine: engine.id,
-      grammarSha256: declaredSqlTextRequest(engine).grammarSha256,
-      languageSha256: declaredLanguageDataRequest(engine).languageSha256,
-    }));
+    .map((engine) => {
+      const { grammar } = declaredSqlTextRequest(engine);
+      return {
+        engine: engine.id,
+        grammarSha256: grammar === null ? null : grammar.sha256,
+        languageSha256: declaredLanguageDataRequest(engine).languageSha256,
+      };
+    });
 }
 
 /** The key command's standard output for `pkg` and `engines`. */
@@ -432,7 +437,7 @@ describe("the key command", () => {
     );
     expect(
       specifiers.filter((specifier) =>
-        /engine-catalog|engine-declarations|server-catalog|studio-held-names|provider-host\/admission/.test(specifier),
+        /engine-catalog|server-catalog|studio-held-names|provider-host\/admission/.test(specifier),
       ),
     ).toEqual([]);
   });
